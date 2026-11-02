@@ -1,0 +1,23 @@
+# 运行环境依赖（Python 3.11+，本项目在 3.13 上开发与自检）
+#
+# 安装：
+#   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+# 若本机沙箱禁止 pip 写入临时目录，改用仓库自带的引导脚本：
+#   .\.venv\Scripts\python.exe tools\pip_bootstrap.py install -r requirements.txt
+
+# Web 框架与服务器（模块 5.2 任务队列 + WebSocket）
+fastapi>=0.115
+uvicorn[standard]>=0.30
+jinja2>=3.1
+python-multipart>=0.0.9
+
+# 模块 1.2/1.4 PDF 渲染与 Word 导出
+reportlab>=4.0
+python-docx>=1.1
+
+# 模块 2.1 PDF 文本提取 + 2.8 版面结构分析（同时用于反向解析 1.6）
+pymupdf>=1.24
+
+# 说明：以下为可选增强，按需手动安装
+#   pytesseract pillow      -> 模块 2.2 扫描件 OCR 兜底（需另装 tesseract-ocr）
+#   playwright              -> 第二阶段半自动投递（4.5-4.8，当前未实现）

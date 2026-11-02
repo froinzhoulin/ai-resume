@@ -1,0 +1,213 @@
+"""任务队列 + WebSocket 进度推送（5.2）。
+
+设计：内存 asyncio 队列 + 线程池执行同步工作；状态同时落库（tasks 表），
+前端无论何时连上 WebSocket 都能拿到全量快照，不会丢进度。
+"""
+from __future__ import annotations
+
+import asyncio
+import traceback
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from . import db
+from .utils import jdumps, jloads, now_iso
+
+TASK_KINDS = (
+    "export_pdf",
+    "export_docx",
+    "import_pdf",
+    "analyze",
+    "tailor",
+    "rewrite",
+    "batch_match",
+    "backup",
+)
+
+_subscribers: set[asyncio.Queue] = set()
+_loop: asyncio.AbstractEventLoop | None = None
+_queue: asyncio.Queue[str] | None = None
+_worker: asyncio.Task | None = None
+_running: dict[str, asyncio.Task] = {}
+_MAX_HISTORY = 50
+
+
+def set_loop(loop: asyncio.AbstractEventLoop) -> None:
+    global _loop
+    _loop = loop
+
+
+async def start() -> None:
+    global _queue, _worker
+    set_loop(asyncio.get_running_loop())
+    if _worker is None or _worker.done():
+        _queue = asyncio.Queue()
+        _worker = asyncio.create_task(_consume(), name="task-queue")
+
+
+async def stop() -> None:
+    global _worker, _queue
+    if _worker is not None:
+        _worker.cancel()
+        try:
+            await _worker
+        except (asyncio.CancelledError, Exception):
+            pass
+        _worker = None
+    _queue = None
+
+
+# ------------------------------------------------------------------ 订阅广播
+
+
+def subscribe() -> asyncio.Queue:
+    q: asyncio.Queue = asyncio.Queue(maxsize=200)
+    _subscribers.add(q)
+    return q
+
+
+def unsubscribe(q: asyncio.Queue) -> None:
+    _subscribers.discard(q)
+
+
+def broadcast(payload: dict[str, Any]) -> None:
+    dead: list[asyncio.Queue] = []
+    for q in list(_subscribers):
+        try:
+            q.put_nowait(payload)
+        except asyncio.QueueFull:
+            dead.append(q)
+    for q in dead:
+        _subscribers.discard(q)
+
+
+def emit(payload: dict[str, Any]) -> None:
+    """线程安全地广播（可能从 to_thread 里调用）。"""
+    if _loop is None or _loop.is_closed():
+        return
+    try:
+        _loop.call_soon_threadsafe(broadcast, payload)
+    except RuntimeError:
+        pass
+
+
+# ------------------------------------------------------------------ 任务状态
+
+
+def create_task(kind: str, message: str = "", task_id: str | None = None) -> str:
+    import uuid
+
+    tid = task_id or uuid.uuid4().hex[:12]
+    ts = now_iso()
+    db.get_conn().execute(
+        "INSERT OR REPLACE INTO tasks (id, kind, status, progress, message, result, error, created_at, updated_at)"
+        " VALUES (?, ?, 'queued', 0, ?, '{}', '', ?, ?)",
+        (tid, kind, message, ts, ts),
+    )
+    return tid
+
+
+def get_task(task_id: str) -> dict[str, Any] | None:
+    row = db.query_one("SELECT * FROM tasks WHERE id = ?", (task_id,))
+    return _task_row(row) if row else None
+
+
+def list_tasks(limit: int = _MAX_HISTORY) -> list[dict[str, Any]]:
+    rows = db.query("SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?", (limit,))
+    return [_task_row(r) for r in rows]
+
+
+def _task_row(row: Any) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "kind": row["kind"],
+        "status": row["status"],
+        "progress": row["progress"],
+        "message": row["message"],
+        "result": jloads(row["result"], {}),
+        "error": row["error"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def update_task(
+    task_id: str,
+    *,
+    status: str | None = None,
+    progress: float | None = None,
+    message: str | None = None,
+    result: Any = None,
+    error: str | None = None,
+) -> dict[str, Any] | None:
+    sets: list[str] = ["updated_at = ?"]
+    params: list[Any] = [now_iso()]
+    if status is not None:
+        sets.append("status = ?")
+        params.append(status)
+    if progress is not None:
+        sets.append("progress = ?")
+        params.append(round(float(progress), 1))
+    if message is not None:
+        sets.append("message = ?")
+        params.append(message)
+    if result is not None:
+        sets.append("result = ?")
+        params.append(jdumps(result))
+    if error is not None:
+        sets.append("error = ?")
+        params.append(error)
+    params.append(task_id)
+    db.get_conn().execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?", tuple(params))
+    task = get_task(task_id)
+    if task:
+        emit({"type": "task.update", "task": task})
+    return task
+
+
+# ------------------------------------------------------------------ 执行入口
+
+ProgressFn = Callable[[float, str], None]
+
+
+def _progress(task_id: str) -> ProgressFn:
+    def fn(value: float, message: str = "") -> None:
+        update_task(task_id, status="running", progress=value, message=message or None)
+
+    return fn
+
+
+async def run_task(
+    kind: str,
+    fn: Callable[[ProgressFn], Any],
+    *,
+    message: str = "排队中",
+) -> str:
+    """把同步函数放进线程池执行，自动维护任务状态并广播。"""
+    task_id = create_task(kind, message)
+    emit({"type": "task.update", "task": get_task(task_id)})
+
+    async def _runner() -> None:
+        update_task(task_id, status="running", progress=1, message="开始处理")
+        try:
+            result = await asyncio.to_thread(fn, _progress(task_id))
+            update_task(task_id, status="done", progress=100, message="完成", result=result or {})
+            emit({"type": "task.done", "task": get_task(task_id)})
+        except Exception as exc:  # noqa: BLE001
+            tb = traceback.format_exc(limit=6)
+            print(f"[task:{kind}] 失败: {exc}\n{tb}")
+            update_task(task_id, status="failed", message="失败", error=f"{exc}")
+            emit({"type": "task.failed", "task": get_task(task_id)})
+        finally:
+            _running.pop(task_id, None)
+
+    _running[task_id] = asyncio.create_task(_runner(), name=f"task-{kind}-{task_id}")
+    return task_id
+
+
+async def _consume() -> None:
+    """占位消费者：保留队列结构，便于后续接入串行化/限流。"""
+    assert _queue is not None
+    while True:
+        await _queue.get()
+        _queue.task_done()

@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title or "AI 求职工作台" }} · AI 求职工作台</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+{% set active = nav %}
+<a class="skip-link" href="#main-content">跳到主要内容</a>
+<div class="layout" id="layout">
+  <aside class="sidebar" id="sidebar" aria-label="主导航">
+    <div class="sidebar-head">
+      <div class="brand">
+        <span class="brand-name">AI 求职工作台</span>
+        <small class="brand-sub">本地优先 · 数据不出本机</small>
+      </div>
+      <button class="icon-btn nav-collapse" id="navCollapse" type="button"
+              aria-label="收起导航栏" title="收起 / 展开导航栏（快捷键 [ ）">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>
+      </button>
+    </div>
+
+    <nav class="nav" id="nav">
+      {# 每组：可展开列。组标题是按钮，子项才可点击，避免误跳转 #}
+      <div class="nav-group" data-nav-group="dashboard" data-open="1">
+        <button class="nav-group-toggle" type="button" aria-expanded="true" title="工作台">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M3 10.5 12 3l9 7.5"/><path d="M5.5 9.5V20h13V9.5"/><path d="M10 20v-5h4v5"/>
+          </svg>
+          <span class="nav-label">总览</span>
+          <svg class="nav-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+        </button>
+        <div class="nav-children">
+          <a href="/" class="{{ 'active' if active == 'dashboard.html' else '' }}" aria-label="工作台" title="工作台"><span class="nav-abbr" aria-hidden="true">台</span>
+          </a>
+          <a href="/search" class="{{ 'active' if active == 'search.html' else '' }}" aria-label="全文检索" title="全文检索"><span class="nav-abbr" aria-hidden="true">搜</span>
+          </a>
+        </div>
+      </div>
+
+      <div class="nav-group" data-nav-group="resume" data-open="1">
+        <button class="nav-group-toggle" type="button" aria-expanded="true" title="模块 1 · 简历生成">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 13h6"/><path d="M9 17h4"/>
+          </svg>
+          <span class="nav-label">简历生成</span>
+          <span class="nav-badge">1</span>
+          <svg class="nav-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+        </button>
+        <div class="nav-children">
+          <a href="/resumes" class="{{ 'active' if active == 'resumes.html' else '' }}" aria-label="简历库" title="简历库"><span class="nav-abbr" aria-hidden="true">库</span>
+          </a>
+          <a href="/resumes/new" class="{{ 'active' if active == 'editor.html' else '' }}" aria-label="新建 / 编辑器" title="新建 / 编辑器"><span class="nav-abbr" aria-hidden="true">新</span>
+          </a>
+          <a href="/import" class="{{ 'active' if active == 'import.html' else '' }}" aria-label="导入 PDF 简历" title="导入 PDF 简历"><span class="nav-abbr" aria-hidden="true">导</span>
+          </a>
+        </div>
+      </div>
+
+      <div class="nav-group" data-nav-group="analyze" data-open="1">
+        <button class="nav-group-toggle" type="button" aria-expanded="true" title="模块 2 · 优化分析">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 20V10"/><path d="M10 20V4"/><path d="M16 20v-7"/><path d="M22 20H2"/>
+          </svg>
+          <span class="nav-label">优化分析</span>
+          <span class="nav-badge">2</span>
+          <svg class="nav-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+        </button>
+        <div class="nav-children">
+          <a href="/analyze" class="{{ 'active' if active == 'analyze.html' else '' }}" aria-label="诊断与匹配" title="诊断与匹配"><span class="nav-abbr" aria-hidden="true">诊</span>
+          </a>
+        </div>
+      </div>
+
+      <div class="nav-group" data-nav-group="track" data-open="1">
+        <button class="nav-group-toggle" type="button" aria-expanded="true" title="模块 3 · 简历管理">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="3" y="4" width="5" height="16" rx="1"/><rect x="10" y="4" width="5" height="11" rx="1"/><rect x="17" y="4" width="4" height="7" rx="1"/>
+          </svg>
+          <span class="nav-label">简历管理</span>
+          <span class="nav-badge">3</span>
+          <svg class="nav-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+        </button>
+        <div class="nav-children">
+          <a href="/board" class="{{ 'active' if active in ('board.html', 'application.html') else '' }}" aria-label="投递看板" title="投递看板"><span class="nav-abbr" aria-hidden="true">板</span>
+          </a>
+        </div>
+      </div>
+
+      <div class="nav-group" data-nav-group="jobs" data-open="1">
+        <button class="nav-group-toggle" type="button" aria-expanded="true" title="模块 4 · 岗位匹配">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="3" y="7" width="18" height="13" rx="2"/><path d="M9 7V5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2"/><path d="M3 12h18"/>
+          </svg>
+          <span class="nav-label">岗位匹配</span>
+          <span class="nav-badge">4</span>
+          <svg class="nav-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+        </button>
+        <div class="nav-children">
+          <a href="/jobs" class="{{ 'active' if active == 'jobs.html' else '' }}" aria-label="岗位库 / 排序" title="岗位库 / 排序"><span class="nav-abbr" aria-hidden="true">岗</span>
+          </a>
+        </div>
+      </div>
+
+      <div class="nav-group" data-nav-group="system" data-open="1">
+        <button class="nav-group-toggle" type="button" aria-expanded="true" title="模块 5 · 系统">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-2.7 1.1V21a2 2 0 1 1-4 0v-.1A1.6 1.6 0 0 0 7 19.4a1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.6 1.6 0 0 0 3 14.2H2.9a2 2 0 1 1 0-4H3a1.6 1.6 0 0 0 1.1-2.7l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.6 1.6 0 0 0 9.7 3V2.9a2 2 0 1 1 4 0V3a1.6 1.6 0 0 0 2.7 1.1l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1A1.6 1.6 0 0 0 21 9.7h.1a2 2 0 1 1 0 4H21a1.6 1.6 0 0 0-1.6 1.3z"/>
+          </svg>
+          <span class="nav-label">系统</span>
+          <span class="nav-badge">5</span>
+          <svg class="nav-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+        </button>
+        <div class="nav-children">
+          <a href="/settings" class="{{ 'active' if active == 'settings.html' else '' }}" aria-label="设置 / 备份" title="设置 / 备份"><span class="nav-abbr" aria-hidden="true">设</span>
+          </a>
+        </div>
+      </div>
+    </nav>
+
+    <div class="sidebar-foot">
+      <div>数据存于本机 <code>data/</code></div>
+      <div id="navHint">按 <kbd>[</kbd> 收起导航</div>
+    </div>
+  </aside>
+
+  <div class="scrim" id="scrim" hidden></div>
+
+  <main class="main" id="main-content">
+    <header class="topbar">
+      <div class="row top" style="gap:10px; flex-wrap:nowrap; min-width:0">
+        <button class="nav-toggle" id="navToggle" type="button" aria-label="打开导航" aria-expanded="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16"/><path d="M4 12h16"/><path d="M4 17h16"/></svg>
+        </button>
+        <div class="topbar-titles">
+          <h1>{{ title or "工作台" }}</h1>
+          <div class="meta">{% block subtitle %}模块 1+2+3 + 模块 4 匹配打分（不含自动投递）{% endblock %}</div>
+        </div>
+      </div>
+      <div class="row">{% block actions %}{% endblock %}</div>
+    </header>
+    <div class="content">
+      {% block content %}{% endblock %}
+    </div>
+  </main>
+</div>
+<script src="/static/app.js"></script>
+{% block scripts %}{% endblock %}
+</body>
+</html>

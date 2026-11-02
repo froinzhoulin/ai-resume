@@ -1,0 +1,136 @@
+{% extends "base.html" %}
+{% block subtitle %}模块 1.6 / 2.1 / 2.2 · PDF 文本层解析，扫描件可走 OCR 兜底（需在设置中启用）{% endblock %}
+{% block content %}
+<div class="split">
+  <div>
+    <div class="card">
+      <h2>方式一：上传 PDF 简历</h2>
+      <div class="drop-zone" id="drop">
+        把 PDF 拖到这里，或点击选择文件
+        <div class="small" style="margin-top:6px">文本型 PDF 解析效果最好；扫描件需启用 OCR（准确率受图像质量限制）</div>
+      </div>
+      <input type="file" id="file" accept="application/pdf" style="display:none">
+      <div class="row" style="margin-top:10px">
+        <input type="text" id="title" class="grow" placeholder="保存为简历的名称（留空自动取名）">
+        <button class="btn primary" id="uploadBtn">解析并保存</button>
+        <button class="btn" id="previewBtn">仅解析预览</button>
+      </div>
+      <p class="hint" style="margin-top:8px">大文件建议用「解析并保存」，会走后台任务并实时显示进度。</p>
+    </div>
+
+    <div class="card">
+      <h2>方式二：粘贴简历文本</h2>
+      <textarea id="pasteText" rows="10" placeholder="从 PDF / Word 里复制全文粘贴到这里，效果通常比自动解析更可靠"></textarea>
+      <div class="row" style="margin-top:8px">
+        <button class="btn primary" id="parsePaste">解析文本</button>
+        <label class="row small" style="margin:0"><input type="checkbox" id="createOnPaste" checked style="width:auto"> 同时保存为简历</label>
+      </div>
+    </div>
+  </div>
+
+  <div>
+    <div class="card">
+      <h2>解析结果</h2>
+      <div id="result"><div class="empty">还没有解析结果。</div></div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+(function () {
+  const drop = document.getElementById("drop");
+  const fileInput = document.getElementById("file");
+  let picked = null;
+
+  function setPicked(f) {
+    picked = f;
+    drop.innerHTML = f ? ("已选择：<strong>" + APP.esc(f.name) + "</strong>（" + Math.round(f.size / 1024) + " KB）") : "把 PDF 拖到这里，或点击选择文件";
+  }
+  drop.addEventListener("click", function () { fileInput.click(); });
+  fileInput.addEventListener("change", function () { setPicked(fileInput.files[0] || null); });
+  ["dragenter", "dragover"].forEach(function (e) {
+    drop.addEventListener(e, function (ev) { ev.preventDefault(); drop.classList.add("over"); });
+  });
+  ["dragleave", "drop"].forEach(function (e) {
+    drop.addEventListener(e, function (ev) { ev.preventDefault(); drop.classList.remove("over"); });
+  });
+  drop.addEventListener("drop", function (ev) {
+    const f = ev.dataTransfer.files[0];
+    if (f) setPicked(f);
+  });
+
+  function renderResult(d, mode) {
+    const box = document.getElementById("result");
+    const p = d.profile || {};
+    const b = p.basics || {};
+    let html = "<div class='row'><span class='badge " + (d.confidence >= 70 ? "ok" : "warn") + "'>解析置信度 " + d.confidence + "%</span>";
+    if (d.source === "ocr") html += "<span class='badge warn'>已使用 OCR</span>";
+    if (mode === "saved" && d.resume) html += "<a class='btn small primary' href='/resumes/" + d.resume.id + "'>打开简历</a>";
+    html += "</div>";
+    if (d.warnings && d.warnings.length) {
+      html += "<ul class='small' style='margin:8px 0 0 16px;color:#a8620a'>" + d.warnings.map(function (w) { return "<li>" + APP.esc(w) + "</li>"; }).join("") + "</ul>";
+    }
+    html += "<div class='kv' style='margin-top:10px'>" +
+      "<div class='k'>姓名</div><div>" + APP.esc(b.name || "（未识别）") + "</div>" +
+      "<div class='k'>定位</div><div>" + APP.esc(b.headline || "-") + "</div>" +
+      "<div class='k'>手机/邮箱</div><div>" + APP.esc((b.phone || "-") + " / " + (b.email || "-")) + "</div>" +
+      "<div class='k'>工作经历</div><div>" + ((p.experiences || []).length) + " 段</div>" +
+      "<div class='k'>项目</div><div>" + ((p.projects || []).length) + " 个</div>" +
+      "<div class='k'>技能分组</div><div>" + ((p.skills || []).length) + " 组</div>" +
+      "<div class='k'>要点</div><div>" + (d.stats ? d.stats.bullet_count : "-") + " 条</div>" +
+      "</div>";
+    if (d.ats) {
+      html += "<h3>ATS 启发式检查（2.8）</h3><div class='row'><span class='badge " + (d.ats.score >= 75 ? "ok" : "warn") + "'>" + d.ats.score + " 分</span></div>";
+      if (d.ats.risks.length) {
+        html += "<ul class='small' style='margin:6px 0 0 16px'>" + d.ats.risks.map(function (r) {
+          return "<li>" + APP.esc(r.message) + "</li>";
+        }).join("") + "</ul>";
+      } else { html += "<div class='small muted'>未发现明显 ATS 风险。</div>"; }
+    }
+    html += "<details style='margin-top:10px'><summary>查看解析出的 JSON（可直接粘贴到编辑器）</summary><pre class='raw'>" +
+      APP.esc(JSON.stringify(p, null, 2)) + "</pre></details>";
+    if (d.raw_text) {
+      html += "<details style='margin-top:6px'><summary>查看提取到的原文</summary><pre class='raw'>" + APP.esc(d.raw_text) + "</pre></details>";
+    }
+    if (d.unmatched && d.unmatched.length) {
+      html += "<details style='margin-top:6px'><summary>未识别片段（" + d.unmatched.length + " 行，建议手动补录）</summary><pre class='raw'>" +
+        APP.esc(d.unmatched.join("\n")) + "</pre></details>";
+    }
+    box.innerHTML = html;
+  }
+
+  async function upload(create) {
+    if (!picked) { APP.toast("请先选择 PDF 文件", "err"); return; }
+    const fd = new FormData();
+    fd.append("file", picked);
+    fd.append("create", create ? "true" : "false");
+    fd.append("title", document.getElementById("title").value.trim());
+    const box = document.getElementById("result");
+    box.innerHTML = "<div class='small muted'>解析中…（文本型 PDF 通常 1-3 秒）</div>";
+    const res = await APP.api("/api/resumes/import", { method: "POST", body: fd });
+    if (!APP.ok(res)) { box.innerHTML = "<div class='empty'>解析失败</div>"; return; }
+    renderResult(res.data, create ? "saved" : "preview");
+    if (create && res.data.resume) APP.toast("已保存为简历 #" + res.data.resume.id, "ok");
+  }
+
+  document.getElementById("uploadBtn").addEventListener("click", function () { upload(true); });
+  document.getElementById("previewBtn").addEventListener("click", function () { upload(false); });
+
+  document.getElementById("parsePaste").addEventListener("click", async function () {
+    const text = document.getElementById("pasteText").value.trim();
+    if (!text) { APP.toast("请先粘贴文本", "err"); return; }
+    const fd = new FormData();
+    fd.append("text", text);
+    fd.append("create", document.getElementById("createOnPaste").checked ? "true" : "false");
+    fd.append("title", document.getElementById("title").value.trim());
+    const box = document.getElementById("result");
+    box.innerHTML = "<div class='small muted'>解析中…</div>";
+    const res = await APP.api("/api/resumes/import", { method: "POST", body: fd });
+    if (!APP.ok(res)) { box.innerHTML = "<div class='empty'>解析失败</div>"; return; }
+    renderResult(res.data, res.data.resume ? "saved" : "preview");
+  });
+})();
+</script>
+{% endblock %}

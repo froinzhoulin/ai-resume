@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block subtitle %}模块 3.5 · SQLite FTS5 全文检索（简历正文 + 版本快照）{% endblock %}
+{% block content %}
+<div class="card">
+  <form method="get" action="/search" class="row">
+    <input type="text" name="q" class="grow" value="{{ q }}" placeholder="搜索技能、公司、项目关键词，如「分库分表」「Redis」「供应链」">
+    <button class="btn primary" type="submit">检索</button>
+  </form>
+  <p class="hint" style="margin:8px 0 0">
+    检索引擎：{{ result.engine }}{% if result.engine == 'fts5' %}（FTS5 trigram 分词，支持中文词组如「分库分表」）{% elif result.engine == 'like' %}（查询串少于 3 字符，已改用 LIKE 匹配）{% else %}（FTS5 未命中，已用 LIKE 兜底）{% endif %}
+  </p>
+</div>
+
+<div class="card">
+  <h2>结果 <span class="badge ghost">{{ result.total }}</span></h2>
+  {% if result.records %}
+    {% for item in result.records %}
+    <div class="bullet-item">
+      <div><span class="badge {{ 'ok' if item.entity == 'resume' else '' }}">{{ '简历' if item.entity == 'resume' else '版本' }}</span>
+        <a href="{{ item.link }}"><strong>{{ item.title }}</strong></a>
+      </div>
+      {% if item.snippet %}<div class="small" style="margin-top:4px">{{ item.snippet|safe }}</div>{% endif %}
+      <div class="small muted">{{ item.subtitle or '' }}</div>
+    </div>
+    {% endfor %}
+  {% else %}
+    <div class="empty">
+      {% if q %}没有匹配「{{ q }}」的内容。{% else %}输入关键词开始检索。{% endif %}
+    </div>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>索引维护</h2>
+  <div class="row">
+    <button class="btn" id="reindex">重建全文索引</button>
+    <span class="small muted">修改简历/版本后会自动增量更新索引；如手动改过数据库可用此按钮全量重建。</span>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+document.getElementById("reindex").addEventListener("click", async function () {
+  const res = await APP.api("/api/search/reindex", { method: "POST" });
+  if (APP.ok(res)) APP.toast("已重建：" + res.data.resumes + " 份简历 / " + res.data.versions + " 个版本", "ok");
+});
+</script>
+{% endblock %}

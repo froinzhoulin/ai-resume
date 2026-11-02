@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+{% block subtitle %}模块 2.3 / 2.4 / 2.5 / 2.6 / 2.7 / 2.8 / 2.9 + 模块 4.3 匹配打分{% endblock %}
+{% block actions %}<button class="btn primary" id="runBtn">开始分析</button>{% endblock %}
+{% block content %}
+<div class="split">
+  <div>
+    <div class="card">
+      <h2>1. 选择简历</h2>
+      <div class="row">
+        <select id="resumeSel" class="grow">
+          <option value="">（使用默认最新版本）</option>
+          {% for r in resumes %}<option value="{{ r.id }}" {{ 'selected' if preset_resume_id and preset_resume_id|int == r.id else '' }}>{{ r.title }}</option>{% endfor %}
+        </select>
+        <select id="versionSel" style="width:auto"><option value="">默认版本</option></select>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>2. 粘贴目标岗位 JD</h2>
+      <textarea id="jd" rows="14" placeholder="把 JD 全文粘进来：岗位职责 + 任职要求 + 加分项。关键词覆盖率、语义相似度、匹配分都基于这段文本。"></textarea>
+      <div class="grid c2" style="margin-top:8px">
+        <div><label>公司（可选，用于存入岗位库）</label><input type="text" id="company"></div>
+        <div><label>岗位名称（可选）</label><input type="text" id="jobTitle"></div>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <label class="row small" style="margin:0"><input type="checkbox" id="saveJob" style="width:auto" checked> 存入岗位库（自动去重，投递时可留存 JD 快照）</label>
+        <label class="row small" style="margin:0"><input type="checkbox" id="useLlm" style="width:auto" checked> 改写建议使用 LLM（未配置则自动用规则）</label>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <button class="btn primary" id="runBtn2">开始分析</button>
+        <button class="btn" id="tailorBtn">按 JD 裁剪 bullet</button>
+        <button class="btn" id="rewriteBtn">生成改写建议</button>
+        <button class="btn" id="followupBtn">HR 可能追问</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>3. 操作</h2>
+      <div id="actions" class="small muted">分析后这里会显示可执行的下一步（保存版本、生成投递记录等）。</div>
+    </div>
+  </div>
+
+  <div>
+    <div class="card" id="scoreCard">
+      <h2>匹配总览</h2>
+      <div id="scoreBox"><div class="empty">左侧粘贴 JD 后点击「开始分析」。</div></div>
+    </div>
+    <div class="card">
+      <h2>关键词覆盖率（2.3）</h2>
+      <div id="coverageBox"><div class="small muted">-</div></div>
+    </div>
+    <div class="card">
+      <h2>要点诊断（2.5 / 2.6）</h2>
+      <div id="bulletBox"><div class="small muted">-</div></div>
+    </div>
+    <div class="card">
+      <h2>ATS 兼容性（2.8）</h2>
+      <div id="atsBox"><div class="small muted">-</div></div>
+    </div>
+    <div class="card">
+      <h2>改写建议与 HR 追问（2.7 / 2.9）</h2>
+      <div id="rewriteBox"><div class="small muted">点击「生成改写建议」。</div></div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+window.__PRESET_PROFILE__ = {{ (preset_profile|tojson) if preset_profile else 'null' }};
+</script>
+<script src="/static/analyze.js"></script>
+{% endblock %}

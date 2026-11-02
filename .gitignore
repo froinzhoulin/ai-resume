@@ -1,0 +1,11 @@
+# 忽略本地产物
+.venv/
+.work/
+.tmp/
+data/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.DS_Store
+Thumbs.db
