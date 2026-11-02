@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import re
-import shutil
 import sqlite3
 import zipfile
 from html import escape
@@ -16,7 +15,33 @@ from ..utils import dedupe, jdumps, jloads, norm_space, now_iso, now_stamp, safe
 # ------------------------------------------------------------------ 简历
 
 
-def _resume_row(row: sqlite3.Row, *, with_stats: bool = False, with_versions: bool = False) -> dict[str, Any]:
+def _resume_versions_stats(ids: list[int]) -> tuple[dict[int, int], dict[int, dict[str, Any]]]:
+    """批量取版本数与默认版本：列表页每行 2 次查询收敛为整页 2 次。"""
+    counts: dict[int, int] = {}
+    defaults: dict[int, dict[str, Any]] = {}
+    ids = [int(i) for i in ids if i]
+    if not ids:
+        return counts, defaults
+    marks = ", ".join("?" for _ in ids)
+    for r in db.query(
+        f"SELECT resume_id, COUNT(*) AS c FROM versions WHERE resume_id IN ({marks}) GROUP BY resume_id", ids
+    ):
+        counts[int(r["resume_id"])] = int(r["c"])
+    for r in db.query(
+        f"SELECT id, name, resume_id FROM versions WHERE resume_id IN ({marks}) AND is_default = 1", ids
+    ):
+        defaults[int(r["resume_id"])] = {"id": r["id"], "name": r["name"]}
+    return counts, defaults
+
+
+def _resume_row(
+    row: sqlite3.Row,
+    *,
+    with_stats: bool = False,
+    with_versions: bool = False,
+    version_counts: dict[int, int] | None = None,
+    default_versions: dict[int, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     profile = normalize_profile(jloads(row["profile"], {}))
     item = {
         "id": row["id"],
@@ -31,8 +56,11 @@ def _resume_row(row: sqlite3.Row, *, with_stats: bool = False, with_versions: bo
     }
     if with_stats:
         item["stats"] = profile_stats(profile)
-        item["version_count"] = db.query_one("SELECT COUNT(*) AS c FROM versions WHERE resume_id = ?", (row["id"],))["c"]
-        default = db.query_one("SELECT id, name FROM versions WHERE resume_id = ? AND is_default = 1 LIMIT 1", (row["id"],))
+        if version_counts is None or default_versions is None:
+            version_counts, default_versions = _resume_versions_stats([int(row["id"])])
+        resume_id = int(row["id"])
+        item["version_count"] = version_counts.get(resume_id, 0)
+        default = default_versions.get(resume_id)
         item["default_version"] = {"id": default["id"], "name": default["name"]} if default else None
     if with_versions:
         item["versions"] = list_versions(int(row["id"]))
@@ -45,12 +73,14 @@ def list_resumes(*, include_archived: bool = False, query: str = "", limit: int 
     if not include_archived:
         sql += " AND is_archived = 0"
     if query.strip():
-        sql += " AND (title LIKE ? OR owner_name LIKE ? OR profile LIKE ?)"
-        like = f"%{query.strip()}%"
+        sql += " AND (title LIKE ? ESCAPE '\\' OR owner_name LIKE ? ESCAPE '\\' OR profile LIKE ? ESCAPE '\\')"
+        like = f"%{db.esc_like(query.strip())}%"
         params += [like, like, like]
     sql += " ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?"
     params += [limit, offset]
-    return [_resume_row(r, with_stats=True) for r in db.query(sql, params)]
+    rows = db.query(sql, params)
+    counts, defaults = _resume_versions_stats([int(r["id"]) for r in rows])
+    return [_resume_row(r, with_stats=True, version_counts=counts, default_versions=defaults) for r in rows]
 
 
 def get_resume(resume_id: int, *, with_versions: bool = False) -> dict[str, Any]:
@@ -101,7 +131,7 @@ def update_resume(resume_id: int, patch: dict[str, Any]) -> dict[str, Any]:
     data: dict[str, Any] = {"updated_at": now_iso()}
     if "title" in patch and patch["title"] is not None:
         data["title"] = norm_space(str(patch["title"])) or current["title"]
-    if "lang" in patch and patch["lang"]:
+    if patch.get("lang"):
         data["lang"] = str(patch["lang"])
     if "tags" in patch and patch["tags"] is not None:
         data["tags"] = jdumps(patch["tags"] if isinstance(patch["tags"], list) else [])
@@ -118,11 +148,13 @@ def update_resume(resume_id: int, patch: dict[str, Any]) -> dict[str, Any]:
 
 
 def delete_resume(resume_id: int) -> None:
-    db.fts_delete("resume", resume_id)
-    for row in db.query("SELECT id FROM versions WHERE resume_id = ?", (resume_id,)):
-        db.fts_delete("version", int(row["id"]))
-    db.execute("DELETE FROM resumes WHERE id = ?", (resume_id,))
-    log_event(resume_id=None, kind="delete", message=f"删除简历 #{resume_id}")
+    # 索引清理 → 级联删除 → 日志，同生共死：只删库不删索引会留下幽灵检索结果
+    with db.tx():
+        db.fts_delete("resume", resume_id)
+        for row in db.query("SELECT id FROM versions WHERE resume_id = ?", (resume_id,)):
+            db.fts_delete("version", int(row["id"]))
+        db.execute("DELETE FROM resumes WHERE id = ?", (resume_id,))
+        log_event(resume_id=None, kind="delete", message=f"删除简历 #{resume_id}")
 
 
 # ------------------------------------------------------------------ 版本（3.1 / 3.2）
@@ -140,7 +172,7 @@ def _version_row(row: sqlite3.Row, *, with_profile: bool = True) -> dict[str, An
         "is_default": bool(row["is_default"]),
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
-        "source_hash": row["source_hash"] if "source_hash" in row.keys() else "",
+        "source_hash": row["source_hash"] if "source_hash" in row.keys() else "",  # noqa: SIM118 -- sqlite3.Row 直接 in 查的是值
     }
     if with_profile:
         profile = normalize_profile(jloads(row["profile"], {}))
@@ -245,12 +277,15 @@ def update_version(version_id: int, patch: dict[str, Any]) -> dict[str, Any]:
         prof = normalize_profile(patch["profile"])
         data["profile"] = jdumps(prof)
         data["source_hash"] = sha1(profile_to_text(prof))
-    if patch.get("is_default"):
-        row = db.query_one("SELECT resume_id FROM versions WHERE id = ?", (version_id,))
-        if row:
-            db.execute("UPDATE versions SET is_default = 0 WHERE resume_id = ?", (row["resume_id"],))
-        data["is_default"] = 1
-    db.update("versions", version_id, data)
+    # 设默认的两步写（清旧默认 + 写新默认）必须同生共死：
+    # 中途失败会留下"两个默认"或"没有默认"。
+    with db.tx():
+        if patch.get("is_default"):
+            row = db.query_one("SELECT resume_id FROM versions WHERE id = ?", (version_id,))
+            if row:
+                db.execute("UPDATE versions SET is_default = 0 WHERE resume_id = ?", (row["resume_id"],))
+            data["is_default"] = 1
+        db.update("versions", version_id, data)
     version = get_version(version_id)
     reindex_version(version_id)
     return version
@@ -286,15 +321,37 @@ def get_default_profile(resume_id: int | None = None) -> dict[str, Any]:
 # ------------------------------------------------------------------ 投递看板（3.3 / 3.2）
 
 
-def _application_row(row: sqlite3.Row) -> dict[str, Any]:
-    version = None
-    if row["version_id"]:
-        v = db.query_one("SELECT id, name, template, lang FROM versions WHERE id = ?", (row["version_id"],))
-        version = dict(v) if v else None
-    resume = None
-    if row["resume_id"]:
-        r = db.query_one("SELECT id, title FROM resumes WHERE id = ?", (row["resume_id"],))
-        resume = dict(r) if r else None
+def _application_refs(rows: list[sqlite3.Row]) -> tuple[dict[int, dict[str, Any]], dict[int, dict[str, Any]]]:
+    """批量取投递关联的版本/简历：每行 2 次查询收敛为整页 2 次（按 id 建映射）。"""
+    version_ids = sorted({int(r["version_id"]) for r in rows if r["version_id"]})
+    resume_ids = sorted({int(r["resume_id"]) for r in rows if r["resume_id"]})
+    versions: dict[int, dict[str, Any]] = {}
+    resumes: dict[int, dict[str, Any]] = {}
+    if version_ids:
+        marks = ", ".join("?" for _ in version_ids)
+        for v in db.query(
+            f"SELECT id, name, template, lang FROM versions WHERE id IN ({marks})", version_ids
+        ):
+            versions[int(v["id"])] = dict(v)
+    if resume_ids:
+        marks = ", ".join("?" for _ in resume_ids)
+        for r in db.query(
+            f"SELECT id, title FROM resumes WHERE id IN ({marks})", resume_ids
+        ):
+            resumes[int(r["id"])] = dict(r)
+    return versions, resumes
+
+
+def _application_row(
+    row: sqlite3.Row,
+    *,
+    versions: dict[int, dict[str, Any]] | None = None,
+    resumes: dict[int, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    if versions is None or resumes is None:
+        versions, resumes = _application_refs([row])
+    version = versions.get(int(row["version_id"])) if row["version_id"] else None
+    resume = resumes.get(int(row["resume_id"])) if row["resume_id"] else None
     return {
         "id": row["id"],
         "company": row["company"],
@@ -309,7 +366,7 @@ def _application_row(row: sqlite3.Row) -> dict[str, Any]:
         "jd_id": row["jd_id"],
         "match_score": row["match_score"],
         "match_detail": jloads(row["match_detail"], {}),
-        "jd_snapshot": row["jd_snapshot"] if "jd_snapshot" in row.keys() else "",
+        "jd_snapshot": row["jd_snapshot"] if "jd_snapshot" in row.keys() else "",  # noqa: SIM118 -- sqlite3.Row 直接 in 查的是值
         "contact": row["contact"],
         "note": row["note"],
         "applied_at": row["applied_at"],
@@ -332,12 +389,14 @@ def list_applications(
         sql += " AND status = ?"
         params.append(status)
     if query.strip():
-        sql += " AND (company LIKE ? OR role LIKE ? OR note LIKE ?)"
-        like = f"%{query.strip()}%"
+        sql += " AND (company LIKE ? ESCAPE '\\' OR role LIKE ? ESCAPE '\\' OR note LIKE ? ESCAPE '\\')"
+        like = f"%{db.esc_like(query.strip())}%"
         params += [like, like, like]
     sql += " ORDER BY sort_order ASC, id DESC LIMIT ? OFFSET ?"
     params += [limit, offset]
-    return [_application_row(r) for r in db.query(sql, params)]
+    rows = db.query(sql, params)
+    versions, resumes = _application_refs(rows)
+    return [_application_row(r, versions=versions, resumes=resumes) for r in rows]
 
 
 def board() -> dict[str, Any]:
@@ -421,21 +480,23 @@ def create_application(data: dict[str, Any]) -> dict[str, Any]:
     }
     if not payload["company"] and not payload["role"]:
         raise ValueError("公司与岗位至少填写一个")
-    app_id = db.insert("applications", payload)
-    item = get_application(app_id)
-    log_event(
-        application_id=app_id,
-        resume_id=item["resume_id"],
-        version_id=item["version_id"],
-        kind="create",
-        to_status=item["status"],
-        message=f"新建投递：{item['company']} · {item['role']}",
-    )
+    # 插入 → 读回 → 写日志，同生共死：只插记录不写日志会让时间线缺第一条
+    with db.tx():
+        app_id = db.insert("applications", payload)
+        item = get_application(app_id)
+        log_event(
+            application_id=app_id,
+            resume_id=item["resume_id"],
+            version_id=item["version_id"],
+            kind="create",
+            to_status=item["status"],
+            message=f"新建投递：{item['company']} · {item['role']}",
+        )
     return item
 
 
 def update_application(app_id: int, patch: dict[str, Any]) -> dict[str, Any]:
-    from ..lexicon import STATUS_ORDER, STATUS_LABELS
+    from ..lexicon import STATUS_LABELS, STATUS_ORDER
 
     current = get_application(app_id)
     data: dict[str, Any] = {"updated_at": now_iso()}
@@ -604,11 +665,11 @@ def search(query: str, *, limit: int = 40, entity: str = "") -> dict[str, Any]:
 
     if not items:
         # LIKE 兜底：短查询、或 FTS 未命中（如仅出现在标题里）
-        like = f"%{q}%"
+        like = f"%{db.esc_like(q)}%"
         if engine == "fts5":
             engine = "fts5+like"
         for row in db.query(
-            "SELECT id, title, profile FROM resumes WHERE title LIKE ? OR profile LIKE ? ORDER BY updated_at DESC LIMIT ?",
+            "SELECT id, title, profile FROM resumes WHERE title LIKE ? ESCAPE '\\' OR profile LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT ?",
             (like, like, limit),
         ):
             items.append(
@@ -685,25 +746,35 @@ def backup() -> dict[str, Any]:
     ts = now_stamp()
     name = safe_filename(f"ai-resume-backup-{ts}.zip")
     target = config.BACKUP_DIR / name
-    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as zf:
-        db.get_conn().execute("PRAGMA wal_checkpoint(FULL)")
-        if config.DB_PATH.exists():
-            zf.write(config.DB_PATH, "app.db")
-        if config.CONFIG_PATH.exists():
-            zf.write(config.CONFIG_PATH, "config.json")
-        meta = {
-            "created_at": now_iso(),
-            "version": 1,
-            "counts": {
-                "resumes": db.query_one("SELECT COUNT(*) c FROM resumes")["c"],
-                "versions": db.query_one("SELECT COUNT(*) c FROM versions")["c"],
-                "applications": db.query_one("SELECT COUNT(*) c FROM applications")["c"],
-                "jobs": db.query_one("SELECT COUNT(*) c FROM job_descriptions")["c"],
-            },
-        }
-        import json
+    # 先用 sqlite 在线备份 API 产出一致性快照，再进 ZIP。直接 zip 活跃的 WAL 库时，
+    # checkpoint 与读文件之间若发生并发写（如每次 LLM 调用都会 INSERT 一行审计），
+    # 会产出主库与 WAL 不一致的撕裂备份——备份恰好在最需要它的时候不可用。
+    tmp_db = target.with_suffix(".tmp.db")
+    try:
+        dst = sqlite3.connect(tmp_db)
+        try:
+            db.get_conn().backup(dst)
+        finally:
+            dst.close()
+        with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.write(tmp_db, "app.db")
+            if config.CONFIG_PATH.exists():
+                zf.write(config.CONFIG_PATH, "config.json")
+            meta = {
+                "created_at": now_iso(),
+                "version": 1,
+                "counts": {
+                    "resumes": db.query_one("SELECT COUNT(*) c FROM resumes")["c"],
+                    "versions": db.query_one("SELECT COUNT(*) c FROM versions")["c"],
+                    "applications": db.query_one("SELECT COUNT(*) c FROM applications")["c"],
+                    "jobs": db.query_one("SELECT COUNT(*) c FROM job_descriptions")["c"],
+                },
+            }
+            import json
 
-        zf.writestr("meta.json", json.dumps(meta, ensure_ascii=False, indent=2))
+            zf.writestr("meta.json", json.dumps(meta, ensure_ascii=False, indent=2))
+    finally:
+        tmp_db.unlink(missing_ok=True)
     return {"filename": name, "path": str(target), "size": target.stat().st_size}
 
 

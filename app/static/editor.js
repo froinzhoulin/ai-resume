@@ -91,7 +91,7 @@
     const src = (profile.basics && profile.basics.photo) || "";
     if (src) {
       box.classList.add("has-photo");
-      box.style.backgroundImage = "url(\"" + src.replace(/"/g, "%22") + "\")";
+      box.style.backgroundImage = "url(\"" + src.replace(/\\/g, "%5C").replace(/"/g, "%22") + "\")";
     } else {
       box.classList.remove("has-photo");
       box.style.backgroundImage = "";
@@ -356,7 +356,7 @@
   async function renderVersions() {
     if (!currentId) return;
     const res = await APP.api("/api/resumes/" + currentId + "/versions");
-    if (!res.ok) return;
+    if (!res.ok) { APP.toast(res.error || "版本列表加载失败", "err"); return; }
     const box = document.getElementById("versionList");
     box.innerHTML = "<table><thead><tr><th>版本</th><th>模板</th><th>操作</th></tr></thead><tbody>" +
       res.data.map(function (v) {
@@ -406,6 +406,7 @@
   document.getElementById("applyJson").addEventListener("click", function () {
     try {
       const data = JSON.parse(document.getElementById("jsonBox").value);
+      if (!data || typeof data !== "object" || Array.isArray(data)) { APP.toast("JSON 根节点必须是对象", "err"); return; }
       Object.keys(profile).forEach(function (k) { delete profile[k]; });
       Object.assign(profile, data);
       fillAll();
@@ -485,7 +486,7 @@
     if (!APP.ok(res)) { box.innerHTML = ""; return; }
     const r = res.data;
     box.innerHTML = "<div class='row'><span class='badge ok'>" + kind.toUpperCase() + " 完成</span>" +
-      "<a class='btn small primary' href='" + r.url + "' target='_blank'>打开 / 下载</a>" +
+      "<a class='btn small primary' href='" + APP.esc(r.url) + "' target='_blank'>打开 / 下载</a>" +
       "<span class='small muted'>" + APP.esc(r.display_name || "") + (r.pages ? " · " + r.pages + " 页" : "") + "</span></div>";
     if (r.version) renderVersions();
   }
@@ -497,9 +498,12 @@
     tailorBtn.addEventListener("click", async function () {
       const jd = document.getElementById("jdBox").value.trim();
       if (!jd) { APP.toast("请先粘贴 JD", "err"); return; }
+      const saved = await save(true);
+      const id = currentId || (saved && saved.id);
+      if (!id) { APP.toast("请先保存简历", "err"); return; }
       const box = document.getElementById("tailorResult");
       box.innerHTML = "<span class='small muted'>计算中…</span>";
-      const res = await APP.api("/api/resumes/" + currentId + "/tailor", {
+      const res = await APP.api("/api/resumes/" + id + "/tailor", {
         method: "POST",
         body: { jd_text: jd, keep_ratio: Number(document.getElementById("keepRatio").value), profile: collectAll() }
       });

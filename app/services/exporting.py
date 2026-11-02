@@ -7,16 +7,17 @@ from __future__ import annotations
 
 import os
 import uuid
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 from urllib.parse import quote
 
 from .. import config
 from ..render import base as render_base
 from ..render import docx as docx_render
 from ..render import pdf as pdf_render
-from ..schemas import TEMPLATES, normalize_profile
+from ..schemas import normalize_profile
 from ..utils import norm_space, now_iso, now_stamp, safe_filename
 
 PART_SUFFIX = ".part"
@@ -183,7 +184,6 @@ def delete_export(filename: str) -> bool:
 
 
 def suggest_version_name(profile: dict[str, Any], template: str, jd_title: str = "") -> str:
-    prof = normalize_profile(profile)
     date = now_iso()[:10]
     tail = norm_space(jd_title)[:20]
     label = {"cn_pro": "中文专业版", "en_min": "English Minimal"}.get(template, template)

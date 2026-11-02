@@ -18,11 +18,11 @@ from ..utils import dedupe, norm_space, split_sentences
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 PHONE_RE = re.compile(r"(?:\+?86[-\s]?)?1[3-9]\d{9}(?!\d)")
-URL_RE = re.compile(r"(?:https?://|www\.)[^\s，。；)】]+|(?:github|gitee|linkedin)\.com/[^\s，。；)】]+", re.I)
+URL_RE = re.compile(r"(?:https?://|www\.)[^\s，。；)】]+|(?:github|gitee|linkedin)\.com/[^\s，。；)】]+", re.IGNORECASE)
 DATE_RANGE_RE = re.compile(
     r"((?:19|20)\d{2}\s*[./年\-]\s*(?:0?[1-9]|1[0-2])?\s*月?)\s*(?:-|—|–|~|至|到|to)\s*"
     r"(((?:19|20)\d{2}\s*[./年\-]\s*(?:0?[1-9]|1[0-2])?\s*月?)|至今|现在|present|now)",
-    re.I,
+    re.IGNORECASE,
 )
 SINGLE_DATE_RE = re.compile(r"(?:19|20)\d{2}\s*[./年\-]\s*(?:0?[1-9]|1[0-2])?\s*月?")
 SALARY_RE = re.compile(r"\d+\s*[-~至]\s*\d+\s*[kK万]|面议|\d+\s*[kK]\s*[-~]\s*\d+\s*[kK]")
@@ -174,7 +174,7 @@ def parse_resume_text(text: str) -> dict[str, Any]:
                 break
     if not basics["headline"]:
         for ln in head_lines[:6]:
-            if re.search(r"(工程师|经理|主管|总监|架构师|分析师|设计师|运营|销售|顾问|助理|专员|developer|engineer|manager)", ln, re.I) and len(ln) <= 40:
+            if re.search(r"(工程师|经理|主管|总监|架构师|分析师|设计师|运营|销售|顾问|助理|专员|developer|engineer|manager)", ln, re.IGNORECASE) and len(ln) <= 40:
                 basics["headline"] = ln
                 break
 
@@ -241,7 +241,7 @@ def _split_sections(lines: list[str]) -> tuple[dict[str, list[str]], list[int]]:
 
 
 def _match_heading(line: str) -> str | None:
-    raw = line.strip().strip("【】[]|·—－-— ").strip()
+    raw = line.strip().strip("【】[]|·—－-— ").strip()  # noqa: B005 -- 字符集两端剥离是有意为之
     if not raw or len(raw) > 24:
         return None
     low = raw.lower().rstrip("：:")

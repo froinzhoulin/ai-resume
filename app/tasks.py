@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import traceback
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from typing import Any
 
 from . import db
@@ -51,9 +51,23 @@ async def stop() -> None:
         _worker.cancel()
         try:
             await _worker
-        except (asyncio.CancelledError, Exception):
+        except asyncio.CancelledError:
             pass
         _worker = None
+    # 队列里还没跑的任务与执行中的任务都标记为中断，避免状态永远停在 queued/running
+    if _queue is not None:
+        while not _queue.empty():
+            try:
+                tid, _, _ = _queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            update_task(tid, status="failed", message="已中断", error="服务正在关闭，任务未执行")
+    for tid, task in list(_running.items()):
+        update_task(tid, status="failed", message="已中断", error="服务正在关闭，任务被中断")
+        task.cancel()
+    if _running:
+        await asyncio.gather(*_running.values(), return_exceptions=True)
+    _running.clear()
     _queue = None
 
 
@@ -183,31 +197,49 @@ async def run_task(
     *,
     message: str = "排队中",
 ) -> str:
-    """把同步函数放进线程池执行，自动维护任务状态并广播。"""
+    """把同步函数放进线程池串行执行，自动维护任务状态并广播。
+
+    任务经 _consume 串行消化（并发导出会抢 CPU/磁盘），入队后立即返回；
+    进度通过 WebSocket 广播或 GET /api/tasks/{id} 轮询。
+    """
     task_id = create_task(kind, message)
     emit({"type": "task.update", "task": get_task(task_id)})
-
-    async def _runner() -> None:
-        update_task(task_id, status="running", progress=1, message="开始处理")
-        try:
-            result = await asyncio.to_thread(fn, _progress(task_id))
-            update_task(task_id, status="done", progress=100, message="完成", result=result or {})
-            emit({"type": "task.done", "task": get_task(task_id)})
-        except Exception as exc:  # noqa: BLE001
-            tb = traceback.format_exc(limit=6)
-            print(f"[task:{kind}] 失败: {exc}\n{tb}")
-            update_task(task_id, status="failed", message="失败", error=f"{exc}")
-            emit({"type": "task.failed", "task": get_task(task_id)})
-        finally:
-            _running.pop(task_id, None)
-
-    _running[task_id] = asyncio.create_task(_runner(), name=f"task-{kind}-{task_id}")
+    if _queue is None:
+        # 队列未就绪（极端时序/单测直调）：退化为立即执行
+        _spawn(task_id, kind, fn)
+    else:
+        _queue.put_nowait((task_id, kind, fn))
     return task_id
 
 
+def _spawn(task_id: str, kind: str, fn: Callable[[ProgressFn], Any]) -> None:
+    _running[task_id] = asyncio.create_task(_run_one(task_id, kind, fn), name=f"task-{kind}-{task_id}")
+
+
+async def _run_one(task_id: str, kind: str, fn: Callable[[ProgressFn], Any]) -> None:
+    update_task(task_id, status="running", progress=1, message="开始处理")
+    try:
+        result = await asyncio.to_thread(fn, _progress(task_id))
+        update_task(task_id, status="done", progress=100, message="完成", result=result or {})
+        emit({"type": "task.done", "task": get_task(task_id)})
+    except Exception as exc:  # noqa: BLE001
+        tb = traceback.format_exc(limit=6)
+        print(f"[task:{kind}] 失败: {exc}\n{tb}")
+        update_task(task_id, status="failed", message="失败", error=f"{exc}")
+        emit({"type": "task.failed", "task": get_task(task_id)})
+    finally:
+        _running.pop(task_id, None)
+
+
 async def _consume() -> None:
-    """占位消费者：保留队列结构，便于后续接入串行化/限流。"""
+    """串行消费者：取一个任务、跑完、再取下一个。"""
     assert _queue is not None
     while True:
-        await _queue.get()
+        task_id, kind, fn = await _queue.get()
         _queue.task_done()
+        _spawn(task_id, kind, fn)
+        task = _running.get(task_id)
+        if task is not None:
+            # await 直接传播取消：停机时 _consume 与当前任务一起被 cancel，
+            # 收尾由 stop()（标记状态）与 _run_one 的 finally（清理 _running）完成
+            await task

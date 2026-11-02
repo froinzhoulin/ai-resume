@@ -37,7 +37,7 @@ tempfile.gettempdir = lambda: _BASE  # type: ignore[assignment]
 os.environ["TMPDIR"] = _BASE
 
 sys.argv = [sys.argv[0]] + sys.argv[1:]
-from pip._internal.cli.main import main as pip_main  # noqa: E402
+from pip._internal.cli.main import main as pip_main
 
 if __name__ == "__main__":
     sys.exit(pip_main(sys.argv[1:]))

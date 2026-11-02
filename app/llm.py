@@ -9,6 +9,7 @@ import json
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -33,6 +34,9 @@ def _endpoint(base_url: str) -> str:
     base = (base_url or "").strip().rstrip("/")
     if not base:
         raise LLMError("未配置 Base URL")
+    if urllib.parse.urlsplit(base).scheme not in ("http", "https"):
+        # urlopen 会照单全收 file:// 等 scheme，等于把本地文件读回来当响应
+        raise LLMError(f"Base URL 仅支持 http/https：{base}")
     if base.endswith("/chat/completions"):
         return base
     if base.endswith("/v1"):
@@ -65,7 +69,7 @@ def chat(
     payload: dict[str, Any] = {
         "model": cfg.get("model"),
         "messages": messages,
-        "temperature": float(cfg.get("temperature") or 0.3),
+        "temperature": float(cfg["temperature"]) if cfg.get("temperature") is not None else 0.3,
         "max_tokens": max_tokens,
         "stream": False,
     }
@@ -85,15 +89,17 @@ def chat(
         detail = exc.read().decode("utf-8", "replace")[:300]
         _audit(scene, str(cfg.get("model")), False, int((time.perf_counter() - started) * 1000), f"HTTP {exc.code}: {detail}")
         raise LLMError(f"LLM 返回 HTTP {exc.code}：{detail}") from exc
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         _audit(scene, str(cfg.get("model")), False, int((time.perf_counter() - started) * 1000), str(exc))
         raise LLMError(f"LLM 调用失败：{exc}") from exc
 
-    _audit(scene, str(cfg.get("model")), True, int((time.perf_counter() - started) * 1000))
     try:
-        return body["choices"][0]["message"]["content"] or ""
+        content = body["choices"][0]["message"]["content"] or ""
     except (KeyError, IndexError, TypeError) as exc:
+        _audit(scene, str(cfg.get("model")), False, int((time.perf_counter() - started) * 1000), f"响应结构异常: {str(body)[:200]}")
         raise LLMError(f"LLM 响应结构异常：{str(body)[:200]}") from exc
+    _audit(scene, str(cfg.get("model")), True, int((time.perf_counter() - started) * 1000))
+    return content
 
 
 def extract_json(text: str) -> Any:
@@ -101,7 +107,7 @@ def extract_json(text: str) -> Any:
     if not text:
         raise LLMError("空响应")
     cleaned = text.strip()
-    fence = re.search(r"```(?:json)?\s*(.+?)```", cleaned, re.S)
+    fence = re.search(r"```(?:json)?\s*(.+?)```", cleaned, re.DOTALL)
     if fence:
         cleaned = fence.group(1).strip()
     try:

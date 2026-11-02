@@ -90,8 +90,13 @@ def render(profile: dict[str, Any], styles, lang: str = "en", photo_cache: dict 
             )
 
     for block in profile.get("custom") or []:
-        flow += section_heading(block.get("heading") or "", styles)
-        for item in block.get("items") or []:
+        items = block.get("items") or []
+        heading_text = (block.get("heading") or "").strip()
+        if not heading_text and not items:
+            continue
+        if heading_text:
+            flow += section_heading(heading_text, styles)
+        for item in items:
             flow.append(bullet_flow(item, styles, marker="–"))
 
     return flow

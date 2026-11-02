@@ -111,7 +111,7 @@ def main() -> int:
               f"{exported.get('data', {}).get('pages')} 页 / {exported.get('data', {}).get('size')} bytes")
         url = exported.get("data", {}).get("url", "")
         check("导出 URL 不含 .part", bool(url) and ".part" not in url, url)
-        status, blob, headers = request(url, raw=True)
+        status, blob, _ = request(url, raw=True)
         check("导出文件可下载且是有效 PDF", status == 200 and blob[:4] == b"%PDF", f"{len(blob)} bytes")
         status, listing, _ = request("/api/exports")
         listing = listing if isinstance(listing, dict) else {}
@@ -161,7 +161,7 @@ def main() -> int:
         request(f"/api/applications/{aid}", "DELETE")
     for jid in created_jobs:
         request(f"/api/jobs/{jid}", "DELETE")
-    status, gone, _ = request(f"/api/resumes/{created_resumes[0]}") if created_resumes else (404, {}, {})
+    status, _, _ = request(f"/api/resumes/{created_resumes[0]}") if created_resumes else (404, {}, {})
     check("校验数据已清理", status == 404)
 
     print(f"\n{'=' * 56}")

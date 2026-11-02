@@ -45,7 +45,7 @@
     fVersion.innerHTML = "<option value=''>-</option>";
     if (!fResume.value) return;
     const res = await APP.api("/api/resumes/" + fResume.value + "/versions");
-    if (!res.ok) return;
+    if (!res.ok) { APP.toast(res.error || "版本列表加载失败", "err"); return; }
     res.data.forEach(function (v) {
       const o = document.createElement("option");
       o.value = v.id;

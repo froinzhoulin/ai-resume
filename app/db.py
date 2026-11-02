@@ -1,10 +1,12 @@
 """SQLite 连接管理与建表（5.1 本地数据库 / 3.5 FTS5 全文检索）。"""
 from __future__ import annotations
 
+import re
 import sqlite3
 import threading
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from typing import Any, Iterable, Iterator
+from typing import Any
 
 from . import config
 
@@ -204,8 +206,19 @@ def executemany(sql: str, seq: Iterable[Iterable[Any]]) -> None:
     get_conn().executemany(sql, [tuple(s) for s in seq])
 
 
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _check_ident(name: str, kind: str) -> str:
+    """表名 / 列名是拼进 SQL 的标识符，必须过白名单正则，杜绝调用方注入。"""
+    if not isinstance(name, str) or not _IDENT_RE.match(name):
+        raise ValueError(f"非法{kind}名: {name!r}")
+    return name
+
+
 def insert(table: str, data: dict[str, Any]) -> int:
-    cols = ", ".join(f'"{k}"' for k in data)
+    _check_ident(table, "表")
+    cols = ", ".join(f'"{_check_ident(k, "列")}"' for k in data)
     marks = ", ".join("?" for _ in data)
     cur = get_conn().execute(
         f'INSERT INTO "{table}" ({cols}) VALUES ({marks})', tuple(data.values())
@@ -216,19 +229,29 @@ def insert(table: str, data: dict[str, Any]) -> int:
 def update(table: str, row_id: int, data: dict[str, Any]) -> None:
     if not data:
         return
-    sets = ", ".join(f'"{k}" = ?' for k in data)
+    _check_ident(table, "表")
+    sets = ", ".join(f'"{_check_ident(k, "列")}" = ?' for k in data)
     get_conn().execute(
         f'UPDATE "{table}" SET {sets} WHERE id = ?', (*data.values(), row_id)
     )
 
 
+def esc_like(text: str) -> str:
+    """转义 LIKE 通配符（\\ % _），配合 `LIKE ? ESCAPE '\\'` 使用。"""
+    return str(text or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def init_db() -> None:
+    global _fts_available
     conn = get_conn()
     conn.executescript(SCHEMA)
     fts_migrated = _migrate_fts_tokenizer(conn)
+    _fts_available = None  # 迁移路径可能刚 DROP 过 search_index，先作废缓存
     try:
         conn.executescript(FTS_SCHEMA)
+        _fts_available = True
     except sqlite3.OperationalError as exc:  # 极端情况下 sqlite 未编译 FTS5 / 无 trigram
+        _fts_available = False
         print(f"[warn] FTS5(trigram) 不可用，全文检索将退化为 LIKE 查询: {exc}")
     # 轻量迁移：老库缺列时补齐
     _ensure_columns(
@@ -278,11 +301,17 @@ def _ensure_columns(table: str, columns: dict[str, str]) -> None:
             execute(f'ALTER TABLE "{table}" ADD COLUMN "{name}" {ddl}')
 
 
+_fts_available: bool | None = None  # None = 尚未判定（init_db 前），惰性查一次 sqlite_master
+
+
 def has_fts() -> bool:
-    row = query_one(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name='search_index'"
-    )
-    return row is not None
+    global _fts_available
+    if _fts_available is None:
+        _fts_available = (
+            query_one("SELECT name FROM sqlite_master WHERE type='table' AND name='search_index'")
+            is not None
+        )
+    return _fts_available
 
 
 # ---------------------------------------------------------------- FTS helpers
@@ -291,11 +320,13 @@ def has_fts() -> bool:
 def fts_upsert(entity: str, ref_id: int, title: str, body: str) -> None:
     if not has_fts():
         return
-    execute("DELETE FROM search_index WHERE entity = ? AND ref_id = ?", (entity, ref_id))
-    execute(
-        "INSERT INTO search_index (entity, ref_id, title, body) VALUES (?, ?, ?, ?)",
-        (entity, ref_id, title, body),
-    )
+    # DELETE+INSERT 同生共死：只删不插会丢检索条目；外层已开事务时内层直接复用
+    with tx():
+        execute("DELETE FROM search_index WHERE entity = ? AND ref_id = ?", (entity, ref_id))
+        execute(
+            "INSERT INTO search_index (entity, ref_id, title, body) VALUES (?, ?, ?, ?)",
+            (entity, ref_id, title, body),
+        )
 
 
 def fts_delete(entity: str, ref_id: int) -> None:

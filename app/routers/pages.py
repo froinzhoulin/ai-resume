@@ -11,7 +11,8 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 
 from .. import config, db, tasks
-from ..render import fonts, pdf as pdf_render
+from ..render import fonts
+from ..render import pdf as pdf_render
 from ..schemas import LANG_CHOICES, TEMPLATES, empty_profile
 from ..services import exporting, matching, repository
 
@@ -19,7 +20,7 @@ TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATE_DIR))
 pages = APIRouter()
 
-from ..lexicon import STATUS_LABELS, STATUS_ORDER  # noqa: E402
+from ..lexicon import STATUS_LABELS, STATUS_ORDER
 
 templates.env.globals.update(
     STATUS_LABELS=STATUS_LABELS,
@@ -236,7 +237,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         while True:
             try:
                 payload = await asyncio.wait_for(queue.get(), timeout=25)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 await websocket.send_text(json.dumps({"type": "ping"}, ensure_ascii=False))
                 continue
             await websocket.send_text(json.dumps(payload, ensure_ascii=False))

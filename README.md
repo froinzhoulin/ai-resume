@@ -35,6 +35,9 @@
 ## 自检
 
 ```powershell
+# 0) 单元/集成测试（离线，独立临时数据目录，不碰 data/ 与 .work/）
+.\.venv\Scripts\python.exe -m pytest
+
 # 1) 核心链路（离线，不启服务）：建库→录入→导出→反向解析→匹配→版本→检索→备份
 .\.venv\Scripts\python.exe smoke.py
 
@@ -43,9 +46,12 @@
 
 # 3) 专项回归（需先启动服务）：导出原子写 / PDF 四种版式解析 / 投递 JD 快照
 .\.venv\Scripts\python.exe tools\verify_fixes.py
+
+# 4) 静态检查（pytest/ruff 属开发依赖：pip install -r requirements-dev.txt）
+.\.venv\Scripts\python.exe -m ruff check .
 ```
 
-当前结果：`smoke.py` 76 项、`tools/http_check.py` 75 项、`tools/verify_fixes.py` 14 项，全部通过。
+当前结果：`pytest` 46 用例、`smoke.py` 92 项、`tools/http_check.py` 83 项、`tools/verify_fixes.py` 14 项全部通过，`ruff check` 0 告警。
 
 ## 需求覆盖
 

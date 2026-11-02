@@ -9,11 +9,11 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter
-from typing import Any, Iterable
+from typing import Any
 
 from . import lexicon
 from .schemas import collect_bullets, normalize_profile, profile_to_text
-from .utils import clamp, dedupe, fullwidth_to_half, norm_space, split_sentences, tokens
+from .utils import clamp, dedupe, fullwidth_to_half, norm_space
 
 ASCII_RE = re.compile(r"[a-z][a-z0-9+#._/-]{1,29}")
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -27,7 +27,7 @@ STOPWORDS = {
     "requirements", "requirement", "responsibilities", "responsibility", "job", "description", "company",
     "candidate", "candidates", "preferred", "required", "skill", "skills", "ability", "least", "etc",
     "and/or", "well-known", "related", "based", "including", "include", "new", "all", "any", "not",
-    "job", "title", "level", "senior", "junior", "middle", "full", "time", "remote", "hybrid", "salary",
+    "title", "level", "senior", "junior", "middle", "full", "time", "remote", "hybrid", "salary",
     "www", "http", "https", "com", "cn", "html", "pdf", "resume", "cv", "apply", "applying", "please",
     "we", "us", "it", "is", "be", "to", "of", "in", "on", "at", "as", "or", "an", "a", "by", "if",
 }
@@ -174,7 +174,6 @@ def extract_terms(text: str, limit: int = 40) -> list[str]:
 def extract_keywords(jd_text: str, limit: int = 24) -> list[dict[str, Any]]:
     """JD 关键词（含权重）：技能类权重高，普通词按频次加权。"""
     low = fullwidth_to_half(jd_text or "").lower()
-    total_lines = max(1, len([ln for ln in (jd_text or "").split("\n") if ln.strip()]))
     weights: dict[str, float] = {}
     kinds: dict[str, str] = {}
 
@@ -205,12 +204,12 @@ def extract_keywords(jd_text: str, limit: int = 24) -> list[dict[str, Any]]:
     terms = [i for i in items if i["kind"] != "skill"]
     keep = dedupe([i["term"] for i in (skills[: max(12, limit * 2 // 3)] + terms)])
     ordered = [i for i in items if i["term"] in keep]
-    return ordered[: max(limit, len(skills[:20]))]
+    return ordered[: max(limit, min(len(skills), 20))]
 
 
-def keyword_coverage(resume_text: str, jd_text: str, limit: int = 26) -> dict[str, Any]:
-    """2.3 关键词覆盖率检测。"""
-    keywords = extract_keywords(jd_text, limit=limit)
+def keyword_coverage(resume_text: str, jd_text: str, limit: int = 26, precomputed: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """2.3 关键词覆盖率检测。precomputed 可传入已提取的 JD 关键词（match 里复用），避免重复计算。"""
+    keywords = precomputed if precomputed is not None else extract_keywords(jd_text, limit=limit)
     low_resume = fullwidth_to_half(resume_text or "").lower()
     hit: list[dict[str, Any]] = []
     miss: list[dict[str, Any]] = []
@@ -545,11 +544,12 @@ def match_resume_to_jd(profile: dict[str, Any], jd_text: str) -> dict[str, Any]:
     """4.3 岗位-简历匹配打分（2.3 + 2.4 复用），返回总分与明细。"""
     p = normalize_profile(profile)
     resume_text = profile_to_text(p)
-    coverage = keyword_coverage(resume_text, jd_text)
+    jd_keywords = extract_keywords(jd_text, limit=60)
+    coverage = keyword_coverage(resume_text, jd_text, precomputed=jd_keywords[:26])
     similarity = semantic_similarity(resume_text, jd_text)
     quant = _bullet_signals_aggregate(p)
 
-    weights = {k["term"]: k["weight"] for k in extract_keywords(jd_text, limit=60)}
+    weights = {k["term"]: k["weight"] for k in jd_keywords}
     jd_terms = list(weights)
     bullets = collect_bullets(p)
     ranked = sorted(
@@ -661,11 +661,11 @@ def tailor_profile(profile: dict[str, Any], jd_text: str, keep_ratio: float = 0.
                 for i, b in enumerate(bullets)
             ]
             scored.sort(key=lambda x: -x["relevance"])
-            keep_n = max(1, min(len(scored), int(round(len(scored) * clamp(keep_ratio, 0.3, 1.0)))))
+            keep_n = max(1, min(len(scored), round(len(scored) * clamp(keep_ratio, 0.3, 1.0))))
             kept = scored[:keep_n]
             dropped = scored[keep_n:]
-            # 每条经历至少保留 max_bullets 条以内的高相关内容，且顺序按相关性
-            entry["bullets"] = [k["text"] for k in kept[: max(max_bullets, keep_n)]]
+            # 每条经历最多保留 max_bullets 条高相关内容（keep_n 与 max_bullets 取小），顺序按相关性
+            entry["bullets"] = [k["text"] for k in kept[: min(max_bullets, keep_n)]]
             if dropped:
                 changes.append(
                     {
@@ -706,10 +706,11 @@ def tailor_profile(profile: dict[str, Any], jd_text: str, keep_ratio: float = 0.
 
 
 def analyze_all(profile: dict[str, Any], jd_text: str = "", pdf_features: dict[str, Any] | None = None) -> dict[str, Any]:
-    resume_text = profile_to_text(normalize_profile(profile))
-    result = analyze_resume(profile, jd_text)
+    p = normalize_profile(profile)
+    resume_text = profile_to_text(p)
+    result = analyze_resume(p, jd_text)
     if pdf_features:
         result["ats"] = ats_check_pdf(pdf_features, resume_text)
-    result["signals"] = _bullet_signals_aggregate(normalize_profile(profile))
+    result["signals"] = _bullet_signals_aggregate(p)
     result["terms"] = extract_terms(resume_text, limit=30)
     return result

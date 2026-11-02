@@ -1,0 +1,24 @@
+[project]
+name = "ai-resume"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# 禁用 pytest 的 tmpdir 插件：它创建目录用 mkdir(mode=0o700)，本机沙箱会拒绝
+# 对这类目录枚举/收尾清理（sessionfinish 抛 PermissionError）。数据目录改由
+# tests/conftest.py 用普通 mkdir 自建（session 级、每次运行重建）。
+# cacheprovider 同理：.pytest_cache 写入被沙箱拒绝，只会产生告警。
+addopts = "-p no:tmpdir -p no:cacheprovider"
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"
+extend-exclude = ["data", ".venv", ".work", ".tmp", "tests/.tmp"]
+
+[tool.ruff.lint]
+# S110：本项目大量使用「可选增强失败即静默降级」模式（LLM/OCR/照片渲染），
+#       每处都有注释说明原因，不视为问题。
+# FURB167：re.S/re.I 等别名比 DOTALL/IGNORELINE 更短，全库统一用别名。
+# UP035：typing.Iterable 等旧式导入保持与 3.11 兼容写法一致。
+# B008：FastAPI 依赖注入的惯用法（依赖调用写在默认参数里）。
+ignore = ["S110", "FURB167", "UP035", "B008"]

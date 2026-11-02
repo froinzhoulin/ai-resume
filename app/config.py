@@ -56,7 +56,10 @@ def _mask(key: str) -> str:
     if not key:
         return ""
     keep = 4 if len(key) > 4 else (1 if len(key) > 1 else 0)
-    return "*" * (len(key) - keep) + key[-keep:]
+    masked = "*" * (len(key) - keep)
+    if keep:
+        masked += key[-keep:]
+    return masked
 
 
 def _deep_merge(base: dict, override: dict) -> dict:

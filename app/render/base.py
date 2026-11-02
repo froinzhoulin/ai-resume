@@ -36,7 +36,7 @@ def esc(text: str) -> str:
     )
 
 
-def strong(text: str, styles: "StyleSet") -> str:
+def strong(text: str, styles: StyleSet) -> str:
     """行内加粗。
 
     不能直接用 `<b>`：中文字体是以自定义名字注册的 TTFont，没有注册 bold 家族映射，

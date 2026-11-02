@@ -8,9 +8,19 @@
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(opts.body);
     }
-    const resp = await fetch(path, opts);
+    let resp;
+    try {
+      resp = await fetch(path, opts);
+    } catch (e) {
+      return { ok: false, error: "网络错误：" + (e && e.message ? e.message : String(e)) };
+    }
     let data = null;
-    const text = await resp.text();
+    let text = "";
+    try {
+      text = await resp.text();
+    } catch (e) {
+      return { ok: false, error: "网络错误：" + (e && e.message ? e.message : String(e)) };
+    }
     try { data = text ? JSON.parse(text) : null; } catch (e) { data = { ok: false, error: text || "响应解析失败" }; }
     if (!resp.ok && data && data.ok === undefined) data.ok = false;
     if (!data) data = { ok: false, error: "空响应" };
@@ -40,7 +50,7 @@
   function esc(s) {
     return String(s === undefined || s === null ? "" : s)
       .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   }
 
   function scoreClass(v) {
@@ -58,6 +68,7 @@
   const TaskCenter = {
     tasks: {},
     socket: null,
+    backoff: 1000,
     init: function () {
       const fab = document.createElement("button");
       fab.className = "btn task-fab";
@@ -82,7 +93,12 @@
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
       try {
         this.socket = new WebSocket(proto + "//" + location.host + "/ws");
-      } catch (e) { return; }
+      } catch (e) {
+        // 同步构造失败（如协议不支持）也要走退避重连，不能静默断掉
+        setTimeout(function () { self.connect(); }, self.backoff);
+        self.backoff = Math.min(self.backoff * 2, 30000);
+        return;
+      }
       this.socket.onmessage = function (ev) {
         let msg = null;
         try { msg = JSON.parse(ev.data); } catch (e) { return; }
@@ -102,7 +118,11 @@
           }
         }
       };
-      this.socket.onclose = function () { setTimeout(function () { self.connect(); }, 4000); };
+      this.socket.onopen = function () { self.backoff = 1000; };
+      this.socket.onclose = function () {
+        setTimeout(function () { self.connect(); }, self.backoff);
+        self.backoff = Math.min(self.backoff * 2, 30000);
+      };
     },
     render: function () {
       const body = document.getElementById("taskBody");

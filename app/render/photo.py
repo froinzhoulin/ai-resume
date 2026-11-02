@@ -18,9 +18,8 @@ import socket
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any
 
-DATA_URL_RE = re.compile(r"^data:image/(png|jpe?g|gif|webp|bmp);base64,(.+)$", re.I | re.S)
+DATA_URL_RE = re.compile(r"^data:image/(png|jpe?g|gif|webp|bmp);base64,(.+)$", re.IGNORECASE | re.DOTALL)
 
 # 导出时读取外链的超时，避免一份简历因为外链头像卡住整个请求
 REMOTE_TIMEOUT = 8
@@ -82,6 +81,11 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _read_remote(url: str) -> bytes:
+    """外链照片读取。
+
+    已知残留风险：DNS rebinding TOCTOU（_is_public_host 校验与实际连接各解析一次 DNS）。
+    本地单用户威胁模型下可接受；若公网部署，需把校验通过的 IP 绑定到实际连接。
+    """
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme not in ("http", "https"):
         raise PhotoError(f"仅支持 http/https 外链：{parsed.scheme or '(空)'}")
@@ -96,23 +100,43 @@ def _read_remote(url: str) -> bytes:
         return resp.read(MAX_BYTES)
 
 
+def _read_limited(path: Path) -> bytes:
+    """流式限量读取：本地文件同样遵守 MAX_BYTES，不能先整体读进内存再截断。"""
+    chunks: list[bytes] = []
+    remaining = MAX_BYTES
+    with path.open("rb") as fh:
+        while remaining > 0:
+            chunk = fh.read(min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    return b"".join(chunks)
+
+
 def _read_local(value: str) -> bytes | None:
+    """本地路径白名单：resolve 后必须仍在 DATA_DIR 内，防 `..` 与任意绝对路径穿越。
+
+    支持 /files/xxx.png 与 data/uploads/xxx.png 两种项目内写法（都落在 DATA_DIR 下）。
+    BASE_DIR/ 与任意绝对路径不再放行——数据目录之外没有合法的照片来源。
+    """
     from .. import config
 
-    candidates: list[Path] = []
-    raw = Path(value)
-    if raw.is_absolute():
-        candidates.append(raw)
-    else:
-        # 支持 /files/xxx.png 与 data/uploads/xxx.png 这两种项目内写法
-        cleaned = value.lstrip("/")
-        candidates.append(config.DATA_DIR / cleaned)
-        candidates.append(config.DATA_DIR / cleaned.replace("files/", "uploads/", 1))
-        candidates.append(config.BASE_DIR / cleaned)
-    for path in candidates:
+    cleaned = value.replace("\\", "/").lstrip("/")
+    candidates = [
+        config.DATA_DIR / cleaned,
+        config.DATA_DIR / cleaned.replace("files/", "uploads/", 1),
+    ]
+    root = config.DATA_DIR.resolve()
+    for base_child in candidates:
+        try:
+            path = base_child.resolve()
+            path.relative_to(root)
+        except (OSError, ValueError):
+            continue
         try:
             if path.is_file():
-                return path.read_bytes()[:MAX_BYTES]
+                return _read_limited(path)
         except OSError:
             continue
     return None

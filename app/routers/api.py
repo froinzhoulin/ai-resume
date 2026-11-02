@@ -6,13 +6,15 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Body, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.routing import APIRoute
+from pydantic import BaseModel, ConfigDict, Field
 
 from .. import config, db, llm, tasks
 from ..analysis import (
@@ -24,12 +26,53 @@ from ..analysis import (
     semantic_similarity,
     tailor_profile,
 )
-from ..render import fonts, pdf as pdf_render
+from ..render import fonts
+from ..render import pdf as pdf_render
 from ..schemas import LANG_CHOICES, TEMPLATES, normalize_profile, profile_stats, profile_to_text
 from ..services import exporting, matching, pdf_import, repository, rewrite
-from ..utils import now_iso, safe_filename
+from ..utils import now_iso
 
-api = APIRouter(prefix="/api")
+
+def _host_port(netloc: str, scheme: str = "") -> str:
+    """把 Origin 的 netloc / Host 头统一成 host:port（补默认端口）用于同源比较。"""
+    netloc = (netloc or "").strip().lower()
+    if "@" in netloc:  # userinfo 不是同源判断的一部分
+        netloc = netloc.rsplit("@", 1)[1]
+    if netloc.startswith("["):  # IPv6：[::1]:8765
+        host, _, rest = netloc.partition("]")
+        host = host.lstrip("[")
+        port = rest[1:] if rest.startswith(":") else ""
+    else:
+        host, _, port = netloc.partition(":")
+    if not port:
+        port = {"http": "80", "https": "443"}.get(scheme, "")
+    return f"{host}:{port}" if port else host
+
+
+class OriginGuardRoute(APIRoute):
+    """CSRF 防护：带 Origin 头的写请求必须与请求的 host:port 同源。
+
+    挂在路由层而不是 app 中间件，是因为本模块只持有 router（app 组装在别处）。
+    不带 Origin 的 curl / 本地调用照常放行；浏览器同源 POST 的 Origin
+    与 Host 头是同一个 host:port，也会放行。
+    """
+
+    def get_route_handler(self):
+        original = super().get_route_handler()
+
+        async def guarded(request: Request) -> Response:
+            if request.method in ("POST", "PUT", "DELETE"):
+                origin = request.headers.get("origin")
+                if origin:
+                    parts = urlsplit(origin)
+                    if _host_port(parts.netloc, parts.scheme) != _host_port(request.headers.get("host", "")):
+                        return fail("Origin 与请求主机不一致，疑似跨站请求，已拒绝", status=403)
+            return await original(request)
+
+        return guarded
+
+
+api = APIRouter(prefix="/api", route_class=OriginGuardRoute)
 
 # 上传体积闸门：简历 PDF 原件有上限，避免一次请求把整个内存吃满。
 # 12MB 足以容纳带图 PDF；超出直接拒绝，不落盘。
@@ -48,10 +91,219 @@ def fail(message: str, *, status: int = 400, **extra: Any) -> JSONResponse:
     return JSONResponse({"ok": False, "error": message, **extra}, status_code=status)
 
 
-def body(payload: Any) -> dict[str, Any]:
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
-    return payload
+# ---------------------------------------------------------------- 请求模型
+# 全部定义在本模块（schemas.py 不动）：类型/范围交给 Pydantic（非法输入 422），
+# 业务校验（空值、存在性）仍留在端点里返回 fail()。
+
+
+class _LooseModel(BaseModel):
+    """允许并保留额外键：透传给 repository/matching 的 dict 不能丢字段。"""
+
+    model_config = ConfigDict(extra="allow")
+
+    def data(self) -> dict[str, Any]:
+        return self.model_dump(exclude_unset=True)
+
+
+class CreateResumeRequest(_LooseModel):
+    title: str = ""
+    profile: dict[str, Any] = Field(default_factory=dict)
+    lang: str = "zh"
+    tags: list[str] = Field(default_factory=list)
+
+
+class UpdateResumeRequest(_LooseModel):
+    title: str | None = None
+    lang: str | None = None
+    tags: list[str] | None = None
+    is_archived: bool | None = None
+    profile: dict[str, Any] | None = None
+
+
+class ExportRequest(_LooseModel):
+    profile: dict[str, Any] | None = None
+    version_id: int | None = None
+    resume_id: int | None = None
+    template: str | None = None
+    lang: str | None = None
+    page_size: str | None = None
+    footer: str | None = None
+    filename: str | None = None
+    save_version: bool = False
+    version_name: str | None = None
+    jd_id: int | None = None
+
+
+class CreateVersionRequest(_LooseModel):
+    name: str = ""
+    template: str = "cn_pro"
+    lang: str = "zh"
+    profile: dict[str, Any] | None = None
+    note: str = ""
+    jd_id: int | None = None
+    is_default: bool = False
+
+
+class UpdateVersionRequest(_LooseModel):
+    name: str | None = None
+    template: str | None = None
+    lang: str | None = None
+    note: str | None = None
+    jd_id: int | None = None
+    profile: dict[str, Any] | None = None
+    is_default: bool | None = None
+
+
+class AnalyzeRequest(_LooseModel):
+    profile: dict[str, Any] | None = None
+    version_id: int | None = None
+    resume_id: int | None = None
+    jd_text: str = ""
+
+
+class MatchRequest(_LooseModel):
+    job_id: int | None = None
+    resume_id: int | None = None
+    version_id: int | None = None
+    profile: dict[str, Any] | None = None
+    jd_text: str = ""
+    jd_url_text: str | None = None
+    save_job: bool = False
+    company: str | None = None
+    title: str | None = None
+    city: str | None = None
+    salary: str | None = None
+    url: str | None = None
+
+
+class TailorRequest(_LooseModel):
+    jd_text: str = ""
+    job_id: int | None = None
+    profile: dict[str, Any] | None = None
+    keep_ratio: float = Field(default=0.7, ge=0, le=1)
+    max_bullets: int = Field(default=3, ge=1, le=20)
+    save_version: bool = False
+    version_name: str | None = None
+    template: str | None = None
+    lang: str | None = None
+    jd_id: int | None = None
+
+
+class RewriteRequest(_LooseModel):
+    mode: str = "bullets"
+    use_llm: bool = True
+    jd_text: str = ""
+    profile: dict[str, Any] | None = None
+    version_id: int | None = None
+    resume_id: int | None = None
+    paths: list[str] | None = None
+    lang: str | None = None
+    limit: int = Field(default=12, ge=0)
+
+
+class ApplyRewriteRequest(_LooseModel):
+    profile: dict[str, Any] | None = None
+    path: str = ""
+    text: str = ""
+
+
+class CreateJobRequest(_LooseModel):
+    company: str | None = None
+    title: str | None = None
+    city: str | None = None
+    salary: str | None = None
+    url: str | None = None
+    raw_text: str | None = None
+    adapter: str | None = None
+
+
+class ImportJobsRequest(_LooseModel):
+    items: list[dict[str, Any]] = Field(default_factory=list)
+    adapter: str = "json"
+
+
+class RankJobsRequest(_LooseModel):
+    profile: dict[str, Any] | None = None
+    version_id: int | None = None
+    resume_id: int | None = None
+    jd_text: str = ""
+    limit: int = Field(default=20, ge=0)
+    keyword: str = ""
+    city: str = ""
+    min_score: float = Field(default=0, ge=0, le=100)
+
+
+class CreateApplicationRequest(_LooseModel):
+    company: str | None = None
+    role: str | None = None
+    channel: str | None = None
+    status: str | None = None
+    city: str | None = None
+    salary: str | None = None
+    url: str | None = None
+    contact: str | None = None
+    note: str | None = None
+    jd_text: str | None = None
+    jd_snapshot: str | None = None
+    job_id: int | None = None
+    jd_id: int | None = None
+    resume_id: int | None = None
+    version_id: int | None = None
+    match_score: float | None = None
+    match_detail: dict[str, Any] | None = None
+    applied_at: str | None = None
+    next_action: str | None = None
+    next_action_at: str | None = None
+    sort_order: float | None = None
+    auto_match: bool = False
+
+
+class UpdateApplicationRequest(_LooseModel):
+    company: str | None = None
+    role: str | None = None
+    channel: str | None = None
+    status: str | None = None
+    city: str | None = None
+    salary: str | None = None
+    url: str | None = None
+    contact: str | None = None
+    note: str | None = None
+    jd_snapshot: str | None = None
+    jd_id: int | None = None
+    resume_id: int | None = None
+    version_id: int | None = None
+    match_score: float | None = None
+    match_detail: dict[str, Any] | None = None
+    applied_at: str | None = None
+    next_action: str | None = None
+    next_action_at: str | None = None
+    sort_order: float | None = None
+
+
+class AddApplicationEventRequest(_LooseModel):
+    message: str = ""
+    kind: str = "note"
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class ConfigUpdateRequest(_LooseModel):
+    llm: dict[str, Any] | None = None
+    embedding: dict[str, Any] | None = None
+    ocr: dict[str, Any] | None = None
+    render: dict[str, Any] | None = None
+    delivery: dict[str, Any] | None = None
+    ui: dict[str, Any] | None = None
+
+
+class ValidateProfileRequest(_LooseModel):
+    profile: dict[str, Any] = Field(default_factory=dict)
+
+
+class CoverageRequest(_LooseModel):
+    jd_text: str = ""
+    profile: dict[str, Any] | None = None
+    version_id: int | None = None
+    resume_id: int | None = None
 
 
 async def _save_upload(file: UploadFile, suffix: str) -> Path:
@@ -130,8 +382,8 @@ def list_resumes(
 
 
 @api.post("/resumes")
-def create_resume(payload: dict[str, Any] = Body(default={})) -> Any:
-    data = body(payload)
+def create_resume(req: CreateResumeRequest) -> Any:
+    data = req.model_dump()
     if not (data.get("title") or (data.get("profile") or {}).get("basics", {}).get("name")):
         return fail("请至少填写简历名称或姓名")
     item = repository.create_resume(
@@ -152,9 +404,9 @@ def get_resume(resume_id: int) -> Any:
 
 
 @api.put("/resumes/{resume_id}")
-def update_resume(resume_id: int, payload: dict[str, Any] = Body(default={})) -> Any:
+def update_resume(resume_id: int, req: UpdateResumeRequest) -> Any:
     try:
-        return ok(repository.update_resume(resume_id, body(payload)))
+        return ok(repository.update_resume(resume_id, req.data()))
     except KeyError as exc:
         return fail(str(exc), status=404)
 
@@ -167,7 +419,10 @@ def delete_resume(resume_id: int) -> Any:
 
 @api.post("/resumes/{resume_id}/duplicate")
 def duplicate_resume(resume_id: int) -> Any:
-    src = repository.get_resume(resume_id)
+    try:
+        src = repository.get_resume(resume_id)
+    except KeyError as exc:
+        return fail(str(exc), status=404)
     item = repository.create_resume(f"{src['title']} 副本", src["profile"], lang=src["lang"], tags=src["tags"])
     return ok(item)
 
@@ -193,9 +448,9 @@ def _profile_for(payload: dict[str, Any]) -> dict[str, Any]:
     if payload.get("profile"):
         return normalize_profile(payload["profile"])
     if payload.get("version_id"):
-        return repository.get_version(int(payload["version_id"]))["profile"]
+        return repository.get_version(payload["version_id"])["profile"]
     if payload.get("resume_id"):
-        return repository.get_resume(int(payload["resume_id"]))["profile"]
+        return repository.get_resume(payload["resume_id"])["profile"]
     raise HTTPException(status_code=400, detail="需要 profile / version_id / resume_id 之一")
 
 
@@ -218,10 +473,12 @@ def _do_export(payload: dict[str, Any], kind: str) -> dict[str, Any]:
 
 
 @api.post("/export/{kind}")
-async def export_now(kind: str, payload: dict[str, Any] = Body(default={})) -> Any:
+async def export_now(kind: str, req: ExportRequest) -> Any:
     if kind not in ("pdf", "docx", "both"):
         return fail("kind 只能是 pdf / docx / both")
-    data = body(payload)
+    data = req.data()
+    if data.get("save_version") and not data.get("resume_id"):
+        return fail("save_version 需要同时提供 resume_id", status=400)
     try:
         result = await asyncio.to_thread(_do_export, data, kind)
     except HTTPException as exc:
@@ -230,7 +487,7 @@ async def export_now(kind: str, payload: dict[str, Any] = Body(default={})) -> A
         return fail(f"导出失败：{exc}", status=500)
     if data.get("save_version"):
         version = repository.create_version(
-            int(data["resume_id"]),
+            data["resume_id"],
             name=str(data.get("version_name") or exporting.suggest_version_name(_profile_for(data), str(data.get("template") or "cn_pro"))),
             template=str(data.get("template") or "cn_pro"),
             lang=str(data.get("lang") or "zh"),
@@ -243,10 +500,10 @@ async def export_now(kind: str, payload: dict[str, Any] = Body(default={})) -> A
 
 
 @api.post("/export/{kind}/async")
-async def export_async(kind: str, payload: dict[str, Any] = Body(default={})) -> Any:
+async def export_async(kind: str, req: ExportRequest) -> Any:
     if kind not in ("pdf", "docx", "both"):
         return fail("kind 只能是 pdf / docx / both")
-    data = body(payload)
+    data = req.data()
 
     def work(progress):
         progress(15, "准备渲染数据")
@@ -313,8 +570,8 @@ def list_versions(resume_id: int) -> dict[str, Any]:
 
 
 @api.post("/resumes/{resume_id}/versions")
-def create_version(resume_id: int, payload: dict[str, Any] = Body(default={})) -> Any:
-    data = body(payload)
+def create_version(resume_id: int, req: CreateVersionRequest) -> Any:
+    data = req.model_dump()
     try:
         version = repository.create_version(
             resume_id,
@@ -340,9 +597,9 @@ def get_version(version_id: int) -> Any:
 
 
 @api.put("/versions/{version_id}")
-def update_version(version_id: int, payload: dict[str, Any] = Body(default={})) -> Any:
+def update_version(version_id: int, req: UpdateVersionRequest) -> Any:
     try:
-        return ok(repository.update_version(version_id, body(payload)))
+        return ok(repository.update_version(version_id, req.data()))
     except KeyError as exc:
         return fail(str(exc), status=404)
 
@@ -369,9 +626,9 @@ async def import_resume(
     source = "text"
     if file is not None:
         suffix = Path(file.filename or "upload.pdf").suffix.lower() or ".pdf"
-        target = await _save_upload(file, suffix)
         if suffix != ".pdf":
             return fail("目前仅支持 PDF 文件；其他格式请复制文本后使用「粘贴文本解析」")
+        target = await _save_upload(file, suffix)
         try:
             extracted = await asyncio.to_thread(pdf_import.extract_pdf, target)
         except Exception as exc:  # noqa: BLE001
@@ -425,6 +682,8 @@ async def import_resume_async(
     create: str = Form(default="true"),
 ) -> Any:
     suffix = Path(file.filename or "upload.pdf").suffix.lower() or ".pdf"
+    if suffix != ".pdf":
+        return fail("目前仅支持 PDF 文件；其他格式请复制文本后使用「粘贴文本解析」")
     target = await _save_upload(file, suffix)
 
     # 与同步端点 /api/resumes/import 保持一致的 create 开关语义
@@ -459,9 +718,9 @@ async def import_resume_async(
 
 
 @api.post("/analyze")
-async def analyze(payload: dict[str, Any] = Body(default={})) -> Any:
+async def analyze(req: AnalyzeRequest) -> Any:
     """2.3/2.4/2.5/2.6/2.8 综合分析（可带 JD）。"""
-    data = body(payload)
+    data = req.model_dump()
     profile = _profile_for(data)
     jd_text = str(data.get("jd_text") or "")
     result = await asyncio.to_thread(analyze_all, profile, jd_text)
@@ -469,12 +728,12 @@ async def analyze(payload: dict[str, Any] = Body(default={})) -> Any:
 
 
 @api.post("/match")
-async def match(payload: dict[str, Any] = Body(default={})) -> Any:
+async def match(req: MatchRequest) -> Any:
     """2.3 关键词覆盖率 + 2.4 语义相似度 + 4.3 匹配打分。"""
-    data = body(payload)
+    data = req.model_dump()
     if data.get("job_id"):
         profile = _profile_for(data) if (data.get("profile") or data.get("version_id") or data.get("resume_id")) else None
-        result = await asyncio.to_thread(matching.match_job, int(data["job_id"]), profile, data.get("resume_id"))
+        result = await asyncio.to_thread(matching.match_job, data["job_id"], profile, data.get("resume_id"))
         return ok(result)
 
     jd_text = str(data.get("jd_text") or "")
@@ -500,12 +759,15 @@ async def match(payload: dict[str, Any] = Body(default={})) -> Any:
 
 
 @api.post("/resumes/{resume_id}/tailor")
-async def tailor(resume_id: int, payload: dict[str, Any] = Body(default={})) -> Any:
+async def tailor(resume_id: int, req: TailorRequest) -> Any:
     """1.3 针对岗位动态裁剪内容（选 bullet points）。"""
-    data = body(payload)
+    data = req.model_dump()
     jd_text = str(data.get("jd_text") or "")
     if data.get("job_id") and not jd_text:
-        jd_text = matching.get_job(int(data["job_id"]))["raw_text"]
+        try:
+            jd_text = matching.get_job(data["job_id"])["raw_text"]
+        except KeyError as exc:
+            return fail(str(exc), status=404)
     if not jd_text.strip():
         return fail("请提供 jd_text 或 job_id")
     try:
@@ -513,7 +775,7 @@ async def tailor(resume_id: int, payload: dict[str, Any] = Body(default={})) -> 
     except KeyError as exc:
         return fail(str(exc), status=404)
     result = await asyncio.to_thread(
-        tailor_profile, profile, jd_text, float(data.get("keep_ratio") or 0.7), int(data.get("max_bullets") or 3)
+        tailor_profile, profile, jd_text, data["keep_ratio"], data["max_bullets"]
     )
     result["before"] = profile_stats(profile)
     result["after"] = profile_stats(result["profile"])
@@ -534,11 +796,11 @@ async def tailor(resume_id: int, payload: dict[str, Any] = Body(default={})) -> 
 
 
 @api.post("/rewrite")
-async def rewrite_endpoint(payload: dict[str, Any] = Body(default={})) -> Any:
+async def rewrite_endpoint(req: RewriteRequest) -> Any:
     """2.9 改写建议与一键替换 + 2.7 HR 追问。"""
-    data = body(payload)
+    data = req.model_dump()
     mode = str(data.get("mode") or "bullets")
-    use_llm = data.get("use_llm", True) is not False
+    use_llm = data["use_llm"]
     jd_text = str(data.get("jd_text") or "")
     profile = _profile_for(data) if (data.get("profile") or data.get("version_id") or data.get("resume_id")) else normalize_profile({})
 
@@ -549,7 +811,7 @@ async def rewrite_endpoint(payload: dict[str, Any] = Body(default={})) -> Any:
     if mode == "followups":
         return ok(
             await asyncio.to_thread(
-                rewrite.hr_followups, profile, jd_text, use_llm=use_llm, limit=int(data.get("limit") or 12)
+                rewrite.hr_followups, profile, jd_text, use_llm=use_llm, limit=data["limit"]
             )
         )
     result = await asyncio.to_thread(
@@ -564,10 +826,13 @@ async def rewrite_endpoint(payload: dict[str, Any] = Body(default={})) -> Any:
 
 
 @api.post("/resumes/{resume_id}/apply-rewrite")
-def apply_rewrite(resume_id: int, payload: dict[str, Any] = Body(default={})) -> Any:
+def apply_rewrite(resume_id: int, req: ApplyRewriteRequest) -> Any:
     """把改写结果一键写回简历（2.9 的"一键替换"）。"""
-    data = body(payload)
-    resume = repository.get_resume(resume_id)
+    data = req.model_dump()
+    try:
+        resume = repository.get_resume(resume_id)
+    except KeyError as exc:
+        return fail(str(exc), status=404)
     profile = normalize_profile(data.get("profile") or resume["profile"])
     path = str(data.get("path") or "")
     new_text = str(data.get("text") or "").strip()
@@ -595,8 +860,8 @@ def list_jobs(q: str = "", limit: int = 100, offset: int = 0) -> dict[str, Any]:
 
 
 @api.post("/jobs")
-def create_job(payload: dict[str, Any] = Body(default={})) -> Any:
-    data = body(payload)
+def create_job(req: CreateJobRequest) -> Any:
+    data = req.data()
     try:
         job = matching.upsert_job(data, adapter=str(data.get("adapter") or "manual"))
     except ValueError as exc:
@@ -605,9 +870,9 @@ def create_job(payload: dict[str, Any] = Body(default={})) -> Any:
 
 
 @api.post("/jobs/import")
-def import_jobs(payload: dict[str, Any] = Body(default={})) -> Any:
+def import_jobs(req: ImportJobsRequest) -> Any:
     """4.2 批量导入 + 去重归一化。"""
-    data = body(payload)
+    data = req.model_dump()
     items = data.get("items")
     if not isinstance(items, list) or not items:
         return fail("请提供 items 数组")
@@ -615,17 +880,17 @@ def import_jobs(payload: dict[str, Any] = Body(default={})) -> Any:
 
 
 @api.post("/jobs/rank")
-def rank_jobs(payload: dict[str, Any] = Body(default={})) -> Any:
+def rank_jobs(req: RankJobsRequest) -> Any:
     """4.3 岗位-简历匹配打分排序。"""
-    data = body(payload)
+    data = req.model_dump()
     profile = _profile_for(data) if (data.get("profile") or data.get("version_id") or data.get("resume_id")) else repository.get_default_profile()
     result = matching.rank_jobs_for_resume(
         profile,
         jd_text=str(data.get("jd_text") or ""),
-        limit=int(data.get("limit") or 20),
+        limit=data["limit"],
         keyword=str(data.get("keyword") or ""),
         city=str(data.get("city") or ""),
-        min_score=float(data.get("min_score") or 0),
+        min_score=data["min_score"],
     )
     return ok(result)
 
@@ -675,6 +940,8 @@ async def extract_text(
     """2.1 只要文本与版面特征，不建简历。"""
     if file is not None:
         suffix = Path(file.filename or "upload.pdf").suffix.lower() or ".pdf"
+        if suffix != ".pdf":
+            return fail("目前仅支持 PDF 文件")
         target = await _save_upload(file, suffix)
         try:
             extracted = await asyncio.to_thread(pdf_import.extract_pdf, target)
@@ -709,13 +976,13 @@ def applications_board() -> dict[str, Any]:
 
 
 @api.post("/applications")
-def create_application(payload: dict[str, Any] = Body(default={})) -> Any:
-    data = body(payload)
+def create_application(req: CreateApplicationRequest) -> Any:
+    data = req.data()
     if data.get("job_id") and not data.get("jd_id"):
         data["jd_id"] = data["job_id"]
     if data.get("jd_id") and not data.get("url"):
         try:
-            job = matching.get_job(int(data["jd_id"]))
+            job = matching.get_job(data["jd_id"])
             data.setdefault("company", job["company"])
             data.setdefault("role", job["title"])
             data["url"] = data.get("url") or job["url"]
@@ -757,9 +1024,9 @@ def get_application(app_id: int) -> Any:
 
 
 @api.put("/applications/{app_id}")
-def update_application(app_id: int, payload: dict[str, Any] = Body(default={})) -> Any:
+def update_application(app_id: int, req: UpdateApplicationRequest) -> Any:
     try:
-        return ok(repository.update_application(app_id, body(payload)))
+        return ok(repository.update_application(app_id, req.data()))
     except KeyError as exc:
         return fail(str(exc), status=404)
 
@@ -780,8 +1047,8 @@ def application_timeline(app_id: int, limit: int = 200) -> dict[str, Any]:
 
 
 @api.post("/applications/{app_id}/events")
-def add_application_event(app_id: int, payload: dict[str, Any] = Body(default={})) -> Any:
-    data = body(payload)
+def add_application_event(app_id: int, req: AddApplicationEventRequest) -> Any:
+    data = req.model_dump()
     message = str(data.get("message") or "").strip()
     if not message:
         return fail("请填写记录内容")
@@ -842,14 +1109,42 @@ def get_config() -> dict[str, Any]:
     return ok(config.public_config())
 
 
+# PUT /api/config 的键白名单：section -> 允许写入的子键（防止任意键写穿配置文件）
+CONFIG_ALLOWED_KEYS: dict[str, tuple[str, ...]] = {
+    "llm": ("base_url", "api_key", "model", "timeout", "temperature"),
+    "embedding": ("mode",),
+    "ocr": ("enabled", "lang", "tesseract_cmd"),
+    "render": ("default_template", "page_size", "font_regular", "font_bold"),
+    "delivery": ("daily_limit", "min_delay_sec", "max_delay_sec"),
+    "ui": ("page_size",),
+}
+
+
 @api.put("/config")
-def put_config(payload: dict[str, Any] = Body(default={})) -> Any:
-    data = body(payload)
-    patch = dict(data)
+def put_config(req: ConfigUpdateRequest) -> Any:
+    data = req.data()
+    unknown_sections = sorted(set(data) - set(CONFIG_ALLOWED_KEYS))
+    if unknown_sections:
+        return fail(f"不支持的配置项：{'、'.join(unknown_sections)}", status=400)
+    patch: dict[str, Any] = {}
+    for section, allowed in CONFIG_ALLOWED_KEYS.items():
+        if section not in data:
+            continue
+        value = data[section]
+        if not isinstance(value, dict):
+            return fail(f"配置项 {section} 必须是对象", status=400)
+        unknown = sorted(set(value) - set(allowed))
+        if unknown:
+            return fail(f"配置项 {section} 不支持的键：{'、'.join(unknown)}", status=400)
+        patch[section] = value
     llm_patch = patch.get("llm")
-    if isinstance(llm_patch, dict) and llm_patch.get("api_key", "").startswith("*"):
-        # 前端回显的是脱敏值，原样保留旧 key
-        llm_patch.pop("api_key", None)
+    if isinstance(llm_patch, dict) and "api_key" in llm_patch:
+        api_key = llm_patch["api_key"]
+        if not isinstance(api_key, str):
+            return fail("llm.api_key 必须是字符串", status=400)
+        if api_key.startswith("*"):
+            # 前端回显的是脱敏值，原样保留旧 key
+            llm_patch.pop("api_key", None)
     merged = config.update_config(patch)
     return ok(config.public_config(), saved_keys=sorted(merged.keys()))
 
@@ -901,14 +1196,14 @@ def cleanup_exports(keep: int = 200) -> Any:
 
 
 @api.post("/profile/validate")
-def validate_profile(payload: dict[str, Any] = Body(default={})) -> Any:
-    profile = normalize_profile(body(payload).get("profile") or {})
+def validate_profile(req: ValidateProfileRequest) -> Any:
+    profile = normalize_profile(req.model_dump().get("profile") or {})
     return ok({"profile": profile, "stats": profile_stats(profile), "text": profile_to_text(profile)[:4000]})
 
 
 @api.post("/coverage")
-def coverage(payload: dict[str, Any] = Body(default={})) -> Any:
-    data = body(payload)
+def coverage(req: CoverageRequest) -> Any:
+    data = req.model_dump()
     jd_text = str(data.get("jd_text") or "")
     if not jd_text.strip():
         return fail("请提供 jd_text")

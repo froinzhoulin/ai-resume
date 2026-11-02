@@ -21,7 +21,7 @@
     versionSel.innerHTML = "<option value=''>默认版本</option>";
     if (!resumeSel.value) return;
     const res = await APP.api("/api/resumes/" + resumeSel.value + "/versions");
-    if (!res.ok) return;
+    if (!res.ok) { APP.toast(res.error || "版本列表加载失败", "err"); return; }
     res.data.forEach(function (v) {
       const opt = document.createElement("option");
       opt.value = v.id;
@@ -133,6 +133,8 @@
     if (analyzeRes.ok) {
       document.getElementById("bulletBox").innerHTML = bulletHtml(analyzeRes.data);
       document.getElementById("atsBox").innerHTML = atsHtml(analyzeRes.data.ats);
+    } else {
+      APP.toast(analyzeRes.error || "要点诊断失败", "err");
     }
     const rid = resumeSel.value;
     document.getElementById("actions").innerHTML =

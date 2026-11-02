@@ -57,7 +57,13 @@ def main() -> int:
     os.environ["AI_RESUME_DATA"] = str(data_dir)
 
     from app import config, db, llm
-    from app.analysis import analyze_all, ats_check_pdf, keyword_coverage, match_resume_to_jd, semantic_similarity, tailor_profile
+    from app.analysis import (
+        analyze_all,
+        ats_check_pdf,
+        match_resume_to_jd,
+        semantic_similarity,
+        tailor_profile,
+    )
     from app.render import docx as docx_render
     from app.render import pdf as pdf_render
     from app.schemas import normalize_profile
@@ -129,7 +135,8 @@ def main() -> int:
     import copy as _copy
     import io as _io
 
-    from PIL import Image as _Image, ImageDraw as _ImageDraw
+    from PIL import Image as _Image
+    from PIL import ImageDraw as _ImageDraw
 
     buf = _io.BytesIO()
     _img = _Image.new("RGB", (413, 531), (222, 232, 243))

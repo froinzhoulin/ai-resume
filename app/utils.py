@@ -6,8 +6,9 @@ import json
 import re
 import threading
 import unicodedata
-from datetime import datetime, timezone
-from typing import Any, Iterable
+from collections.abc import Iterable
+from datetime import datetime, timedelta
+from typing import Any
 
 _stamp_lock = threading.Lock()
 _last_stamp: str | None = None
@@ -34,8 +35,9 @@ def now_stamp() -> str:
         now = datetime.now()
         stamp = now.strftime("%Y%m%dT%H%M%S") + f"{now.microsecond // 1000:03d}"
         if _last_stamp is not None and stamp <= _last_stamp:
-            # 同一毫秒（或系统时钟回拨）则在上一个值上进位，保证严格递增
-            head, ms = _last_stamp[:14], int(_last_stamp[14:])
+            # 同一毫秒（或系统时钟回拨）则在上一个值上进位，保证严格递增。
+            # 注意头是 15 位（%Y%m%dT%H%M%S），毫秒占最后 3 位——[:14] 会把秒截掉一位。
+            head, ms = _last_stamp[:15], int(_last_stamp[15:])
             ms += 1
             if ms > 999:
                 head = (datetime.strptime(head, "%Y%m%dT%H%M%S") + timedelta(seconds=1)).strftime(
@@ -45,10 +47,6 @@ def now_stamp() -> str:
             stamp = head + f"{ms:03d}"
         _last_stamp = stamp
         return stamp
-
-
-def now_utc() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def today() -> str:
@@ -96,11 +94,6 @@ def slug_fingerprint(*parts: str) -> str:
         s = re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", s)
         cleaned.append(s)
     return sha1("|".join(cleaned))
-
-
-def tokens(text: str) -> list[str]:
-    """统一分词：英文按词，中文按字（无需第三方分词器即可离线匹配）。"""
-    return [t.lower() for t in WORD_RE.findall(fullwidth_to_half(text or ""))]
 
 
 def has_cjk(text: str) -> bool:

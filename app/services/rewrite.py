@@ -102,8 +102,8 @@ def rule_suggestion(text: str, jd_text: str = "") -> dict[str, Any]:
 def _mechanical_rewrite(text: str, sig: dict[str, Any]) -> str:
     out = norm_space(text)
     for weak, strong in CLICHE_REPLACEMENTS.items():
-        if out.startswith(weak) and "→" in strong:
-            out = strong.split("→")[1].strip() + out[len(weak):]
+        if out.startswith(weak):
+            out = strong + out[len(weak):]
             break
     for word in list(lexicon.CLICHES["空洞形容词"]) + list(lexicon.CLICHES["自我评价套话"]):
         out = out.replace(word, "")
@@ -364,11 +364,32 @@ def _structure_questions(prof: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _has_time_gap(period: str) -> bool:
-    """粗略判断时间线是否存在空档（仅用于提示，不阻断）。"""
+    """粗略判断时间线是否存在空档（仅用于提示，不阻断）。
+
+    只对文本里出现的**多段区间**（如「2020.01-2020.06、2022.01-至今」）判空档：
+    相邻区间首尾间隔超过 12 个月才算。单一连续区间哪怕跨十几年也是连续履历，
+    不能拿总跨度当空档（旧逻辑的误报来源）。
+    """
     import re as _re
 
-    years = [int(y) for y in _re.findall(r"(?:19|20)\d{2}", period or "")]
-    return len(years) >= 2 and (years[-1] - years[0]) > 12
+    segments = [s for s in _re.split(r"[、;；|，,]+", period or "") if _re.search(r"(?:19|20)\d{2}", s)]
+    if len(segments) < 2:
+        return False
+    ranges: list[tuple[int, int]] = []
+    for seg in segments:
+        found = [(int(y), int(m) if m else 1) for y, m in _re.findall(r"((?:19|20)\d{2})(?:\s*[.\-/年]\s*(\d{1,2}))?", seg)]
+        if not found:
+            continue
+        sy, sm = found[0]
+        ey, em = found[-1]
+        ranges.append((sy * 12 + sm, ey * 12 + em))
+    ranges.sort()
+    from itertools import pairwise
+
+    for (_, end_prev), (start_next, _) in pairwise(ranges):
+        if start_next - end_prev > 12:
+            return True
+    return False
 
 
 def rewrite_summary(profile: dict[str, Any], jd_text: str = "", *, use_llm: bool = True) -> dict[str, Any]:
@@ -415,7 +436,7 @@ def rewrite_summary(profile: dict[str, Any], jd_text: str = "", *, use_llm: bool
     improved = "".join(
         [
             f"{years}经验" if years else "",
-            ("｜方向：" + (prof["basics"].get("headline") or "（请补充岗位方向）")) if prof["basics"].get("headline") or True else "",
+            "｜方向：" + (prof["basics"].get("headline") or "（请补充岗位方向）"),
             ("｜核心技能：" + "、".join(skills)) if skills else "",
             ("｜代表成果：" + strong) if strong else "",
         ]

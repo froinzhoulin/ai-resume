@@ -21,9 +21,14 @@ def open_image(raw: bytes) -> Any:
         pass
     # ReportLab 原生不认 WebP 等格式时，尝试借助 Pillow 转成 PNG
     try:
-        from PIL import Image  # type: ignore
+        from PIL import Image, ImageOps  # type: ignore
 
         with Image.open(io.BytesIO(raw)) as img:
+            # 手机照片常带 EXIF 方向标记，转 PNG 前先摆正，否则横竖颠倒
+            try:
+                img = ImageOps.exif_transpose(img)
+            except Exception:  # noqa: BLE001
+                pass
             buffer = io.BytesIO()
             img.convert("RGB").save(buffer, format="PNG")
             buffer.seek(0)

@@ -6,12 +6,13 @@
 """
 from __future__ import annotations
 
-from typing import Any, Iterable
+from collections.abc import Iterable
+from typing import Any
 
 from .. import db
 from ..analysis import extract_keywords, match_resume_to_jd
 from ..schemas import normalize_profile
-from ..utils import jloads, jdumps, norm_space, now_iso, slug_fingerprint
+from ..utils import jdumps, jloads, norm_space, now_iso, slug_fingerprint
 
 
 class JobAdapter:
@@ -53,7 +54,12 @@ ADAPTER_INFO = [{"name": a.name, "label": a.label} for a in ADAPTERS.values()]
 
 
 def upsert_job(raw: dict[str, Any], adapter: str = "manual") -> dict[str, Any]:
-    """4.2 去重：同公司+岗位+城市 视为同一岗位，命中则更新正文与关键词。"""
+    """4.2 去重：同公司+岗位+城市 视为同一岗位，命中则更新正文与关键词。
+
+    写入走 INSERT ... ON CONFLICT(fingerprint) DO UPDATE（SQLite 3.24+）：
+    并发导入同指纹岗位时不再因 check-then-insert 竞态抛 IntegrityError。
+    前置 SELECT 只用于设置 deduped 标志（元数据，竞态下允许略偏）。
+    """
     norm = ADAPTERS.get(adapter, ManualAdapter()).normalize(raw)
     if not norm["company"] and not norm["title"]:
         raise ValueError("公司或岗位名称至少填写一个")
@@ -61,43 +67,47 @@ def upsert_job(raw: dict[str, Any], adapter: str = "manual") -> dict[str, Any]:
     norm["keywords"] = jdumps(keywords)
     ts = now_iso()
     existing = db.query_one("SELECT * FROM job_descriptions WHERE fingerprint = ?", (norm["fingerprint"],))
-    if existing:
-        db.execute(
-            "UPDATE job_descriptions SET company=?, title=?, city=?, salary=?, url=?, raw_text=?, keywords=?, updated_at=?"
-            " WHERE id=?",
-            (
-                norm["company"] or existing["company"],
-                norm["title"] or existing["title"],
-                norm["city"] or existing["city"],
-                norm["salary"] or existing["salary"],
-                norm["url"] or existing["url"],
-                norm["raw_text"] or existing["raw_text"],
-                norm["keywords"],
-                ts,
-                existing["id"],
-            ),
-        )
-        job = get_job(int(existing["id"]))
-        job["deduped"] = True
-        return job
-    job_id = db.insert(
-        "job_descriptions",
-        {
-            "company": norm["company"],
-            "title": norm["title"],
-            "city": norm["city"],
-            "salary": norm["salary"],
-            "source": norm["source"],
-            "url": norm["url"],
-            "raw_text": norm["raw_text"],
-            "keywords": norm["keywords"],
-            "fingerprint": norm["fingerprint"],
-            "created_at": ts,
-            "updated_at": ts,
-        },
+    # 新值非空才覆盖（与原 UPDATE 分支的 `norm[x] or existing[x]` 语义一致）。
+    # keywords 的空值有两种形态：'' 与 '[]'（jdumps([]) 是 truthy 字符串），
+    # 只改城市/薪水、不带 JD 正文的去重更新必须保留已有关键词。
+    cur = db.get_conn().execute(
+        """
+        INSERT INTO job_descriptions
+            (company, title, city, salary, source, url, raw_text, keywords, fingerprint, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(fingerprint) DO UPDATE SET
+            company    = CASE WHEN excluded.company  != '' THEN excluded.company  ELSE job_descriptions.company  END,
+            title      = CASE WHEN excluded.title    != '' THEN excluded.title    ELSE job_descriptions.title    END,
+            city       = CASE WHEN excluded.city     != '' THEN excluded.city     ELSE job_descriptions.city     END,
+            salary     = CASE WHEN excluded.salary   != '' THEN excluded.salary   ELSE job_descriptions.salary   END,
+            url        = CASE WHEN excluded.url      != '' THEN excluded.url      ELSE job_descriptions.url      END,
+            raw_text   = CASE WHEN excluded.raw_text != '' THEN excluded.raw_text ELSE job_descriptions.raw_text END,
+            keywords   = CASE WHEN excluded.keywords NOT IN ('', '[]') THEN excluded.keywords ELSE job_descriptions.keywords END,
+            updated_at = excluded.updated_at
+        """,
+        (
+            norm["company"],
+            norm["title"],
+            norm["city"],
+            norm["salary"],
+            norm["source"],
+            norm["url"],
+            norm["raw_text"],
+            norm["keywords"] if norm["keywords"] not in ("", "[]") else (existing["keywords"] if existing else ""),
+            norm["fingerprint"],
+            ts,
+            ts,
+        ),
     )
+    job_id = int(existing["id"]) if existing else int(cur.lastrowid)
+    if not existing and not db.query_one("SELECT id FROM job_descriptions WHERE id = ?", (job_id,)):
+        # 极端竞态：SELECT 时未命中、写入时却撞了唯一键（别的线程已插入），
+        # 此时 lastrowid 不可靠，按指纹补查一次
+        row = db.query_one("SELECT id FROM job_descriptions WHERE fingerprint = ?", (norm["fingerprint"],))
+        if row:
+            job_id = int(row["id"])
     job = get_job(job_id)
-    job["deduped"] = False
+    job["deduped"] = existing is not None
     return job
 
 
@@ -127,9 +137,10 @@ def _job_row(row: Any) -> dict[str, Any]:
 
 def list_jobs(limit: int = 100, offset: int = 0, query: str = "") -> list[dict[str, Any]]:
     if query.strip():
-        like = f"%{query.strip()}%"
+        like = f"%{db.esc_like(query.strip())}%"
         rows = db.query(
-            "SELECT * FROM job_descriptions WHERE company LIKE ? OR title LIKE ? OR city LIKE ? OR raw_text LIKE ?"
+            "SELECT * FROM job_descriptions WHERE company LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\'"
+            " OR city LIKE ? ESCAPE '\\' OR raw_text LIKE ? ESCAPE '\\'"
             " ORDER BY id DESC LIMIT ? OFFSET ?",
             (like, like, like, like, limit, offset),
         )
@@ -168,7 +179,6 @@ def rank_jobs_for_resume(
     min_score: float = 0.0,
 ) -> dict[str, Any]:
     """4.3 岗位排序：对一批岗位逐条打分并排序。"""
-    prof = normalize_profile(profile)
     resume_text_probe = profile
     jobs = list_jobs(limit=500)
     if keyword.strip():

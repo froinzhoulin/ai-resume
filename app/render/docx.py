@@ -1,13 +1,16 @@
-"""模块 1.4：Word (.docx) 导出，与 PDF 模板一一对应。"""
+"""模块 1.4：Word (.docx) 导出，版式与 PDF 模板对应。
+
+注意：照片不参与 Word 导出（basics.photo 仅 PDF 渲染），见 README「已知限制」。
+"""
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
 
 from docx import Document
-from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.enum.text import WD_TAB_ALIGNMENT
 from docx.oxml.ns import qn
-from docx.shared import Pt, RGBColor, Cm
+from docx.shared import Cm, Emu, Pt, RGBColor
 
 from ..schemas import normalize_profile
 from ..utils import safe_filename
@@ -59,6 +62,10 @@ def _entry_line(doc, left: str, right: str, font: str, size: float) -> None:
     run = p.add_run(left)
     _set_font(run, font, size + 0.5, bold=True)
     if right:
+        # 右对齐制表位按当前节内容宽度设置，时间才能落到页面右缘
+        sec = doc.sections[0]
+        content_width = Emu(sec.page_width - sec.left_margin - sec.right_margin)
+        p.paragraph_format.tab_stops.add_tab_stop(content_width, WD_TAB_ALIGNMENT.RIGHT)
         run2 = p.add_run("\t" + right)
         _set_font(run2, font, size - 0.8, color=SUB)
 
@@ -162,8 +169,13 @@ def build_docx(
         _set_font(p.add_run("、".join(f"{l.get('name')}{('（' + l['level'] + '）') if l.get('level') else ''}" for l in prof["languages"])), font, size)
 
     for block in prof["custom"]:
-        _section(doc, block.get("heading") or "", font)
-        for item in block.get("items") or []:
+        items = block.get("items") or []
+        heading_text = (block.get("heading") or "").strip()
+        if not heading_text and not items:
+            continue
+        if heading_text:
+            _section(doc, heading_text, font)
+        for item in items:
             _bullet(doc, item, font, size)
 
     out = Path(out_path)

@@ -76,7 +76,7 @@ def _strip_css_comments(css: str) -> str:
     """去掉 /* ... */ 注释——注释里的示例选择器会干扰规则解析。"""
     import re as _re
 
-    return _re.sub(r"/\*.*?\*/", "", css or "", flags=_re.S)
+    return _re.sub(r"/\*.*?\*/", "", css or "", flags=_re.DOTALL)
 
 
 def _css_rules(css: str, prop: str = "display") -> dict[str, str]:
@@ -305,13 +305,13 @@ def main() -> int:
         request(f"/api/resumes/{ssrf_id}", "DELETE")
 
     section("回归：异步导入 create 开关")
-    before_status, before_stats, _ = request("/api/stats")
+    _, before_stats, _ = request("/api/stats")
     before_n = as_dict(before_stats).get("data", {}).get("counts", {}).get("resumes", 0)
     # 同步端点 create=false 明确不建简历
     status, noimp, _ = request("/api/resumes/import", "POST", form={"text": sample_text, "create": "false"})
     noimp = as_dict(noimp)
     check("同步导入 create=false 不建简历", status == 200 and noimp.get("data", {}).get("resume") is None)
-    after_status, after_stats, _ = request("/api/stats")
+    _, after_stats, _ = request("/api/stats")
     after_n = as_dict(after_stats).get("data", {}).get("counts", {}).get("resumes", 0)
     check("create=false 后简历数不变", after_n == before_n, f"{before_n} -> {after_n}")
 
@@ -320,7 +320,7 @@ def main() -> int:
     adapters = as_dict(adapters)
     check("GET /api/jobs/adapters（不被 /jobs/{job_id} 抢占）", status == 200 and adapters.get("ok"),
           f"已实现 {len(adapters.get('data', {}).get('adapters', []))} 个 / 待做 {len(adapters.get('data', {}).get('pending', []))} 个")
-    status, cv, _ = request("/api/versions/999999")
+    status, _, _ = request("/api/versions/999999")
     check("不存在版本返回 404（不误匹配其它路由）", status == 404)
 
     section("界面：可展开导航列与设计令牌")
@@ -331,7 +331,7 @@ def main() -> int:
     groups = len(_re.findall(r'class="nav-group"', home))
     children = sum(
         len(_re.findall(r"<a href=", seg))
-        for seg in _re.findall(r'<div class="nav-children">(.*?)</div>\s*</div>', home, _re.S)
+        for seg in _re.findall(r'<div class="nav-children">(.*?)</div>\s*</div>', home, _re.DOTALL)
     )
     check("侧边栏为可展开列（6 组 / 9 子项）", groups == 6 and children == 9, f"{groups} 组 / {children} 子项")
     check("组标题是按钮且带 aria-expanded", home.count("nav-group-toggle") == 6 and 'aria-expanded="true"' in home)
@@ -419,7 +419,7 @@ def main() -> int:
     request(f"/api/jobs/{job_id}", "DELETE")
     if imported_id:
         request(f"/api/resumes/{imported_id}", "DELETE")
-    status, gone, _ = request(f"/api/resumes/{new_id}")
+    status, _, _ = request(f"/api/resumes/{new_id}")
     check("校验数据已清理", status == 404)
 
     print(f"\n{'=' * 56}")
@@ -440,7 +440,10 @@ def check_websocket() -> bool:
     import socket
     import struct
 
-    host, port = BASE.replace("http://", "").split(":")
+    # base_url 可能不带端口（如 http://127.0.0.1），不能用 split(":") 硬拆
+    parsed = urllib.parse.urlsplit(BASE)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
     key = base64.b64encode(os.urandom(16)).decode()
     try:
         sock = socket.create_connection((host, int(port)), timeout=20)
@@ -461,7 +464,7 @@ def check_websocket() -> bool:
             buf += chunk
         if b"101" not in buf.split(b"\r\n")[0]:
             return False
-        header, _, rest = buf.partition(b"\r\n\r\n")
+        _, _, rest = buf.partition(b"\r\n\r\n")
         frame = rest
         while len(frame) < 2:
             frame += sock.recv(4096)
