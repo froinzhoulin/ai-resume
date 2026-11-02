@@ -1,0 +1,42 @@
+/* API 调用封装：JSON 信封解析 + 网络异常兜底。
+ * 加固逻辑与旧 app.js 的 api() 等价移植（见提交 d790d56）：
+ * fetch 与 resp.text() 都兜网络异常，绝不向调用方抛裸异常。 */
+
+export async function api(path, options = {}) {
+  const opts = { headers: {}, ...options }
+  if (opts.body !== undefined && !(opts.body instanceof FormData)) {
+    opts.headers['Content-Type'] = 'application/json'
+    opts.body = JSON.stringify(opts.body)
+  }
+  let resp
+  try {
+    resp = await fetch(path, opts)
+  } catch (e) {
+    return { ok: false, error: '网络错误：' + (e && e.message ? e.message : String(e)) }
+  }
+  let text = ''
+  try {
+    text = await resp.text()
+  } catch (e) {
+    return { ok: false, error: '网络错误：' + (e && e.message ? e.message : String(e)) }
+  }
+  let data = null
+  try {
+    data = text ? JSON.parse(text) : null
+  } catch {
+    data = { ok: false, error: text || '响应解析失败' }
+  }
+  if (!resp.ok && data && data.ok === undefined) data.ok = false
+  if (!data) data = { ok: false, error: '空响应' }
+  return data
+}
+
+/* 仅在把后端片段以 v-html 渲染时使用（如搜索高亮摘要——后端 _snippet 已整体转义）。 */
+export function esc(s) {
+  return String(s === undefined || s === null ? '' : s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}

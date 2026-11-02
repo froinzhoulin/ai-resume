@@ -45,6 +45,30 @@ def render(request: Request, name: str, **context: Any) -> HTMLResponse:
     return templates.TemplateResponse(request, name, base, status_code=status)
 
 
+# ---------------------------------------------------------------- Vue SPA（/app 前缀）
+# 构建产物在 frontend/dist（vite build，base=/app/）。旧 Jinja 页面保留在原路由作回退，
+# 过渡期两版并存：/app/assets/* 直达静态文件，其余 /app/* 回落到 index.html
+# （history 模式路由刷新不 404）。dist 不存在时给出构建指引而不是白屏。
+SPA_DIST = Path(__file__).resolve().parent.parent.parent / "frontend" / "dist"
+
+
+@pages.get("/app")
+@pages.get("/app/{rest:path}")
+def spa(rest: str = "") -> Any:
+    if rest.startswith("assets/"):
+        asset = SPA_DIST / rest
+        if asset.is_file():
+            return FileResponse(asset)
+    index = SPA_DIST / "index.html"
+    if not index.is_file():
+        return HTMLResponse(
+            '<h1>前端尚未构建</h1><p>在项目根目录执行：<code>cd frontend &amp;&amp; npm install &amp;&amp; npm run build</code>'
+            '，然后刷新本页。旧版界面仍可从 <a href="/">这里</a> 进入。</p>',
+            status_code=503,
+        )
+    return FileResponse(index)
+
+
 @pages.get("/", response_class=HTMLResponse)
 def dashboard(request: Request) -> HTMLResponse:
     resumes = repository.list_resumes(limit=6)
