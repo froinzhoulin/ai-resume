@@ -29,7 +29,7 @@ from ..analysis import (
 from ..render import fonts
 from ..render import pdf as pdf_render
 from ..schemas import LANG_CHOICES, TEMPLATES, normalize_profile, profile_stats, profile_to_text
-from ..services import ai_analysis, exporting, matching, pdf_import, repository, rewrite
+from ..services import ai_analysis, ai_chat, exporting, matching, pdf_import, repository, rewrite
 from ..utils import now_iso
 
 
@@ -216,6 +216,22 @@ class AiAnalyzeRequest(_LooseModel):
     jd_text: str = ""
     job_id: int | None = None
     job_title: str = ""
+    use_llm: bool = True
+
+
+class AiSessionCreateRequest(_LooseModel):
+    """创建 AI 对话会话（绑定一份简历 + 一份 JD）。"""
+
+    resume_id: int | None = None
+    version_id: int | None = None
+    job_id: int | None = None
+    job_title: str = ""
+    jd_text: str = ""
+    profile: dict[str, Any] | None = None
+
+
+class AiChatMessageRequest(_LooseModel):
+    content: str = ""
     use_llm: bool = True
 
 
@@ -801,6 +817,88 @@ async def ai_analyze(req: AiAnalyzeRequest) -> Any:
         use_llm=bool(data.get("use_llm", True)),
         job_title=job_title,
     )
+    return ok(result)
+
+
+@api.post("/ai/sessions")
+async def create_ai_session(req: AiSessionCreateRequest) -> Any:
+    """创建对话会话：AI 分析报告之后可继续追问，会话内保留上下文。"""
+    data = req.data()
+    jd_text = str(data.get("jd_text") or "")
+    job_title = str(data.get("job_title") or "")
+    profile = data.get("profile")
+    resume_id = data.get("resume_id")
+    version_id = data.get("version_id")
+    job_id = data.get("job_id")
+    if job_id:
+        try:
+            job = matching.get_job(int(job_id))
+        except (KeyError, ValueError):
+            return fail("岗位不存在", status=404)
+        jd_text = jd_text or str(job.get("raw_text") or "")
+        job_title = job_title or str(job.get("title") or "")
+    if resume_id and not profile:
+        try:
+            profile = repository.get_resume(int(resume_id))["profile"]
+        except KeyError:
+            return fail("简历不存在", status=404)
+    if version_id and not profile:
+        try:
+            profile = repository.get_version(int(version_id))["profile"]
+        except KeyError:
+            return fail("版本不存在", status=404)
+    if not jd_text.strip():
+        return fail("请提供 jd_text 或 job_id")
+    if not profile:
+        return fail("请提供 resume_id / version_id / profile 之一")
+    session = await asyncio.to_thread(
+        ai_chat.create_session,
+        resume_id=resume_id,
+        version_id=version_id,
+        job_id=job_id,
+        job_title=job_title,
+        jd_text=jd_text,
+        profile=profile,
+    )
+    return ok(session)
+
+
+@api.get("/ai/sessions")
+def list_ai_sessions(limit: int = 20) -> dict[str, Any]:
+    return ok(ai_chat.list_sessions(limit=min(max(limit, 1), 100)))
+
+
+@api.get("/ai/sessions/{session_id}")
+def get_ai_session(session_id: str) -> Any:
+    try:
+        return ok(ai_chat.get_session(session_id))
+    except ai_chat.ChatError as exc:
+        return fail(str(exc), status=404)
+
+
+@api.delete("/ai/sessions/{session_id}")
+def delete_ai_session(session_id: str) -> Any:
+    deleted = ai_chat.delete_session(session_id)
+    if not deleted:
+        return fail("会话不存在", status=404)
+    return ok({"deleted": session_id})
+
+
+@api.post("/ai/sessions/{session_id}/messages")
+async def ai_session_chat(session_id: str, req: AiChatMessageRequest) -> Any:
+    """发一条消息，AI 带着会话上下文回复（多轮追问）。"""
+    data = req.data()
+    try:
+        result = await asyncio.to_thread(
+            ai_chat.chat,
+            session_id,
+            str(data.get("content") or ""),
+            use_llm=bool(data.get("use_llm", True)),
+        )
+    except ai_chat.ChatError as exc:
+        return fail(str(exc), status=404 if "不存在" in str(exc) else 400)
+    except llm.LLMError as exc:
+        return fail(str(exc), status=400)
     return ok(result)
 
 

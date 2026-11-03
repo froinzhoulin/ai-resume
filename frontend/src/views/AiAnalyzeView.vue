@@ -2,10 +2,10 @@
 // /ai-analyze：AI 简历分析（针对岗位的深度诊断）。
 // 与「要点诊断」的区别：这里以招聘官视角输出可读报告——
 // 总评 / 优势 / 差距 / 优先行动 / 面试预判；LLM 优先，没配 Key 时用规则版兜底。
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
-import { Aim, Refresh, Search, Setting, Upload } from '@element-plus/icons-vue'
+import { Aim, ChatDotRound, QuestionFilled, Refresh, RefreshRight, Search, Setting, Upload } from '@element-plus/icons-vue'
 
 import { api } from '../api'
 import { toast } from '../stores/tasks'
@@ -26,6 +26,23 @@ const useLlm = ref(true)
 const running = ref(false)
 const result = ref(null)
 const loadError = ref('')
+
+// ---- 对话智能体（会话内保留上下文） ----
+const chatSessionId = ref('')
+const chatMessages = ref([])
+const chatInput = ref('')
+const sending = ref(false)
+const chatKey = ref('')
+const chatError = ref('')
+const chatScrollRef = ref(null)
+
+// 新消息后滚到底部（等 DOM 更新完）
+function scrollChatToBottom() {
+  nextTick(() => {
+    const el = chatScrollRef.value
+    if (el) el.scrollTop = el.scrollHeight
+  })
+}
 
 const LEVEL_TYPE = { high: 'error', medium: 'warning', low: 'info' }
 const LEVEL_LABEL = { high: '高', medium: '中', low: '低' }
@@ -98,6 +115,66 @@ async function run() {
   }
   result.value = res.data
   toast(res.data.source === 'llm' ? 'AI 分析完成' : '分析完成（规则引擎）', 'ok')
+  // 报告出来后自动开启（或复用）对话会话，便于继续追问
+  await ensureChatSession()
+}
+
+// ---- 对话会话 ----
+
+function currentChatKey() {
+  return [resumeId.value, versionId.value, jobId.value, jdText.value.trim().slice(0, 60)].join('|')
+}
+
+async function ensureChatSession() {
+  const key = currentChatKey()
+  if (chatSessionId.value && chatKey.value === key) return
+  chatKey.value = key
+  chatSessionId.value = ''
+  chatMessages.value = []
+  chatError.value = ''
+  const body = { jd_text: jdText.value.trim() }
+  if (jobId.value) body.job_id = Number(jobId.value)
+  if (versionId.value) body.version_id = Number(versionId.value)
+  else if (resumeId.value) body.resume_id = Number(resumeId.value)
+  const res = await api('/api/ai/sessions', { method: 'POST', body })
+  if (!res.ok) {
+    chatError.value = res.error || '会话创建失败'
+    return
+  }
+  chatSessionId.value = res.data.id
+  chatMessages.value = res.data.messages || []
+  scrollChatToBottom()
+}
+
+async function sendChat() {
+  const text = chatInput.value.trim()
+  if (!text || sending.value) return
+  if (!chatSessionId.value) {
+    await ensureChatSession()
+    if (!chatSessionId.value) return
+  }
+  sending.value = true
+  // 乐观显示用户消息
+  chatMessages.value.push({ id: 'local-' + Date.now(), role: 'user', content: text, created_at: '' })
+  chatInput.value = ''
+  const res = await api('/api/ai/sessions/' + chatSessionId.value + '/messages', {
+    method: 'POST',
+    body: { content: text },
+  })
+  sending.value = false
+  if (!res.ok) {
+    chatError.value = res.error || '发送失败'
+    return
+  }
+  chatError.value = ''
+  chatMessages.value.push(res.data.message)
+  scrollChatToBottom()
+}
+
+async function resetChat() {
+  chatKey.value = ''
+  await ensureChatSession()
+  toast('已开启新会话', 'ok')
 }
 
 onMounted(async () => {
@@ -312,6 +389,70 @@ onMounted(async () => {
               </el-timeline-item>
             </el-timeline>
           </el-card>
+
+          <!-- 对话智能体：会话内保留上下文 -->
+          <el-card class="block-card chat-card" shadow="never">
+            <template #header>
+              <div class="chat-head">
+                <div class="card-head">
+                  <span class="dot brand"></span>
+                  <span>与 AI 教练继续聊</span>
+                  <el-tag v-if="chatSessionId" size="small" type="info" effect="plain" class="ml-1">
+                    会话 {{ chatSessionId }}
+                  </el-tag>
+                </div>
+                <div class="chat-actions">
+                  <el-tooltip content="同一会话内保留上下文；换简历/岗位会自动新建会话" placement="top">
+                    <el-icon class="help-icon"><QuestionFilled /></el-icon>
+                  </el-tooltip>
+                  <el-button size="small" text :icon="RefreshRight" :disabled="sending" @click="resetChat">新会话</el-button>
+                </div>
+              </div>
+            </template>
+
+            <el-alert
+              v-if="!llmConfigured"
+              type="warning"
+              show-icon
+              :closable="false"
+              title="对话需要大模型：请在设置页接入后使用（报告已由规则引擎生成）"
+              class="mb-2"
+            />
+            <el-alert v-if="chatError" :title="chatError" type="error" show-icon :closable="false" class="mb-2" />
+
+            <div ref="chatScrollRef" class="chat-messages">
+              <div v-if="!chatMessages.length" class="chat-empty">
+                <el-icon :size="22"><ChatDotRound /></el-icon>
+                <div class="small muted">
+                  分析报告已就绪。可以继续追问，例如「第二条经历怎么改得更贴合这个岗位」「面试前 3 天我该准备什么」
+                </div>
+              </div>
+              <div v-for="(m, i) in chatMessages" :key="m.id || i" class="msg" :class="m.role">
+                <div class="bubble">{{ m.content }}</div>
+              </div>
+              <div v-if="sending" class="msg assistant">
+                <div class="bubble typing">思考中<span class="dots"><i></i><i></i><i></i></span></div>
+              </div>
+            </div>
+
+            <div class="chat-input">
+              <el-input
+                v-model="chatInput"
+                type="textarea"
+                :rows="2"
+                resize="none"
+                placeholder="继续追问…（Ctrl+Enter 发送）"
+                :disabled="!llmConfigured || sending"
+                @keydown.ctrl.enter="sendChat"
+              />
+              <el-button type="primary" :loading="sending" :disabled="!llmConfigured || !chatInput.trim()" @click="sendChat">
+                发送
+              </el-button>
+            </div>
+            <div class="small muted chat-tip">
+              上下文只在这个会话内有效；点「新会话」清空历史，重新从报告开始。
+            </div>
+          </el-card>
         </template>
       </el-col>
     </el-row>
@@ -468,5 +609,126 @@ onMounted(async () => {
   gap: 12px;
   flex-wrap: wrap;
   margin-top: 4px;
+}
+
+/* ---- 对话智能体 ---- */
+.chat-card {
+  overflow: hidden;
+}
+
+.chat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.chat-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.help-icon {
+  color: var(--c-ink-faint, #8b96a3);
+  cursor: help;
+}
+
+.chat-messages {
+  max-height: 380px;
+  min-height: 120px;
+  overflow-y: auto;
+  padding: 4px 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.chat-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 26px 12px;
+  text-align: center;
+  color: var(--c-ink-faint, #8b96a3);
+}
+
+.msg {
+  display: flex;
+}
+
+.msg.user {
+  justify-content: flex-end;
+}
+
+.msg .bubble {
+  max-width: 86%;
+  padding: 8px 12px;
+  border-radius: 12px;
+  line-height: 1.7;
+  font-size: 13px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.msg.user .bubble {
+  background: var(--c-brand, #1f4e79);
+  color: #fff;
+  border-bottom-right-radius: 4px;
+}
+
+.msg.assistant .bubble {
+  background: var(--c-surface-3, #f2f5f8);
+  color: var(--c-ink, #16202b);
+  border-bottom-left-radius: 4px;
+}
+
+.msg .bubble.typing {
+  color: var(--c-ink-faint, #8b96a3);
+}
+
+.dots {
+  display: inline-flex;
+  gap: 3px;
+  margin-left: 4px;
+}
+
+.dots i {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: blink 1s infinite ease-in-out;
+}
+
+.dots i:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.dots i:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+@keyframes blink {
+  0%,
+  80%,
+  100% {
+    opacity: 0.25;
+  }
+  40% {
+    opacity: 1;
+  }
+}
+
+.chat-input {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.chat-tip {
+  margin-top: 6px;
 }
 </style>

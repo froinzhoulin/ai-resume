@@ -128,6 +128,28 @@ CREATE TABLE IF NOT EXISTS llm_calls (
     error       TEXT    NOT NULL DEFAULT '',
     created_at  TEXT    NOT NULL
 );
+
+-- AI 对话智能体：会话（一次分析 + 多轮追问）与消息（保留上下文）
+CREATE TABLE IF NOT EXISTS ai_sessions (
+    id         TEXT    PRIMARY KEY,
+    resume_id  INTEGER REFERENCES resumes(id) ON DELETE SET NULL,
+    version_id INTEGER REFERENCES versions(id) ON DELETE SET NULL,
+    job_id     INTEGER REFERENCES job_descriptions(id) ON DELETE SET NULL,
+    job_title  TEXT    NOT NULL DEFAULT '',
+    jd_text    TEXT    NOT NULL DEFAULT '',
+    created_at TEXT    NOT NULL,
+    updated_at TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_sessions_updated ON ai_sessions(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS ai_messages (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT    NOT NULL REFERENCES ai_sessions(id) ON DELETE CASCADE,
+    role       TEXT    NOT NULL,
+    content    TEXT    NOT NULL,
+    created_at TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_messages_session ON ai_messages(session_id, id);
 """
 
 # 3.5 全文检索：覆盖简历正文 + 版本快照，unindexed 列用于定位。
