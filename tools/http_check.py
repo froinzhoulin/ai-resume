@@ -419,6 +419,20 @@ def main() -> int:
     request(f"/api/jobs/{job_id}", "DELETE")
     if imported_id:
         request(f"/api/resumes/{imported_id}", "DELETE")
+
+    # 兜底清理：按测试数据特征再扫一遍，避免 id 变量失效时残留污染真实看板
+    # （曾出现过「HTTP 校验公司」的记录留在 applications 里，看板显示假数据）
+    test_prefixes = ("HTTP 校验", "HTTP SSRF", "HTTP 校验公司")
+    for path, field in (
+        ("/api/applications", "company"),
+        ("/api/jobs", "company"),
+        ("/api/resumes", "title"),
+    ):
+        _, listing, _ = request(f"{path}?limit=500")
+        for item in as_dict(listing).get("data") or []:
+            if isinstance(item, dict) and str(item.get(field) or "").startswith(test_prefixes):
+                request(f"{path}/{item['id']}", "DELETE")
+
     status, _, _ = request(f"/api/resumes/{new_id}")
     check("校验数据已清理", status == 404)
 
