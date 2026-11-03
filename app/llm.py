@@ -63,6 +63,22 @@ def chat(
     json_mode: bool = False,
     max_tokens: int = 1200,
 ) -> str:
+    return chat_with_tools(messages, scene=scene, json_mode=json_mode, max_tokens=max_tokens)["content"]
+
+
+def chat_with_tools(
+    messages: list[dict[str, Any]],
+    *,
+    scene: str = "generic",
+    json_mode: bool = False,
+    max_tokens: int = 1200,
+    tools: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """调用 OpenAI 兼容接口，返回 {"content": str, "tool_calls": [...]}。
+
+    tools 为空时等价于 chat()；传了 tools 则模型可能返回 tool_calls
+    （function calling），调用方执行工具后把结果回传，继续对话。
+    """
     cfg = llm_settings()
     if not is_configured():
         raise LLMError("未配置 LLM（设置页填写 Base URL / Model 即可启用）")
@@ -75,6 +91,9 @@ def chat(
     }
     if json_mode:
         payload["response_format"] = {"type": "json_object"}
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     if cfg.get("api_key"):
@@ -94,12 +113,34 @@ def chat(
         raise LLMError(f"LLM 调用失败：{exc}") from exc
 
     try:
-        content = body["choices"][0]["message"]["content"] or ""
+        message = body["choices"][0]["message"]
+        content = message.get("content") or ""
     except (KeyError, IndexError, TypeError) as exc:
         _audit(scene, str(cfg.get("model")), False, int((time.perf_counter() - started) * 1000), f"响应结构异常: {str(body)[:200]}")
         raise LLMError(f"LLM 响应结构异常：{str(body)[:200]}") from exc
+
+    tool_calls: list[dict[str, Any]] = []
+    for call in message.get("tool_calls") or []:
+        if not isinstance(call, dict):
+            continue
+        fn = call.get("function") or {}
+        raw_args = fn.get("arguments") or "{}"
+        if isinstance(raw_args, str):
+            try:
+                args = json.loads(raw_args)
+            except json.JSONDecodeError:
+                args = {}
+        else:
+            args = raw_args
+        tool_calls.append(
+            {
+                "id": call.get("id") or "",
+                "name": str(fn.get("name") or ""),
+                "arguments": args if isinstance(args, dict) else {},
+            }
+        )
     _audit(scene, str(cfg.get("model")), True, int((time.perf_counter() - started) * 1000))
-    return content
+    return {"content": content, "tool_calls": tool_calls}
 
 
 def extract_json(text: str) -> Any:

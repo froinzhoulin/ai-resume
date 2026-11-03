@@ -5,7 +5,18 @@
 import { computed, nextTick, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
-import { Aim, ChatDotRound, QuestionFilled, Refresh, RefreshRight, Search, Setting, Upload } from '@element-plus/icons-vue'
+import {
+  Aim,
+  ChatDotRound,
+  CircleCheckFilled,
+  CircleCloseFilled,
+  QuestionFilled,
+  Refresh,
+  RefreshRight,
+  Search,
+  Setting,
+  Upload,
+} from '@element-plus/icons-vue'
 
 import { api } from '../api'
 import { toast } from '../stores/tasks'
@@ -35,6 +46,8 @@ const sending = ref(false)
 const chatKey = ref('')
 const chatError = ref('')
 const chatScrollRef = ref(null)
+// 工具调用记录：{name, arguments, result, ok} —— 展示 AI 动手改了什么
+const toolCalls = ref([])
 
 // 新消息后滚到底部（等 DOM 更新完）
 function scrollChatToBottom() {
@@ -142,7 +155,19 @@ async function ensureChatSession() {
     return
   }
   chatSessionId.value = res.data.id
-  chatMessages.value = res.data.messages || []
+  // 恢复历史：role=tool 的记录还原成工具卡片，其余作为聊天消息
+  const restored = res.data.messages || []
+  chatMessages.value = restored.filter((m) => m.role !== 'tool')
+  toolCalls.value = restored
+    .filter((m) => m.role === 'tool')
+    .map((m) => {
+      try {
+        return JSON.parse(m.content)
+      } catch {
+        return null
+      }
+    })
+    .filter(Boolean)
   scrollChatToBottom()
 }
 
@@ -168,7 +193,26 @@ async function sendChat() {
   }
   chatError.value = ''
   chatMessages.value.push(res.data.message)
+  if (Array.isArray(res.data.tools) && res.data.tools.length) {
+    toolCalls.value.push(...res.data.tools)
+  }
   scrollChatToBottom()
+}
+
+// 工具调用的中文描述
+const TOOL_LABELS = {
+  update_bullet: '改写要点',
+  add_bullet: '新增要点',
+  remove_bullet: '删除要点',
+  update_basics: '更新基本信息',
+  save_version: '保存版本',
+  get_resume_snapshot: '读取简历',
+}
+
+function toolLabel(t) {
+  const base = TOOL_LABELS[t.name] || t.name
+  const path = t.arguments && t.arguments.path
+  return path ? `${base} · ${path}` : base
 }
 
 async function resetChat() {
@@ -424,7 +468,29 @@ onMounted(async () => {
               <div v-if="!chatMessages.length" class="chat-empty">
                 <el-icon :size="22"><ChatDotRound /></el-icon>
                 <div class="small muted">
-                  分析报告已就绪。可以继续追问，例如「第二条经历怎么改得更贴合这个岗位」「面试前 3 天我该准备什么」
+                  分析报告已就绪。可以继续追问，例如「第二条经历怎么改得更贴合这个岗位」「面试前 3 天我该准备什么」「帮我把第 1 条经历的第 2 个要点改得更量化」
+                </div>
+              </div>
+              <!-- 工具调用记录：AI 动手改简历的过程 -->
+              <div v-for="(t, i) in toolCalls" :key="'t' + i" class="tool-item" :class="{ failed: !t.ok }">
+                <el-icon class="tool-icon">
+                  <component :is="t.ok ? CircleCheckFilled : CircleCloseFilled" />
+                </el-icon>
+                <div class="tool-body">
+                  <div class="tool-title">
+                    {{ toolLabel(t) }}
+                    <el-tag size="small" :type="t.ok ? 'success' : 'danger'" effect="plain">
+                      {{ t.ok ? '已执行' : '失败' }}
+                    </el-tag>
+                  </div>
+                  <div v-if="t.result && (t.result.message || t.result.error)" class="small muted">
+                    {{ t.result.message || t.result.error }}
+                  </div>
+                  <div v-if="t.result && t.result.new && t.result.old" class="small tool-diff">
+                    <span class="old">{{ t.result.old }}</span>
+                    <span class="arrow">→</span>
+                    <span class="new">{{ t.result.new }}</span>
+                  </div>
                 </div>
               </div>
               <div v-for="(m, i) in chatMessages" :key="m.id || i" class="msg" :class="m.role">
@@ -730,5 +796,65 @@ onMounted(async () => {
 
 .chat-tip {
   margin-top: 6px;
+}
+
+/* 工具调用记录 */
+.tool-item {
+  display: flex;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--c-ok-soft, #e6f4ee);
+  border: 1px solid var(--c-ok-line, #c4e3d5);
+}
+
+.tool-item.failed {
+  background: var(--c-danger-soft, #fbeaea);
+  border-color: var(--c-danger-line, #f0c9c6);
+}
+
+.tool-icon {
+  color: var(--c-ok, #1c7c54);
+  flex: none;
+  margin-top: 1px;
+}
+
+.tool-item.failed .tool-icon {
+  color: var(--c-danger, #b3261e);
+}
+
+.tool-body {
+  min-width: 0;
+  flex: 1;
+}
+
+.tool-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--c-ink-2, #3d4a58);
+}
+
+.tool-diff {
+  margin-top: 3px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tool-diff .old {
+  color: var(--c-ink-faint, #8b96a3);
+  text-decoration: line-through;
+}
+
+.tool-diff .arrow {
+  color: var(--c-ink-faint, #8b96a3);
+}
+
+.tool-diff .new {
+  color: var(--c-ink, #16202b);
+  font-weight: 500;
 }
 </style>

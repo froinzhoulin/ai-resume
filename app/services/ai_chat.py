@@ -9,18 +9,23 @@
 """
 from __future__ import annotations
 
+import json
 import uuid
 from typing import Any
 
 from .. import analysis, db, llm
 from ..schemas import normalize_profile, profile_to_text
 from ..utils import now_iso
+from . import ai_tools
 
 # 单次请求携带的历史消息条数（一轮问答 = 2 条；20 条 ≈ 最近 10 轮）
 HISTORY_WINDOW = 20
 MAX_RESUME_CHARS = 2600
 MAX_JD_CHARS = 2000
 MAX_MESSAGE_CHARS = 4000
+
+# 单轮对话内最多连续执行的工具次数（防止模型无限调用）
+MAX_TOOL_ROUNDS = 4
 
 AGENT_SYSTEM = (
     "你是候选人的专属求职教练（智能体），熟悉这份简历和目标岗位的全部细节，会与候选人持续对话。"
@@ -29,7 +34,10 @@ AGENT_SYSTEM = (
     "2. 回答要具体、可执行：需要改写时直接给出可以粘贴使用的文字。\n"
     "3. 主动指出风险与机会，必要时引用规则分析基线（匹配分、四维明细）。\n"
     "4. 简洁：默认 3-6 句话；候选人明确要求展开时再详细说明。\n"
-    "5. 用中文回答。"
+    "5. 用中文回答。\n"
+    "6. 你可以调用工具直接修改简历：候选人说「帮我改」「帮我优化这条」「加上……」时，"
+    "应当调用工具真正改写，而不是只把建议文本贴出来。改写前先用 get_resume_snapshot 确认要点序号。"
+    "删除内容前必须先问过用户，得到同意后才调用 remove_bullet。"
 )
 
 
@@ -90,7 +98,7 @@ def get_session(session_id: str) -> dict[str, Any]:
         "jd_text": row["jd_text"],
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
-        # role=context 的内部快照不返回给前端
+        # role=context 的内部快照不返回给前端；role=tool 的工具调用记录会返回
         "messages": [m for m in messages if m["role"] != "context"],
     }
 
@@ -137,7 +145,11 @@ def append_message(session_id: str, role: str, content: str) -> dict[str, Any]:
 
 
 def chat(session_id: str, user_message: str, *, use_llm: bool = True) -> dict[str, Any]:
-    """追加一轮对话并返回 AI 回复（同步阻塞，调用方放线程池）。"""
+    """追加一轮对话并返回 AI 回复（同步阻塞，调用方放线程池）。
+
+    支持工具调用：模型请求修改简历时，智能体执行 update_bullet / add_bullet 等工具，
+    把执行结果回传给模型继续对话，直到模型给出最终文字回复。
+    """
     if not use_llm or not llm.is_configured():
         raise llm.LLMError("对话式分析需要配置大模型（设置页「快速接入」可一键填入常见厂商）")
     message = (user_message or "").strip()
@@ -147,13 +159,76 @@ def chat(session_id: str, user_message: str, *, use_llm: bool = True) -> dict[st
     append_message(session_id, "user", message)
 
     history = _history_messages(session, message)
-    reply = llm.chat(
-        [{"role": "system", "content": _system_prompt(session)}, *history],
-        scene="ai_chat",
-        max_tokens=1200,
-    )
+    resume_id = session.get("resume_id")
+    tools = ai_tools.tool_schemas(int(resume_id)) if resume_id else None
+
+    tool_log: list[dict[str, Any]] = []
+    reply = ""
+    # convo 累积本次工具往返（function calling 需要把 tool 结果回传给模型）
+    convo: list[dict[str, Any]] = [{"role": "system", "content": _system_prompt(session)}, *history]
+
+    for _ in range(MAX_TOOL_ROUNDS + 1):
+        resp = llm.chat_with_tools(convo, scene="ai_chat", max_tokens=1200, tools=tools)
+        calls = resp.get("tool_calls") or []
+        if not calls:
+            # 模型不再要求调工具 → 这是最终回复
+            reply = resp.get("content") or ""
+            break
+        # 有工具调用：执行后把结果回传，进入下一轮让模型基于结果继续
+        convo.append(
+            {
+                "role": "assistant",
+                "content": resp.get("content") or "",
+                "tool_calls": [
+                    {
+                        "id": c.get("id") or "",
+                        "type": "function",
+                        "function": {
+                            "name": c.get("name") or "",
+                            "arguments": json.dumps(c.get("arguments") or {}, ensure_ascii=False),
+                        },
+                    }
+                    for c in calls
+                ],
+            }
+        )
+        for call in calls:
+            name = call.get("name") or ""
+            args = call.get("arguments") or {}
+            result = (
+                ai_tools.run_tool(int(resume_id), name, args)
+                if resume_id
+                else {"ok": False, "error": "当前会话未绑定简历，无法执行工具"}
+            )
+            tool_log.append(
+                {
+                    "name": name,
+                    "arguments": args,
+                    "result": result,
+                    "ok": bool(result.get("ok")),
+                }
+            )
+            # 工具调用也落库，刷新页面后仍能看到 AI 改了什么
+            append_message(session_id, "tool", json.dumps(tool_log[-1], ensure_ascii=False))
+            convo.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call.get("id") or "",
+                    "name": name,
+                    "content": json.dumps(result, ensure_ascii=False),
+                }
+            )
+    else:
+        # 连续调用工具超过上限仍未给出最终回复
+        reply = reply or "（工具调用次数已达上限，已暂停。可以让我总结一下刚才做了什么。）"
+
     ai_message = append_message(session_id, "assistant", reply.strip() or "（无回复内容）")
-    return {"session_id": session_id, "reply": ai_message["content"], "message": ai_message}
+    return {
+        "session_id": session_id,
+        "reply": ai_message["content"],
+        "message": ai_message,
+        "tools": tool_log,
+    }
 
 
 def _system_prompt(session: dict[str, Any]) -> str:
