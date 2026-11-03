@@ -14,6 +14,7 @@ import {
   Document,
   Download,
   Monitor,
+  Refresh,
   Setting,
 } from '@element-plus/icons-vue'
 
@@ -35,6 +36,10 @@ const testing = ref(false)
 // LLM 快速接入预设（GET /api/llm/presets）：选厂商自动填 Base URL / 模型名
 const presets = ref([])
 const presetId = ref('')
+// 自动获取的模型列表（POST /api/llm/models）
+const modelOptions = ref([])
+const fetchingModels = ref(false)
+const modelHint = ref('')
 
 const llmForm = reactive({ base_url: '', model: '', api_key: '', temperature: 0.3, timeout: 60 })
 const ocrForm = reactive({ enabled: false, lang: 'chi_sim+eng', tesseract_cmd: '' })
@@ -107,6 +112,39 @@ function applyPreset() {
   if (p.base_url) llmForm.base_url = p.base_url
   if (p.model) llmForm.model = p.model
   if (p.hint) toast(p.hint, 'info')
+  // 切换厂商后旧列表失效，下次点「获取模型」重新拉
+  modelOptions.value = []
+  modelHint.value = ''
+}
+
+// 用当前填的 Base URL 与 API Key 拉取可用模型列表
+// Key 留空时后端会用已保存的 Key（不用重敲）
+async function fetchModels() {
+  if (!llmForm.base_url.trim()) {
+    toast('请先填写 Base URL', 'err')
+    return
+  }
+  fetchingModels.value = true
+  modelHint.value = ''
+  const res = await api('/api/llm/models', {
+    method: 'POST',
+    body: { base_url: llmForm.base_url.trim(), api_key: llmForm.api_key.trim() },
+  })
+  fetchingModels.value = false
+  if (!res.ok) {
+    modelHint.value = res.error || '获取失败'
+    toast(res.error || '获取模型列表失败', 'err')
+    return
+  }
+  modelOptions.value = res.data.models || []
+  modelHint.value = `已获取 ${res.data.count} 个模型` + (res.data.endpoint ? `（${res.data.endpoint}）` : '')
+  // 当前模型不在列表里时，自动选第一个可用模型，省一次点击
+  const ids = modelOptions.value.map((m) => m.id)
+  if (!ids.includes(llmForm.model) && ids.length) {
+    llmForm.model = ids[0]
+    modelHint.value += `，已自动选中 ${ids[0]}`
+  }
+  toast(`获取到 ${res.data.count} 个可用模型`, 'ok')
 }
 
 async function saveLlm() {
@@ -334,7 +372,35 @@ onMounted(loadAll)
               </el-col>
               <el-col :xs="24" :md="12">
                 <el-form-item label="Model">
-                  <el-input v-model="llmForm.model" placeholder="gpt-4o-mini / deepseek-chat" />
+                  <div class="model-row">
+                    <el-select
+                      v-model="llmForm.model"
+                      class="model-select"
+                      filterable
+                      allow-create
+                      default-first-option
+                      :loading="fetchingModels"
+                      :placeholder="modelOptions.length ? '选择或输入模型名' : 'gpt-4o-mini / deepseek-chat'"
+                    >
+                      <el-option
+                        v-for="m in modelOptions"
+                        :key="m.id"
+                        :label="m.label === m.id ? m.id : `${m.id}`"
+                        :value="m.id"
+                      >
+                        <span>{{ m.id }}</span>
+                        <span v-if="m.label && m.label !== m.id" class="small muted model-opt-note">
+                          {{ m.label }}
+                        </span>
+                      </el-option>
+                    </el-select>
+                    <el-tooltip content="用 Base URL 与 API Key 拉取服务端可用模型" placement="top">
+                      <el-button :loading="fetchingModels" :icon="Refresh" @click="fetchModels">
+                        {{ fetchingModels ? '获取中' : '获取模型' }}
+                      </el-button>
+                    </el-tooltip>
+                  </div>
+                  <div v-if="modelHint" class="small muted model-hint">{{ modelHint }}</div>
                 </el-form-item>
               </el-col>
               <el-col :xs="24" :md="12">
@@ -830,6 +896,29 @@ onMounted(loadAll)
 
 .key-link:hover {
   text-decoration: underline;
+}
+
+/* 模型选择行：下拉 + 获取按钮 */
+.model-row {
+  display: flex;
+  gap: 8px;
+  width: 100%;
+}
+
+.model-select {
+  flex: 1;
+  min-width: 0;
+}
+
+.model-opt-note {
+  float: right;
+  margin-left: 10px;
+}
+
+.model-hint {
+  margin-top: 4px;
+  line-height: 1.5;
+  word-break: break-all;
 }
 
 /* 导出文件里的类型标签 */

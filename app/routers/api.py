@@ -1381,6 +1381,31 @@ def llm_presets() -> dict[str, Any]:
     return ok(LLM_PRESETS)
 
 
+class ListModelsRequest(_LooseModel):
+    """拉取模型列表；base_url / api_key 留空则用已保存配置。"""
+
+    base_url: str = ""
+    api_key: str = ""
+
+
+@api.post("/llm/models")
+async def llm_models(req: ListModelsRequest) -> Any:
+    """从服务端自动获取可用模型列表（OpenAI 兼容 GET /v1/models）。
+
+    设置页填完 Base URL 与 Key 后点「获取模型」，即可从下拉里选，不用手敲模型名。
+    """
+    data = req.data()
+    try:
+        result = await asyncio.to_thread(
+            llm.list_models,
+            str(data.get("base_url") or ""),
+            str(data.get("api_key") or ""),
+        )
+    except llm.LLMError as exc:
+        return fail(str(exc), status=400)
+    return ok(result)
+
+
 # ---------------------------------------------------------------- 访问口令
 
 

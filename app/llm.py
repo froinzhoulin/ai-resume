@@ -186,3 +186,102 @@ def status() -> dict[str, Any]:
         "base_url": cfg.get("base_url") or "",
         "recent": recent_calls(10),
     }
+
+
+def _models_endpoint(base_url: str) -> str:
+    """把 Base URL 推导成 /models 端点。
+
+    OpenAI 兼容服务的约定是 `GET {base}/v1/models`，
+    兼容用户填 `https://x.com/v1`、`https://x.com` 两种写法。
+    """
+    base = (base_url or "").strip().rstrip("/")
+    if not base:
+        raise LLMError("未配置 Base URL")
+    if urllib.parse.urlsplit(base).scheme not in ("http", "https"):
+        raise LLMError(f"Base URL 仅支持 http/https：{base}")
+    # 用户可能直接填了 chat/completions 或 models 地址，退回到同级的 /models
+    for suffix in ("/chat/completions", "/completions", "/models"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    if base.endswith("/v1"):
+        return base + "/models"
+    if "/v1" in base:
+        # 形如 https://host/v1/xxx → 截到 /v1
+        idx = base.find("/v1") + len("/v1")
+        return base[:idx] + "/models"
+    return base + "/v1/models"
+
+
+def list_models(
+    base_url: str = "",
+    api_key: str = "",
+    *,
+    timeout: float = 20.0,
+) -> dict[str, Any]:
+    """拉取服务端可用模型列表（OpenAI 兼容 `GET /v1/models`）。
+
+    - base_url / api_key 留空时用已保存的配置（这样设置页点「获取模型」不用重填 Key）
+    - 返回值做归一化：不同厂商字段略有出入（id / name / model），统一成 id + 展示名
+    - 按 id 排序，优先把常见对话模型排在前面
+    """
+    cfg = llm_settings()
+    base = (base_url or cfg.get("base_url") or "").strip()
+    key = (api_key or cfg.get("api_key") or "").strip()
+    if not base:
+        raise LLMError("请先填写 Base URL")
+
+    url = _models_endpoint(base)
+    headers = {"Accept": "application/json"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    request = urllib.request.Request(url, headers=headers, method="GET")
+
+    started = time.perf_counter()
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:200]
+        _audit("list_models", "-", False, int((time.perf_counter() - started) * 1000), f"HTTP {exc.code}: {detail}")
+        if exc.code in (401, 403):
+            raise LLMError(f"认证失败（HTTP {exc.code}）：请检查 API Key 是否正确") from exc
+        raise LLMError(f"获取模型列表失败（HTTP {exc.code}）：{detail}") from exc
+    except Exception as exc:
+        _audit("list_models", "-", False, int((time.perf_counter() - started) * 1000), str(exc))
+        raise LLMError(f"获取模型列表失败：{exc}") from exc
+    _audit("list_models", "-", True, int((time.perf_counter() - started) * 1000))
+
+    raw = payload.get("data") if isinstance(payload, dict) else payload
+    if not isinstance(raw, list):
+        raise LLMError("服务端返回格式不认识（期望 {\"data\": [...]}）")
+
+    models: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in raw:
+        if isinstance(item, str):
+            mid, label = item, item
+        elif isinstance(item, dict):
+            mid = str(item.get("id") or item.get("model") or item.get("name") or "").strip()
+            label = str(item.get("name") or item.get("display_name") or mid).strip()
+        else:
+            continue
+        if not mid or mid in seen:
+            continue
+        seen.add(mid)
+        models.append({"id": mid, "label": label or mid})
+
+    if not models:
+        raise LLMError("服务端返回了空列表（可能这个端点不支持 /models）")
+
+    # 排序：常见的对话模型优先，其余按字母序，避免 embed/tts 之类混在最上面
+    def rank(m: dict[str, str]) -> tuple[int, str]:
+        low = m["id"].lower()
+        if any(k in low for k in ("embed", "tts", "whisper", "dall", "moderation", "rerank")):
+            return (2, low)
+        if any(k in low for k in ("chat", "instruct", "qwen", "gpt", "glm", "deepseek", "claude", "llama", "mistral")):
+            return (0, low)
+        return (1, low)
+
+    models.sort(key=rank)
+    return {"base_url": base, "endpoint": url, "count": len(models), "models": models}
