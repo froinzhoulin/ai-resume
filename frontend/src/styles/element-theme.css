@@ -1,0 +1,234 @@
+/* ============================================================================
+   Element Plus 主题定制层
+   把组件库默认视觉对齐本项目设计令牌（app.css 的 52 个 CSS 变量），
+   保证 Vue 版与旧版 Jinja 界面观感一致。
+   ========================================================================== */
+
+:root {
+  /* 品牌色：--c-brand #1f4e79 → Element Plus 主色阶 */
+  --el-color-primary: #1f4e79;
+  --el-color-primary-light-3: #4d7799;
+  --el-color-primary-light-5: #7ba0bb;
+  --el-color-primary-light-7: #aac5d9;
+  --el-color-primary-light-8: #c6d8e5;
+  --el-color-primary-light-9: #e8f0f8;
+  --el-color-primary-dark-2: #1a4268;
+
+  /* 语义色 */
+  --el-color-success: #1c7c54;
+  --el-color-success-light-9: #e6f4ee;
+  --el-color-warning: #a8620a;
+  --el-color-warning-light-9: #fdf3e2;
+  --el-color-danger: #b3261e;
+  --el-color-danger-light-9: #fbeaea;
+  --el-color-error: #b3261e;
+  --el-color-error-light-9: #fbeaea;
+  --el-color-info: #5b6875;
+  --el-color-info-light-9: #f2f5f8;
+
+  /* 文字与线条 */
+  --el-text-color-primary: #16202b;
+  --el-text-color-regular: #3d4a58;
+  --el-text-color-secondary: #5b6875;
+  --el-text-color-placeholder: #8b96a3;
+  --el-text-color-disabled: #b8c0c9;
+  --el-border-color: #dde3ea;
+  --el-border-color-light: #e8edf2;
+  --el-border-color-lighter: #eef2f6;
+  --el-border-color-extra-light: #f4f6f9;
+  --el-fill-color: #f2f5f8;
+  --el-fill-color-light: #fafbfd;
+  --el-fill-color-lighter: #fbfcfd;
+  --el-fill-color-blank: #ffffff;
+  --el-bg-color: #ffffff;
+  --el-bg-color-page: #f4f6f9;
+  --el-bg-color-overlay: #ffffff;
+
+  /* 圆角与阴影：沿用项目令牌 */
+  --el-border-radius-base: 8px;
+  --el-border-radius-small: 6px;
+  --el-border-radius-round: 14px;
+  --el-border-radius-circle: 100%;
+  --el-box-shadow: 0 1px 2px rgba(16, 32, 48, 0.06), 0 6px 18px rgba(16, 32, 48, 0.06);
+  --el-box-shadow-light: 0 1px 2px rgba(16, 32, 48, 0.05);
+  --el-box-shadow-lighter: 0 1px 2px rgba(16, 32, 48, 0.04);
+  --el-box-shadow-dark: 0 10px 32px rgba(16, 32, 48, 0.14);
+
+  /* 字体与间距 */
+  --el-font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", system-ui, sans-serif;
+  --el-font-size-base: 14px;
+  --el-font-size-small: 13px;
+  --el-font-size-extra-small: 12px;
+  --el-font-size-large: 17px;
+  --el-component-size: 34px;
+  --el-component-size-small: 30px;
+  --el-component-size-large: 40px;
+
+  --el-transition-duration: 0.2s;
+  --el-disabled-bg-color: var(--c-surface-3, #f2f5f8);
+}
+
+/* ---- 组件微调：让 Element Plus 与项目自有类观感一致 ---- */
+
+.el-button {
+  font-weight: 500;
+}
+
+.el-button--primary {
+  --el-button-bg-color: var(--c-brand, #1f4e79);
+  --el-button-border-color: var(--c-brand, #1f4e79);
+  --el-button-hover-bg-color: var(--c-brand-dark, #1a4268);
+  --el-button-hover-border-color: var(--c-brand-dark, #1a4268);
+}
+
+.el-card {
+  border-color: var(--c-line, #dde3ea);
+  border-radius: var(--radius-lg, 14px);
+  box-shadow: var(--shadow-sm, 0 1px 2px rgba(16, 32, 48, 0.05));
+}
+
+.el-table {
+  --el-table-border-color: var(--c-line-soft, #e8edf2);
+  --el-table-header-bg-color: var(--c-surface-3, #f2f5f8);
+  --el-table-header-text-color: var(--c-ink-2, #3d4a58);
+  font-size: 13px;
+}
+
+.el-table th.el-table__cell {
+  font-weight: 600;
+}
+
+.el-tag {
+  font-weight: 500;
+  border-radius: 6px;
+}
+
+.el-input__wrapper,
+.el-textarea__inner,
+.el-select__wrapper {
+  box-shadow: 0 0 0 1px var(--c-line, #dde3ea) inset;
+  transition: box-shadow 0.2s;
+}
+
+.el-input__wrapper:hover,
+.el-select__wrapper:hover {
+  box-shadow: 0 0 0 1px var(--c-brand-line, #cfe0f2) inset;
+}
+
+.el-dialog {
+  border-radius: var(--radius-lg, 14px);
+  box-shadow: var(--shadow-lg, 0 10px 32px rgba(16, 32, 48, 0.14));
+}
+
+.el-dialog__title {
+  font-weight: 650;
+  color: var(--c-ink, #16202b);
+}
+
+.el-drawer__header {
+  margin-bottom: 12px;
+  color: var(--c-ink, #16202b);
+  font-weight: 650;
+}
+
+.el-progress-bar__outer {
+  background: var(--c-surface-3, #f2f5f8);
+}
+
+.el-empty__description p {
+  color: var(--c-ink-soft, #5b6875);
+}
+
+.el-descriptions__label {
+  color: var(--c-ink-soft, #5b6875);
+}
+
+/* 消息提示：与项目 toast 视觉统一 */
+.el-message {
+  border-radius: var(--radius, 10px);
+  box-shadow: var(--shadow-lg, 0 10px 32px rgba(16, 32, 48, 0.14));
+}
+
+.el-message-box {
+  border-radius: var(--radius-lg, 14px);
+}
+
+/* 滚动条：与项目风格一致 */
+.el-scrollbar__bar.is-vertical > div {
+  background-color: var(--c-line, #dde3ea);
+}
+
+/* ---- 深色侧栏里的 el-menu 细节 ----
+   注意：本文件是全局样式（非 scoped），不能用 :deep()，直接用类名即可。 */
+.side-menu .el-menu-item,
+.side-menu .el-sub-menu__title {
+  transition: background 0.18s ease, color 0.18s ease;
+}
+
+.side-menu .el-menu-item:hover,
+.side-menu .el-sub-menu__title:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.side-menu .el-menu-item.is-active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 3px;
+  height: 16px;
+  border-radius: 0 3px 3px 0;
+  background: #7cc0ff;
+}
+
+/* 折叠态：图标居中 */
+.side.is-collapsed .side-menu .el-menu-item {
+  margin: 2px 6px;
+  padding: 0 !important;
+  justify-content: center;
+}
+
+/* ---- 全局表单细节 ---- */
+.el-form-item__label {
+  font-size: 13px;
+  color: var(--c-ink-soft, #5b6875);
+  font-weight: 500;
+}
+
+.el-form-item {
+  margin-bottom: 14px;
+}
+
+/* ---- 表格：hover 行与斑马纹更克制 ---- */
+.el-table .el-table__row:hover > td.el-table__cell {
+  background: var(--c-brand-soft, #e8f0f8) !important;
+}
+
+/* ---- 卡片标题行 ---- */
+.el-card__header {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--c-line-soft, #e8edf2);
+  font-weight: 650;
+  font-size: 14px;
+}
+
+.el-card__body {
+  padding: 14px 16px;
+}
+
+/* ---- 统计卡：数字更大更醒目 ---- */
+.el-statistic__head {
+  font-size: 12px;
+  color: var(--c-ink-soft, #5b6875);
+}
+
+.el-statistic__content {
+  font-size: 26px;
+  font-weight: 700;
+}
+
+/* ---- 标签密度 ---- */
+.el-tag + .el-tag {
+  margin-left: 4px;
+}

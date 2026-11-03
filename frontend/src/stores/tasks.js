@@ -1,6 +1,6 @@
 /* 任务中心：WebSocket 进度推送 + 指数退避重连。
- * 加固逻辑与旧 app.js TaskCenter 等价移植：连接失败/断开均按 1s→2s→…→30s 退避，
- * 连接成功重置；任务完成/失败经 toastHandler 弹提示（由 ToastHost 注册）。 */
+ * 加固逻辑与旧版 app.js TaskCenter 等价移植：连接失败/断开均按 1s→2s→…→30s 退避，
+ * 连接成功重置；任务完成/失败经 toastHandler 弹提示（由 Element Plus 的 ElMessage 承载）。 */
 import { readonly, reactive } from 'vue'
 
 import { api } from '../api'

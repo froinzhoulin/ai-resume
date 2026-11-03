@@ -1,211 +1,9 @@
-/* SPA 布局层样式：只管壳（侧边栏 / 主区 / 任务抽屉），
- * 页面内容尽量复用 app.css 的设计令牌与既有组件类（.btn/.badge/.table/.small 等）。 */
+/* SPA 布局层样式：只管内容区原语，
+ * 页面内容尽量复用 app.css 的设计令牌与既有组件类（.btn/.badge/.table/.small 等），
+ * 组件化控件（Element Plus）见 styles/element-theme.css。 */
 
-:root {
-  --spa-sidebar-w: 208px;
-  --spa-sidebar-w-collapsed: 56px;
-}
-
-.spa-layout {
-  display: flex;
-  min-height: 100vh;
-  background: var(--bg, #f6f7f9);
-}
-
-.spa-sidebar {
-  width: var(--spa-sidebar-w);
-  flex: 0 0 auto;
-  display: flex;
-  flex-direction: column;
-  background: #fff;
-  border-right: 1px solid var(--line, #e5e7eb);
-  position: sticky;
-  top: 0;
-  height: 100vh;
-  overflow-y: auto;
-}
-
-.spa-sidebar.collapsed {
-  width: var(--spa-sidebar-w-collapsed);
-}
-
-.spa-brand {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 14px 14px 10px;
-  font-weight: 700;
-}
-
-.spa-nav {
-  flex: 1;
-  padding: 4px 8px 12px;
-}
-
-.spa-group {
-  margin-top: 6px;
-  border-left: 2px solid transparent;
-  padding-left: 6px;
-}
-
-.spa-group.active {
-  border-left-color: var(--accent, #1f4e79);
-}
-
-.spa-group-label {
-  display: flex;
-  gap: 6px;
-  align-items: center;
-  font-size: 12px;
-  color: var(--muted, #6b7280);
-  padding: 6px 8px 2px;
-  font-weight: 600;
-}
-
-.spa-nav-item {
-  display: block;
-  padding: 6px 10px;
-  margin: 2px 0;
-  border-radius: 8px;
-  color: var(--text, #1f2937);
-  text-decoration: none;
-  font-size: 13px;
-}
-
-.spa-nav-item:hover {
-  background: var(--hover, #f0f2f5);
-}
-
-.spa-nav-item.current {
-  background: var(--accent-weak, #e8f0f8);
-  color: var(--accent, #1f4e79);
-  font-weight: 600;
-}
-
-.spa-collapse {
-  margin: 8px;
-  border: 1px solid var(--line, #e5e7eb);
-  background: #fff;
-  border-radius: 8px;
-  padding: 4px;
-  cursor: pointer;
-  color: var(--muted, #6b7280);
-}
-
-.spa-main {
-  flex: 1;
-  min-width: 0;
-  padding: 20px 24px 48px;
-}
-
-/* 任务抽屉 */
-.spa-task-drawer {
-  position: fixed;
-  right: 16px;
-  bottom: 16px;
-  z-index: 60;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 8px;
-}
-
-.spa-task-toggle {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.spa-task-count {
-  margin-left: 2px;
-}
-
-.spa-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  display: inline-block;
-}
-
-.spa-dot.ok {
-  background: #22c55e;
-}
-
-.spa-dot.err {
-  background: #ef4444;
-}
-
-.spa-task-panel {
-  width: 320px;
-  max-height: 60vh;
-  overflow-y: auto;
-  background: #fff;
-  border: 1px solid var(--line, #e5e7eb);
-  border-radius: 12px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
-  padding: 10px;
-}
-
-.spa-task-empty {
-  padding: 8px 4px;
-}
-
-.spa-task-item {
-  padding: 8px;
-  border-radius: 8px;
-}
-
-.spa-task-item + .spa-task-item {
-  border-top: 1px solid var(--line, #e5e7eb);
-}
-
-.spa-task-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-}
-
-.spa-task-kind {
-  font-weight: 600;
-  font-size: 13px;
-}
-
-.spa-task-bar {
-  height: 4px;
-  border-radius: 2px;
-  background: var(--line, #e5e7eb);
-  margin-top: 6px;
-  overflow: hidden;
-}
-
-.spa-task-bar-fill {
-  height: 100%;
-  background: var(--accent, #1f4e79);
-  transition: width 0.3s;
-}
-
-.spa-task-error {
-  color: #b91c1c;
-  margin-top: 4px;
-  word-break: break-all;
-}
-
-.spa-toast-host {
-  position: fixed;
-  top: 16px;
-  right: 16px;
-  z-index: 70;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  align-items: flex-end;
-}
-
-/* 页面通用小工具 */
 .spa-page {
-  max-width: 1080px;
+  max-width: 1180px;
 }
 
 .spa-page-head {
@@ -217,17 +15,136 @@
 }
 
 .spa-page-title {
-  font-size: 22px;
-  font-weight: 700;
+  font-size: 17px;
+  font-weight: 650;
+  color: var(--c-ink, #16202b);
 }
 
 .spa-card {
   background: #fff;
-  border: 1px solid var(--line, #e5e7eb);
-  border-radius: 12px;
+  border: 1px solid var(--c-line, #e5e7eb);
+  border-radius: var(--radius-lg, 14px);
   padding: 14px 16px;
+  box-shadow: var(--shadow-sm, 0 1px 2px rgba(16, 32, 48, 0.05));
 }
 
 .spa-card + .spa-card {
   margin-top: 12px;
+}
+
+.spa-card h2 {
+  font-size: 14px;
+  font-weight: 650;
+  margin: 0 0 10px;
+  color: var(--c-ink, #16202b);
+}
+
+.spa-grid {
+  display: grid;
+  gap: 12px;
+}
+
+.spa-grid.c2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.spa-grid.c3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+@media (max-width: 900px) {
+  .spa-grid.c2,
+  .spa-grid.c3 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* 统计卡：总览页用 */
+.spa-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(168px, 1fr));
+  gap: 12px;
+}
+
+.spa-stat {
+  background: #fff;
+  border: 1px solid var(--c-line, #e5e7eb);
+  border-radius: var(--radius-lg, 14px);
+  padding: 14px 16px;
+  box-shadow: var(--shadow-sm, 0 1px 2px rgba(16, 32, 48, 0.05));
+  transition: transform 0.16s ease, box-shadow 0.16s ease;
+}
+
+.spa-stat:hover {
+  transform: translateY(-1px);
+  box-shadow: var(--shadow, 0 1px 2px rgba(16, 32, 48, 0.06), 0 6px 18px rgba(16, 32, 48, 0.06));
+}
+
+.spa-stat-label {
+  font-size: 12px;
+  color: var(--c-ink-soft, #5b6875);
+}
+
+.spa-stat-value {
+  font-size: 26px;
+  font-weight: 700;
+  line-height: 1.2;
+  margin-top: 4px;
+  color: var(--c-ink, #16202b);
+}
+
+.spa-stat-foot {
+  font-size: 11.5px;
+  color: var(--c-ink-faint, #8b96a3);
+  margin-top: 2px;
+}
+
+/* 条形进度（匹配分四维） */
+.spa-bar-row {
+  margin-bottom: 6px;
+}
+
+.spa-bar-row .bar {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--c-surface-3, #f2f5f8);
+  overflow: hidden;
+}
+
+.spa-bar-row .bar > span {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--c-brand, #1f4e79);
+  transition: width 0.3s ease;
+}
+
+.spa-bar-row .bar.ok > span {
+  background: var(--c-ok, #1c7c54);
+}
+
+.spa-bar-row .bar.warn > span {
+  background: var(--c-warn, #a8620a);
+}
+
+.spa-bar-row .bar.danger > span {
+  background: var(--c-danger, #b3261e);
+}
+
+.spa-ul {
+  margin: 6px 0 0 16px;
+}
+
+.spa-ol {
+  margin: 8px 0 0 18px;
+}
+
+.spa-check {
+  margin: 0;
+}
+
+.spa-hint {
+  font-size: 12px;
+  color: var(--c-ink-faint, #8b96a3);
+  line-height: 1.6;
 }
