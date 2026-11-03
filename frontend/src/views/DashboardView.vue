@@ -1,21 +1,36 @@
 <script setup>
-// 总览页：Element Plus 组件化改版。
-// 功能逻辑与旧版 1:1 对应（同样的 4 个接口、同样的字段与错误分支），只换皮。
+// 总览页：工作台首页。
+// 上半部分：原有统计卡 + 快速入口 + 最近简历 + 投递概览（保留）
+// 下半部分：新增「工作总览分析」——简历池健康度、投递漏斗、活动趋势、工作日志、行动建议
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import {
+  Aim,
+  Bell,
   Briefcase,
+  ChatLineSquare,
+  CircleCheck,
+  Clock,
   CopyDocument,
   DataAnalysis,
+  Delete,
   Document,
+  DocumentAdd,
+  Download,
+  Edit,
   Files,
   Grid,
   InfoFilled,
   MagicStick,
   Plus,
+  Position,
   Refresh,
+  Setting,
   Tickets,
+  TrendCharts,
   Upload,
+  User,
+  Warning,
 } from '@element-plus/icons-vue'
 
 import { api } from '../api'
@@ -23,27 +38,28 @@ import { toast } from '../stores/tasks'
 
 const router = useRouter()
 
-const stats = ref(null) // /api/stats -> {counts, board:{interview_rate,offer_count}, recent}
-const recentResumes = ref([]) // 最近 6 份简历（对齐旧版 dashboard）
-const board = ref(null) // /api/applications/board -> {columns, stats}
-const fonts = ref(null) // /api/health -> fonts
+const stats = ref(null)
+const recentResumes = ref([])
+const board = ref(null)
+const fonts = ref(null)
+const overviewData = ref(null)
 
 const statsError = ref('')
 const resumesError = ref('')
 const boardError = ref('')
 const loading = ref(true)
+const overviewLoading = ref(true)
+const logLimit = ref(20)
+const trendDays = ref(30)
 
 const counts = computed(() => (stats.value && stats.value.counts) || {})
-// 优先用看板端点自己的 stats；看板失败时退回 /api/stats 里带的那份
 const boardStats = computed(
   () => (board.value && board.value.stats) || (stats.value && stats.value.board) || {},
 )
 const isEmpty = computed(
-  () =>
-    !!stats.value && !counts.value.resumes && !counts.value.applications && !counts.value.jobs,
+  () => !!stats.value && !counts.value.resumes && !counts.value.applications && !counts.value.jobs,
 )
 
-// 照旧模板：看板每列取前 6 条，按列顺序展平成「最近投递」表
 const recentApps = computed(() => {
   if (!board.value) return []
   const out = []
@@ -57,614 +73,1019 @@ const recentApps = computed(() => {
 
 const boardColumns = computed(() => (board.value && board.value.columns) || [])
 
-// 统计卡：数值/去向与旧版 .grid.c4 里的四张卡完全一致
-const statCards = computed(() => [
-  { label: '简历', value: counts.value.resumes ?? 0, to: '/resumes', icon: Document },
-  { label: '版本快照', value: counts.value.versions ?? 0, to: '/resumes', icon: Files },
-  { label: '投递记录', value: counts.value.applications ?? 0, to: '/board', icon: Tickets },
-  { label: '岗位库', value: counts.value.jobs ?? 0, to: '/jobs', icon: Briefcase },
-])
+// ---- 总览分析 ----
+const pool = computed(() => (overviewData.value && overviewData.value.pool) || {})
+const funnel = computed(() => (overviewData.value && overviewData.value.funnel) || {})
+const trend = computed(() => (overviewData.value && overviewData.value.trend) || {})
+const workLog = computed(() => (overviewData.value && overviewData.value.log) || [])
+const kindSummary = computed(() =>
+  ((overviewData.value && overviewData.value.kind_summary) || []).filter((k) => k.kind !== 'delete'),
+)
+const actions = computed(() => (overviewData.value && overviewData.value.actions) || [])
 
-// 快速入口：与旧版五个 router-link 目标一一对应
-const quickEntries = [
-  { label: '新建简历', to: '/resumes/new', icon: Plus, primary: true },
-  { label: '导入 PDF 简历', to: '/import', icon: Upload },
-  { label: '粘贴 JD 做匹配分析', to: '/analyze', icon: MagicStick },
-  { label: '打开投递看板', to: '/board', icon: Grid },
-  { label: '岗位库排序', to: '/jobs', icon: CopyDocument },
-]
+// 趋势柱状图：用 CSS 画，避免引入图表库
+const trendMax = computed(() => {
+  const s = trend.value.series || []
+  return Math.max(1, ...s.map((x) => x.events))
+})
+const trendBars = computed(() =>
+  (trend.value.series || []).map((x) => ({
+    ...x,
+    height: Math.round((x.events / trendMax.value) * 100),
+    label: x.date.slice(5), // MM-DD
+  })),
+)
 
-function fmtTime(s) {
-  return String(s || '')
-    .replace('T', ' ')
-    .slice(0, 16)
+const impactType = { high: 'danger', medium: 'warning', low: 'info' }
+const impactLabel = { high: '优先', medium: '建议', low: '可选' }
+
+function scoreColor(v) {
+  if (v >= 80) return 'ok'
+  if (v >= 60) return 'mid'
+  return 'bad'
 }
 
-// 旧 barClass：>=75 绿 / >=45 橙 / 否则红 → el-progress 的 status
-function progressStatus(v) {
-  const n = Number(v || 0)
-  if (n >= 75) return 'success'
-  if (n >= 45) return 'warning'
-  return 'exception'
+function goLogout() {
+  router.push('/board')
 }
 
-// 旧 colBadgeClass：offer 为 ok，count 为 0 为 ghost，其余默认 → el-tag 的 type/effect
-function colTagType(col) {
-  if (col.status === 'offer') return 'success'
-  if (col.count === 0) return 'info'
-  return 'primary'
+async function loadOverview(days = trendDays.value, log = logLimit.value) {
+  overviewLoading.value = true
+  const res = await api(`/api/overview?days=${days}&log_limit=${log}`)
+  overviewLoading.value = false
+  if (!res.ok) {
+    toast(res.error || '总览分析加载失败', 'err')
+    return
+  }
+  overviewData.value = res.data
 }
 
-function colTagEffect(col) {
-  if (col.status === 'offer') return 'light'
-  if (col.count === 0) return 'plain'
-  return 'light'
+async function changeDays(d) {
+  trendDays.value = d
+  await loadOverview(d, logLimit.value)
 }
 
-// 投递状态标签：沿用旧版语义色思路（Offer 绿 / 面试橙 / 拒 红 / 其余 中性）
-function statusTagType(label) {
-  const s = String(label || '').toLowerCase()
-  if (s.includes('offer') || s.includes('录') || s.includes('接受')) return 'success'
-  if (s.includes('interview') || s.includes('面试')) return 'warning'
-  if (s.includes('reject') || s.includes('拒') || s.includes('放弃') || s.includes('结束'))
-    return 'danger'
-  return 'info'
-}
-
-function scoreClass(v) {
-  const n = Number(v || 0)
-  if (n >= 75) return 'ok'
-  if (n >= 45) return 'warn'
-  return 'danger'
-}
-
-function timelineType(kind) {
-  const k = String(kind || '').toLowerCase()
-  if (k.includes('fail') || k.includes('error')) return 'danger'
-  if (k.includes('done') || k.includes('ok')) return 'success'
-  return 'primary'
-}
-
-function go(path) {
-  router.push(path)
-}
-
-async function load() {
+async function loadAll() {
   loading.value = true
-  const [s, r, b, f] = await Promise.all([
+  const [s, r, b, h] = await Promise.all([
     api('/api/stats'),
     api('/api/resumes?limit=6'),
     api('/api/applications/board'),
     api('/api/health'),
   ])
-  if (s.ok) {
-    stats.value = s.data
-    statsError.value = ''
-  } else {
-    statsError.value = s.error || '加载失败'
-    toast('统计数据加载失败：' + statsError.value, 'err')
-  }
-  if (r.ok) {
-    recentResumes.value = r.data || []
-    resumesError.value = ''
-  } else {
-    recentResumes.value = []
-    resumesError.value = r.error || '加载失败'
-    toast('最近简历加载失败：' + resumesError.value, 'err')
-  }
-  if (b.ok) {
-    board.value = b.data
-    boardError.value = ''
-  } else {
-    board.value = null
-    boardError.value = b.error || '加载失败'
-    toast('投递概览加载失败：' + boardError.value, 'err')
-  }
-  if (f.ok) {
-    fonts.value = (f.data && f.data.fonts) || null
-  } else {
-    fonts.value = null
-    toast('渲染字体信息加载失败：' + (f.error || '加载失败'), 'err')
-  }
   loading.value = false
+  if (s.ok) stats.value = s.data
+  else statsError.value = s.error || '统计加载失败'
+  if (r.ok) recentResumes.value = Array.isArray(r.data) ? r.data : []
+  else resumesError.value = r.error || '简历加载失败'
+  if (b.ok) board.value = b.data
+  else boardError.value = b.error || '看板加载失败'
+  if (h.ok) fonts.value = h.data.fonts
 }
 
-onMounted(load)
+function goto(path) {
+  router.push(path)
+}
+
+onMounted(async () => {
+  await Promise.all([loadAll(), loadOverview()])
+})
 </script>
 
 <template>
-  <div class="spa-page">
+  <div class="spa-page dashboard">
+    <!-- ============ 顶部：数据卡 ============ -->
     <div class="spa-page-head">
       <div class="head-text">
-        <div class="spa-page-title">
-          <el-icon class="page-icon"><DataAnalysis /></el-icon>总览
-        </div>
-        <div class="small muted">简历、投递与岗位的整体情况</div>
+        <div class="spa-page-title"><el-icon class="title-icon"><Grid /></el-icon>工作台总览</div>
+        <div class="small muted">一眼看清简历池、投递进展与最近的工作记录</div>
       </div>
       <div class="head-actions">
-        <el-button type="primary" @click="go('/resumes/new')">
-          <el-icon><Plus /></el-icon>新建简历
-        </el-button>
-        <el-button @click="go('/analyze')">
-          <el-icon><MagicStick /></el-icon>JD 匹配分析
-        </el-button>
+        <el-button :icon="Refresh" :loading="loading" @click="loadAll">刷新</el-button>
       </div>
     </div>
 
-    <!-- 主数据（/api/stats）失败：整页错误态 -->
-    <el-alert
-      v-if="statsError"
-      type="error"
-      show-icon
-      :closable="false"
-      title="统计数据加载失败"
-      class="page-alert"
-    >
-      <div class="alert-body">
-        <span>{{ statsError }}</span>
-        <el-button size="small" type="danger" plain :loading="loading" @click="load">
-          <el-icon><Refresh /></el-icon>重试
-        </el-button>
-      </div>
-    </el-alert>
+    <el-alert v-if="isEmpty" type="info" show-icon :closable="false" class="mb-3"
+      title="还没有任何数据：先建一份简历，或者从岗位库挑一个岗位做匹配分析" />
 
-    <el-card v-else-if="loading" class="block-card" shadow="never">
-      <el-skeleton :rows="6" animated />
-    </el-card>
-
-    <template v-else>
-      <!-- 快速入口 -->
-      <el-card class="block-card" shadow="never">
-        <template #header>
-          <div class="card-head">
-            <el-icon class="card-head-icon"><Grid /></el-icon>
-            <span>快速入口</span>
+    <!-- 四张统计卡 -->
+    <el-row :gutter="14" class="stat-row">
+      <el-col :xs="12" :md="6">
+        <div class="stat-card tile-blue">
+          <div class="stat-icon"><el-icon><Document /></el-icon></div>
+          <div class="stat-body">
+            <div class="stat-label">简历</div>
+            <div class="stat-value">{{ counts.resumes || 0 }}</div>
+            <div class="stat-sub">{{ counts.versions || 0 }} 个版本快照</div>
           </div>
-        </template>
-        <div class="quick-row">
-          <el-button
-            v-for="entry in quickEntries"
-            :key="entry.label"
-            :type="entry.primary ? 'primary' : 'default'"
-            @click="go(entry.to)"
-          >
-            <el-icon><component :is="entry.icon" /></el-icon>{{ entry.label }}
-          </el-button>
         </div>
-        <p v-if="fonts" class="hint mt-3 mb-0">
-          <el-icon class="hint-icon"><InfoFilled /></el-icon>
-          渲染字体：{{ fonts.regular }}
-          <template v-if="fonts.has_cjk">（已注册本机中文字体，PDF 跨设备显示一致）</template>
-          <template v-else>（CID 字体，建议安装微软雅黑或思源黑体）</template>
-        </p>
-      </el-card>
-
-      <!-- 空库引导 -->
-      <el-card v-if="isEmpty" class="block-card guide-card" shadow="never">
-        <template #header>
-          <div class="card-head">
-            <el-icon class="card-head-icon"><InfoFilled /></el-icon>
-            <span>开始使用</span>
+      </el-col>
+      <el-col :xs="12" :md="6">
+        <div class="stat-card tile-teal">
+          <div class="stat-icon"><el-icon><Tickets /></el-icon></div>
+          <div class="stat-body">
+            <div class="stat-label">投递记录</div>
+            <div class="stat-value">{{ counts.applications || 0 }}</div>
+            <div class="stat-sub">进面率 {{ boardStats.interview_rate || 0 }}%</div>
           </div>
-        </template>
-        <p class="mb-0">
-          库里还没有数据：先
-          <router-link to="/resumes/new">新建一份简历</router-link>
-          或
-          <router-link to="/import">导入 PDF 简历</router-link>
-          ，之后可以在 <router-link to="/analyze">JD 匹配分析</router-link> 里做诊断，
-          投递后到 <router-link to="/board">看板</router-link> 跟踪进度。
-        </p>
-      </el-card>
+        </div>
+      </el-col>
+      <el-col :xs="12" :md="6">
+        <div class="stat-card tile-amber">
+          <div class="stat-icon"><el-icon><Briefcase /></el-icon></div>
+          <div class="stat-body">
+            <div class="stat-label">岗位库</div>
+            <div class="stat-value">{{ counts.jobs || 0 }}</div>
+            <div class="stat-sub">已收录岗位</div>
+          </div>
+        </div>
+      </el-col>
+      <el-col :xs="12" :md="6">
+        <div class="stat-card tile-violet">
+          <div class="stat-icon"><el-icon><Clock /></el-icon></div>
+          <div class="stat-body">
+            <div class="stat-label">工作情况</div>
+            <div class="stat-value">{{ counts.timeline || 0 }}</div>
+            <div class="stat-sub">条操作记录</div>
+          </div>
+        </div>
+      </el-col>
+    </el-row>
 
-      <!-- 统计卡 -->
-      <el-row :gutter="12" class="stat-row">
-        <el-col v-for="s in statCards" :key="s.label" :xs="12" :sm="12" :md="6">
-          <router-link :to="s.to" class="stat-link">
-            <el-card shadow="hover" class="stat-card">
-              <div class="stat-inner">
-                <span class="stat-icon">
-                  <el-icon><component :is="s.icon" /></el-icon>
-                </span>
-                <el-statistic :value="s.value" :title="s.label" />
+    <!-- ============ 分析区：简历池 + 漏斗 ============ -->
+    <el-row :gutter="14" class="mt-3">
+      <!-- 简历池健康度 -->
+      <el-col :xs="24" :lg="14">
+        <el-card class="block-card" shadow="never">
+          <template #header>
+            <div class="card-head">
+              <el-icon><DataAnalysis /></el-icon>
+              <span>简历池健康度</span>
+              <span class="head-note small muted">完整度 / 量化率 / 更新情况</span>
+            </div>
+          </template>
+          <div class="pool-metrics">
+            <div class="metric">
+              <div class="metric-value">{{ pool.total || 0 }}</div>
+              <div class="metric-label">简历总数</div>
+            </div>
+            <div class="metric">
+              <div class="metric-value" :class="scoreColor(pool.avg_completeness)">
+                {{ pool.avg_completeness || 0 }}<span class="unit">%</span>
               </div>
-            </el-card>
-          </router-link>
-        </el-col>
-      </el-row>
-
-      <el-row :gutter="12">
-        <el-col :xs="24" :md="16">
-          <!-- 最近简历 -->
-          <el-card class="block-card" shadow="never">
-            <template #header>
-              <div class="card-head">
-                <el-icon class="card-head-icon"><Document /></el-icon>
-                <span>最近简历</span>
-                <router-link class="small head-link" to="/resumes">全部 →</router-link>
+              <div class="metric-label">平均完整度</div>
+            </div>
+            <div class="metric">
+              <div class="metric-value" :class="scoreColor(pool.avg_quant_rate)">
+                {{ pool.avg_quant_rate || 0 }}<span class="unit">%</span>
               </div>
-            </template>
-
-            <el-alert
-              v-if="resumesError"
-              type="error"
-              show-icon
-              :closable="false"
-              title="最近简历加载失败"
-            >
-              <div class="alert-body">
-                <span>{{ resumesError }}</span>
-                <el-button size="small" type="danger" plain :loading="loading" @click="load">
-                  <el-icon><Refresh /></el-icon>重试
-                </el-button>
+              <div class="metric-label">平均量化率</div>
+            </div>
+            <div class="metric">
+              <div class="metric-value" :class="pool.stale_count ? 'mid' : 'ok'">
+                {{ pool.stale_count || 0 }}
               </div>
-            </el-alert>
-
-            <el-table
-              v-else-if="recentResumes.length"
-              :data="recentResumes"
-              border
-              stripe
-              size="small"
-            >
-              <el-table-column label="名称" min-width="180">
-                <template #default="{ row }">
-                  <router-link class="row-title" :to="'/resumes/' + row.id">{{ row.title }}</router-link>
-                  <div class="small muted">{{ row.owner_name || '-' }}</div>
-                </template>
-              </el-table-column>
-              <el-table-column label="完整度" width="140">
-                <template #default="{ row }">
-                  <el-progress
-                    :percentage="Number(row.stats?.completeness ?? 0)"
-                    :status="progressStatus(row.stats?.completeness)"
-                    :stroke-width="6"
-                    :show-text="false"
-                  />
-                  <div class="small muted">{{ row.stats?.completeness ?? 0 }}%</div>
-                </template>
-              </el-table-column>
-              <el-table-column label="要点" width="80" align="center">
-                <template #default="{ row }">{{ row.stats?.bullet_count ?? 0 }}</template>
-              </el-table-column>
-              <el-table-column label="版本" min-width="150">
-                <template #default="{ row }">
-                  {{ row.version_count }}
-                  <el-tag v-if="row.default_version" size="small" effect="plain" type="info">
-                    {{ String(row.default_version.name || '').slice(0, 14) }}
-                  </el-tag>
-                </template>
-              </el-table-column>
-              <el-table-column label="更新时间" width="130">
-                <template #default="{ row }">
-                  <span class="small muted">{{ fmtTime(row.updated_at) }}</span>
-                </template>
-              </el-table-column>
-            </el-table>
-
-            <el-empty v-else description="还没有简历，先新建一份或导入 PDF。">
-              <el-button type="primary" size="small" @click="go('/resumes/new')">
-                <el-icon><Plus /></el-icon>新建一份
-              </el-button>
-              <el-button size="small" @click="go('/import')">
-                <el-icon><Upload /></el-icon>导入 PDF
-              </el-button>
-            </el-empty>
-          </el-card>
-
-          <!-- 投递概览 -->
-          <el-card class="block-card" shadow="never">
-            <template #header>
-              <div class="card-head">
-                <el-icon class="card-head-icon"><Tickets /></el-icon>
-                <span>投递概览</span>
-                <router-link class="small head-link" to="/board">看板 →</router-link>
-              </div>
-            </template>
-
-            <el-alert
-              v-if="boardError"
-              type="error"
-              show-icon
-              :closable="false"
-              title="投递概览加载失败"
-            >
-              <div class="alert-body">
-                <span>{{ boardError }}</span>
-                <el-button size="small" type="danger" plain :loading="loading" @click="load">
-                  <el-icon><Refresh /></el-icon>重试
-                </el-button>
-              </div>
-            </el-alert>
-
-            <template v-else>
-              <div class="tag-row">
-                <el-tag
-                  v-for="col in boardColumns"
-                  :key="col.status"
-                  :type="colTagType(col)"
-                  :effect="colTagEffect(col)"
-                >
-                  {{ col.label }} {{ col.count }}
+              <div class="metric-label">超过30天未更新</div>
+            </div>
+          </div>
+          <el-divider class="my-2" />
+          <div v-if="pool.items && pool.items.length" class="pool-list">
+            <div v-for="item in pool.items" :key="item.id" class="pool-item" @click="goto('/editor?id=' + item.id)">
+              <div class="pool-title-row">
+                <el-icon class="pool-icon"><User /></el-icon>
+                <span class="pool-title">{{ item.title }}</span>
+                <el-tag v-if="item.idle_days > 30" size="small" type="warning" effect="plain">
+                  {{ item.idle_days }} 天未更新
                 </el-tag>
               </div>
-
-              <div class="metric-row">
-                <div class="metric">
-                  <span class="metric-label">进入面试比例</span>
-                  <span class="metric-value">{{ boardStats.interview_rate ?? 0 }}%</span>
+              <div class="pool-bars">
+                <div class="bar-line">
+                  <span class="bar-label">完整度</span>
+                  <el-progress
+                    :percentage="item.completeness"
+                    :stroke-width="6"
+                    :color="item.completeness >= 80 ? '#1c7c54' : item.completeness >= 60 ? '#a8620a' : '#b3261e'"
+                  />
                 </div>
-                <div class="metric">
-                  <span class="metric-label">已拿 Offer</span>
-                  <span class="metric-value">{{ boardStats.offer_count ?? 0 }}</span>
+                <div class="bar-line">
+                  <span class="bar-label">量化率</span>
+                  <el-progress
+                    :percentage="item.quant_rate"
+                    :stroke-width="6"
+                    :color="item.quant_rate >= 80 ? '#1c7c54' : item.quant_rate >= 60 ? '#a8620a' : '#b3261e'"
+                  />
                 </div>
               </div>
-
-              <el-table v-if="recentApps.length" :data="recentApps" border stripe size="small">
-                <el-table-column label="公司" min-width="150">
-                  <template #default="{ row }">
-                    <router-link class="row-title" :to="'/applications/' + row.id">
-                      {{ row.company }}
-                    </router-link>
-                  </template>
-                </el-table-column>
-                <el-table-column label="岗位" min-width="140">
-                  <template #default="{ row }">{{ row.role }}</template>
-                </el-table-column>
-                <el-table-column label="状态" width="100">
-                  <template #default="{ row }">
-                    <el-tag size="small" :type="statusTagType(row.statusLabel)" effect="light">
-                      {{ row.statusLabel }}
-                    </el-tag>
-                  </template>
-                </el-table-column>
-                <el-table-column label="匹配分" width="90" align="center">
-                  <template #default="{ row }">
-                    <strong v-if="row.match_score !== null && row.match_score !== undefined" :class="'score-' + scoreClass(row.match_score)">
-                      {{ row.match_score }}
-                    </strong>
-                    <template v-else>-</template>
-                  </template>
-                </el-table-column>
-                <el-table-column label="下一步" min-width="150">
-                  <template #default="{ row }">
-                    <span class="small muted">{{ row.next_action || '-' }}</span>
-                  </template>
-                </el-table-column>
-              </el-table>
-
-              <el-empty v-else description="还没有投递记录，去看板新建一条。" :image-size="80">
-                <el-button size="small" @click="go('/board')">
-                  <el-icon><Tickets /></el-icon>打开看板
-                </el-button>
-              </el-empty>
-            </template>
-          </el-card>
-        </el-col>
-
-        <el-col :xs="24" :md="8">
-          <!-- 操作时间线 -->
-          <el-card class="block-card" shadow="never">
-            <template #header>
-              <div class="card-head">
-                <el-icon class="card-head-icon"><DataAnalysis /></el-icon>
-                <span>操作时间线</span>
+              <div class="pool-meta small muted">
+                {{ item.bullet_count }} 条要点 · 更新于 {{ (item.updated_at || '').slice(0, 10) }}
               </div>
-            </template>
-            <el-timeline v-if="stats.recent && stats.recent.length" class="timeline">
-              <el-timeline-item
-                v-for="e in stats.recent"
-                :key="e.id"
-                :timestamp="fmtTime(e.created_at)"
-                placement="top"
-                :type="timelineType(e.kind)"
-                size="normal"
-              >
-                <div class="tl-message">{{ e.message }}</div>
-                <div class="small muted">{{ e.kind }}</div>
-              </el-timeline-item>
-            </el-timeline>
-            <el-empty v-else description="暂无操作记录。" :image-size="80" />
-          </el-card>
+            </div>
+          </div>
+          <el-empty v-else description="还没有简历" :image-size="60" />
+        </el-card>
+      </el-col>
 
-          <!-- MVP 范围说明（照搬旧版文案） -->
-          <el-card class="block-card" shadow="never">
-            <template #header>
-              <div class="card-head">
-                <el-icon class="card-head-icon"><InfoFilled /></el-icon>
-                <span>MVP 范围说明</span>
+      <!-- 投递漏斗 -->
+      <el-col :xs="24" :lg="10">
+        <el-card class="block-card" shadow="never">
+          <template #header>
+            <div class="card-head">
+              <el-icon><TrendCharts /></el-icon>
+              <span>投递转化漏斗</span>
+            </div>
+          </template>
+          <div v-if="funnel.total" class="funnel">
+            <div
+              v-for="(f, i) in funnel.funnel"
+              :key="f.status"
+              class="funnel-row"
+              :class="{ empty: !f.count }"
+            >
+              <div class="funnel-label">{{ f.label }}</div>
+              <div class="funnel-bar-wrap">
+                <div class="funnel-bar" :style="{ width: Math.max(f.rate, 2) + '%', opacity: 1 - i * 0.1 }" />
               </div>
-            </template>
-            <p class="small muted mb-0">
-              已实现：模块 1（结构化录入 / 多模板 PDF / Word / 中英双语 / JD 裁剪 / PDF 反向解析）、
-              模块 2（文本提取 / 关键词覆盖率 / 语义相似度 / 量化检测 / 空泛词诊断 / ATS 启发式 / 改写建议 / HR 追问）、
-              模块 3（多版本、版本-投递关联、状态看板、时间线、FTS5 全文检索）、
-              模块 4 仅匹配打分与去重归一化（适配器可插拔，平台抓取与自动投递按需求文档列入待做）、
-              模块 5（SQLite、任务队列 + WebSocket、LLM 接入、备份）。
-            </p>
-          </el-card>
-        </el-col>
-      </el-row>
-    </template>
+              <div class="funnel-count">{{ f.count }}</div>
+            </div>
+            <el-divider class="my-2" />
+            <div class="conv-grid">
+              <div class="conv-item">
+                <div class="conv-value">{{ funnel.conversion.submitted }}</div>
+                <div class="conv-label">已投出</div>
+              </div>
+              <div class="conv-item">
+                <div class="conv-value" :class="scoreColor(funnel.conversion.interview_rate)">
+                  {{ funnel.conversion.interview_rate }}<span class="unit">%</span>
+                </div>
+                <div class="conv-label">进面率</div>
+              </div>
+              <div class="conv-item">
+                <div class="conv-value">{{ funnel.conversion.offer_rate }}<span class="unit">%</span></div>
+                <div class="conv-label">Offer 率</div>
+              </div>
+            </div>
+          </div>
+          <el-empty v-else description="还没有投递记录" :image-size="60" />
+        </el-card>
+      </el-col>
+    </el-row>
+
+    <!-- ============ 活动趋势 ============ -->
+    <el-card class="block-card mt-3" shadow="never">
+      <template #header>
+        <div class="card-head">
+          <el-icon><TrendCharts /></el-icon>
+          <span>活动趋势</span>
+          <span class="head-note small muted">
+            近 {{ trendDays }} 天共 {{ trend.total_events || 0 }} 次操作，活跃 {{ trend.active_days || 0 }} 天
+          </span>
+          <div class="head-spacer" />
+          <el-radio-group :model-value="trendDays" size="small" @change="changeDays">
+            <el-radio-button :value="7">7 天</el-radio-button>
+            <el-radio-button :value="30">30 天</el-radio-button>
+            <el-radio-button :value="90">90 天</el-radio-button>
+          </el-radio-group>
+        </div>
+      </template>
+      <div class="trend-chart">
+        <div
+          v-for="bar in trendBars"
+          :key="bar.date"
+          class="trend-col"
+          :title="`${bar.date}：${bar.events} 次操作`"
+        >
+          <div class="trend-bar" :style="{ height: Math.max(bar.height, bar.events ? 4 : 0) + '%' }" />
+        </div>
+      </div>
+      <div class="trend-axis small muted">
+        <span>{{ trendBars.length ? trendBars[0].label : '' }}</span>
+        <span>每天一根柱，越高表示当天操作越多</span>
+        <span>{{ trendBars.length ? trendBars[trendBars.length - 1].label : '' }}</span>
+      </div>
+    </el-card>
+
+    <!-- ============ 工作日志 + 行动建议 ============ -->
+    <el-row :gutter="14" class="mt-3">
+      <!-- 工作日志 -->
+      <el-col :xs="24" :lg="15">
+        <el-card class="block-card" shadow="never">
+          <template #header>
+            <div class="card-head">
+              <el-icon><ChatLineSquare /></el-icon>
+              <span>工作日志</span>
+              <span class="head-note small muted">最近 {{ workLog.length }} 条操作记录</span>
+            </div>
+          </template>
+          <div v-if="workLog.length" class="log-list">
+            <div v-for="log in workLog" :key="log.id" class="log-item">
+              <div class="log-dot" :class="'kind-' + (log.kind || 'system')" />
+              <div class="log-content">
+                <div class="log-line">
+                  <el-tag size="small" :type="log.type || 'info'" effect="plain">{{ log.label }}</el-tag>
+                  <span class="log-msg">{{ log.message }}</span>
+                </div>
+                <div class="log-meta small muted">
+                  <span v-if="log.resume_title">简历：{{ log.resume_title }}</span>
+                  <span v-if="log.company">岗位：{{ log.company }} · {{ log.role }}</span>
+                  <span class="log-time">{{ (log.created_at || '').replace('T', ' ').slice(0, 16) }}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+          <el-empty v-else description="还没有工作记录" :image-size="60" />
+        </el-card>
+      </el-col>
+
+      <!-- 行动建议 + 日志构成 -->
+      <el-col :xs="24" :lg="9">
+        <el-card class="block-card" shadow="never">
+          <template #header>
+            <div class="card-head">
+              <el-icon><Aim /></el-icon>
+              <span>下一步建议</span>
+            </div>
+          </template>
+          <div v-if="actions.length" class="action-list">
+            <div v-for="(a, i) in actions" :key="i" class="action-item" @click="goto(a.to)">
+              <div class="action-top">
+                <el-tag size="small" :type="impactType[a.impact] || 'info'" effect="light">
+                  {{ impactLabel[a.impact] || a.impact }}
+                </el-tag>
+                <span class="action-title">{{ a.action }}</span>
+                <el-icon class="action-arrow"><Position /></el-icon>
+              </div>
+              <div class="action-why small muted">{{ a.why }}</div>
+            </div>
+          </div>
+          <el-empty v-else description="暂无建议" :image-size="60" />
+        </el-card>
+
+        <el-card class="block-card mt-3" shadow="never">
+          <template #header>
+            <div class="card-head">
+              <el-icon><DataAnalysis /></el-icon>
+              <span>工作构成</span>
+            </div>
+          </template>
+          <div v-if="kindSummary.length" class="kind-list">
+            <div v-for="k in kindSummary" :key="k.kind" class="kind-row">
+              <span class="kind-label">{{ k.label }}</span>
+              <div class="kind-bar-wrap">
+                <div
+                  class="kind-bar"
+                  :style="{ width: Math.round((k.count / Math.max(1, counts.timeline)) * 100) + '%' }"
+                />
+              </div>
+              <span class="kind-count">{{ k.count }}</span>
+            </div>
+          </div>
+          <el-empty v-else description="暂无数据" :image-size="60" />
+        </el-card>
+      </el-col>
+    </el-row>
+
+    <!-- ============ 最近简历 + 最近投递（保留原有） ============ -->
+    <el-row :gutter="14" class="mt-3">
+      <el-col :xs="24" :lg="12">
+        <el-card class="block-card" shadow="never">
+          <template #header>
+            <div class="card-head">
+              <el-icon><Document /></el-icon>
+              <span>最近简历</span>
+              <div class="head-spacer" />
+              <el-button text size="small" @click="goto('/resumes')">全部 →</el-button>
+            </div>
+          </template>
+          <el-alert v-if="resumesError" :title="resumesError" type="error" show-icon :closable="false" class="mb-2" />
+          <el-table v-if="recentResumes.length" :data="recentResumes" size="small" @row-click="(r) => goto('/editor?id=' + r.id)">
+            <el-table-column prop="title" label="简历" min-width="150" show-overflow-tooltip />
+            <el-table-column prop="owner_name" label="姓名" width="80" />
+            <el-table-column label="更新时间" width="140">
+              <template #default="{ row }">
+                <span class="small muted">{{ (row.updated_at || '').slice(0, 10) }}</span>
+              </template>
+            </el-table-column>
+          </el-table>
+          <el-empty v-else description="还没有简历" :image-size="60" />
+        </el-card>
+      </el-col>
+
+      <el-col :xs="24" :lg="12">
+        <el-card class="block-card" shadow="never">
+          <template #header>
+            <div class="card-head">
+              <el-icon><Tickets /></el-icon>
+              <span>投递概览</span>
+              <div class="head-spacer" />
+              <el-button text size="small" @click="goto('/board')">看板 →</el-button>
+            </div>
+          </template>
+          <el-alert v-if="boardError" :title="boardError" type="error" show-icon :closable="false" class="mb-2" />
+          <div v-if="boardColumns.length" class="mini-board">
+            <el-tag
+              v-for="col in boardColumns"
+              :key="col.status"
+              size="small"
+              effect="plain"
+              class="mini-tag"
+            >
+              {{ col.label }} {{ col.count }}
+            </el-tag>
+          </div>
+          <el-table v-if="recentApps.length" :data="recentApps.slice(0, 6)" size="small" class="mt-2">
+            <el-table-column label="岗位" min-width="140">
+              <template #default="{ row }">
+                <span>{{ row.company }}</span>
+                <div class="small muted">{{ row.role }}</div>
+              </template>
+            </el-table-column>
+            <el-table-column prop="statusLabel" label="状态" width="90" />
+            <el-table-column label="下一步" min-width="120" show-overflow-tooltip>
+              <template #default="{ row }">
+                <span class="small">{{ row.next_action || '—' }}</span>
+              </template>
+            </el-table-column>
+          </el-table>
+          <el-empty v-else description="还没有投递" :image-size="60" />
+        </el-card>
+      </el-col>
+    </el-row>
+
+    <!-- 快速入口 -->
+    <el-card class="block-card mt-3" shadow="never">
+      <template #header>
+        <div class="card-head">
+          <el-icon><Grid /></el-icon>
+          <span>快速入口</span>
+        </div>
+      </template>
+      <div class="quick-actions">
+        <el-button type="primary" :icon="Plus" @click="goto('/resumes')">新建简历</el-button>
+        <el-button :icon="Upload" @click="goto('/import')">导入 PDF 简历</el-button>
+        <el-button :icon="CopyDocument" @click="goto('/jobs')">粘贴 JD 做匹配分析</el-button>
+        <el-button :icon="Tickets" @click="goto('/board')">打开投递看板</el-button>
+        <el-button :icon="MagicStick" @click="goto('/ai-analyze')">AI 简历分析</el-button>
+        <el-button :icon="Setting" @click="goto('/settings')">设置</el-button>
+      </div>
+      <div v-if="fonts" class="small muted mt-2">
+        渲染字体：{{ fonts.cjk_source || 'CJK' }}（已注册本机中文字体，PDF 跨设备显示一致）
+      </div>
+    </el-card>
   </div>
 </template>
 
 <style scoped>
-/* 页头：标题带图标，右侧按钮成组 */
-.head-text {
-  min-width: 0;
+.dashboard {
+  padding-bottom: 8px;
+}
+
+.title-icon {
+  margin-right: 6px;
+  color: var(--c-brand, #1f4e79);
 }
 
 .head-actions {
   display: flex;
   gap: 8px;
-  flex-wrap: wrap;
 }
 
-.spa-page-title {
-  display: inline-flex;
+.mt-3 {
+  margin-top: 14px;
+}
+
+.mb-2 {
+  margin-bottom: 8px;
+}
+
+.mb-3 {
+  margin-bottom: 14px;
+}
+
+.my-2 {
+  margin: 10px 0;
+}
+
+.stat-row {
+  margin-bottom: 0;
+}
+
+.stat-card {
+  display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--c-line, #dde3ea);
+  background: #fff;
+  transition: box-shadow 0.18s ease, transform 0.18s ease;
 }
 
-.page-icon {
-  color: var(--el-color-primary, #1f4e79);
-  font-size: 18px;
+.stat-card:hover {
+  box-shadow: 0 4px 14px rgba(23, 43, 77, 0.08);
+  transform: translateY(-1px);
 }
 
-/* 卡片通用间距与标题行 */
+.stat-icon {
+  width: 42px;
+  height: 42px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  font-size: 20px;
+  flex: none;
+}
+
+.tile-blue .stat-icon {
+  background: #e8f0f8;
+  color: #1f4e79;
+}
+
+.tile-teal .stat-icon {
+  background: #e4f3ef;
+  color: #1c7c54;
+}
+
+.tile-amber .stat-icon {
+  background: #fdf1e0;
+  color: #a8620a;
+}
+
+.tile-violet .stat-icon {
+  background: #eee9f7;
+  color: #5b3fa8;
+}
+
+.stat-label {
+  font-size: 12px;
+  color: var(--c-ink-faint, #8b96a3);
+}
+
+.stat-value {
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1.2;
+  color: var(--c-ink, #16202b);
+}
+
+.stat-sub {
+  font-size: 12px;
+  color: var(--c-ink-faint, #8b96a3);
+}
+
 .block-card {
-  margin-bottom: 12px;
+  border-radius: 12px;
+}
+
+/* 两列并排时卡片高度不一致会留下大片空白：让 el-card 撑满整列 */
+:deep(.el-col > .block-card) {
+  height: 100%;
+}
+
+:deep(.el-col) {
+  display: flex;
+  flex-direction: column;
+}
+
+:deep(.el-col > .el-card) {
+  flex: 1;
 }
 
 .card-head {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  font-weight: 650;
 }
 
-.card-head-icon {
-  color: var(--el-color-primary, #1f4e79);
-  font-size: 15px;
-}
-
-.head-link {
-  margin-left: auto;
+.head-note {
   font-weight: 400;
+  margin-left: 4px;
 }
 
-/* 错误条：文案与重试按钮同排 */
-.alert-body {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
+.head-spacer {
+  flex: 1;
 }
 
-.page-alert {
-  margin-bottom: 12px;
-}
-
-/* 快速入口 */
-.quick-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.hint-icon {
-  color: var(--el-text-color-secondary, #5b6875);
-  vertical-align: -2px;
-  margin-right: 2px;
-}
-
-/* 空库引导卡：轻微品牌底色，跟普通卡片区分 */
-.guide-card {
-  background: var(--c-brand-soft, #e8f0f8);
-  border-color: var(--c-brand-line, #cfe0f2);
-}
-
-/* 统计卡 */
-.stat-row {
-  margin-bottom: 12px;
-}
-
-.stat-link {
-  display: block;
-  text-decoration: none;
-  color: inherit;
-}
-
-.stat-link:hover {
-  text-decoration: none;
-}
-
-.stat-inner {
-  display: flex;
-  align-items: center;
+/* 简历池 */
+.pool-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
   gap: 12px;
 }
 
-.stat-icon {
-  flex: none;
-  width: 38px;
-  height: 38px;
+.metric {
+  text-align: center;
+  padding: 8px 4px;
   border-radius: 10px;
-  display: grid;
-  place-items: center;
-  font-size: 19px;
-  color: var(--el-color-primary, #1f4e79);
-  background: var(--el-color-primary-light-9, #e8f0f8);
+  background: var(--c-surface-2, #f7f9fc);
 }
 
-/* 投递概览的指标条 */
-.tag-row {
+.metric-value {
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.metric-value .unit {
+  font-size: 12px;
+  font-weight: 500;
+  margin-left: 1px;
+}
+
+.metric-value.ok {
+  color: #1c7c54;
+}
+
+.metric-value.mid {
+  color: #a8620a;
+}
+
+.metric-value.bad {
+  color: #b3261e;
+}
+
+.metric-label {
+  font-size: 11.5px;
+  color: var(--c-ink-faint, #8b96a3);
+  margin-top: 2px;
+}
+
+.pool-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.pool-item {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--c-line-soft, #e8edf2);
+  cursor: pointer;
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+
+.pool-item:hover {
+  border-color: var(--c-brand, #1f4e79);
+  background: var(--c-surface-2, #fafbfd);
+}
+
+.pool-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.pool-icon {
+  color: var(--c-brand, #1f4e79);
+}
+
+.pool-title {
+  font-weight: 600;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pool-bars {
+  display: flex;
+  gap: 16px;
+}
+
+.bar-line {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.bar-label {
+  font-size: 12px;
+  color: var(--c-ink-faint, #8b96a3);
+  flex: none;
+  width: 44px;
+}
+
+.pool-meta {
+  margin-top: 6px;
+}
+
+/* 漏斗 */
+.funnel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.funnel-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.funnel-row.empty {
+  opacity: 0.45;
+}
+
+.funnel-label {
+  width: 52px;
+  font-size: 12.5px;
+  color: var(--c-ink-2, #3d4a58);
+  flex: none;
+}
+
+.funnel-bar-wrap {
+  flex: 1;
+  height: 16px;
+  background: var(--c-surface-2, #f2f5f8);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.funnel-bar {
+  height: 100%;
+  border-radius: 8px;
+  background: linear-gradient(90deg, #1f4e79, #4a86b8);
+  transition: width 0.3s ease;
+}
+
+.funnel-count {
+  width: 28px;
+  text-align: right;
+  font-weight: 650;
+  font-size: 13px;
+}
+
+.conv-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+
+.conv-item {
+  text-align: center;
+  padding: 8px 4px;
+  border-radius: 10px;
+  background: var(--c-surface-2, #f7f9fc);
+}
+
+.conv-value {
+  font-size: 19px;
+  font-weight: 700;
+}
+
+.conv-value .unit {
+  font-size: 11px;
+  margin-left: 1px;
+}
+
+.conv-value.ok {
+  color: #1c7c54;
+}
+
+.conv-value.mid {
+  color: #a8620a;
+}
+
+.conv-value.bad {
+  color: #b3261e;
+}
+
+.conv-label {
+  font-size: 11.5px;
+  color: var(--c-ink-faint, #8b96a3);
+}
+
+/* 趋势图 */
+.trend-chart {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 110px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--c-line-soft, #e8edf2);
+}
+
+.trend-col {
+  flex: 1;
+  display: flex;
+  align-items: flex-end;
+  height: 100%;
+}
+
+.trend-bar {
+  width: 100%;
+  min-height: 0;
+  border-radius: 3px 3px 0 0;
+  background: linear-gradient(180deg, #4a86b8, #1f4e79);
+  transition: height 0.3s ease, opacity 0.16s ease;
+}
+
+.trend-col:hover .trend-bar {
+  opacity: 0.75;
+}
+
+.trend-axis {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 6px;
+}
+
+/* 工作日志 */
+.log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 420px;
+  overflow-y: auto;
+}
+
+.log-item {
+  display: flex;
+  gap: 10px;
+  padding: 8px 0;
+  border-bottom: 1px dashed var(--c-line-soft, #eef2f6);
+}
+
+.log-item:last-child {
+  border-bottom: none;
+}
+
+.log-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-top: 6px;
+  flex: none;
+  background: var(--c-ink-faint, #8b96a3);
+}
+
+.log-dot.kind-create {
+  background: #1c7c54;
+}
+
+.log-dot.kind-version {
+  background: #1f4e79;
+}
+
+.log-dot.kind-rewrite,
+.log-dot.kind-ai_edit {
+  background: #a8620a;
+}
+
+.log-dot.kind-status {
+  background: #4a86b8;
+}
+
+.log-dot.kind-note {
+  background: #8b96a3;
+}
+
+.log-content {
+  flex: 1;
+  min-width: 0;
+}
+
+.log-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.log-msg {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.log-meta {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+.log-time {
+  margin-left: auto;
+}
+
+/* 行动建议 */
+.action-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 300px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.action-item {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--c-line-soft, #e8edf2);
+  cursor: pointer;
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+
+.action-item:hover {
+  border-color: var(--c-brand, #1f4e79);
+  background: var(--c-surface-2, #fafbfd);
+}
+
+.action-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.action-title {
+  font-weight: 600;
+  font-size: 13px;
+  flex: 1;
+  min-width: 0;
+}
+
+.action-arrow {
+  color: var(--c-ink-faint, #8b96a3);
+  font-size: 13px;
+}
+
+.action-why {
+  margin-top: 4px;
+  line-height: 1.5;
+}
+
+/* 工作构成 */
+.kind-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.kind-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.kind-label {
+  width: 52px;
+  font-size: 12.5px;
+  color: var(--c-ink-2, #3d4a58);
+  flex: none;
+}
+
+.kind-bar-wrap {
+  flex: 1;
+  height: 10px;
+  background: var(--c-surface-2, #f2f5f8);
+  border-radius: 5px;
+  overflow: hidden;
+}
+
+.kind-bar {
+  height: 100%;
+  border-radius: 5px;
+  background: linear-gradient(90deg, #1f4e79, #6aa5d4);
+}
+
+.kind-count {
+  width: 32px;
+  text-align: right;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+/* 迷你看板 */
+.mini-board {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
 }
 
-.metric-row {
-  display: flex;
-  gap: 10px;
-  margin: 10px 0 12px;
-}
-
-.metric {
-  flex: 0 1 auto;
-  min-width: 150px;
-  padding: 8px 14px;
-  border-radius: 10px;
-  background: var(--el-fill-color-light, #fafbfd);
-  border: 1px solid var(--el-border-color-lighter, #eef2f6);
-}
-
-.metric-label {
-  display: block;
+.mini-tag {
   font-size: 12px;
-  color: var(--el-text-color-secondary, #5b6875);
 }
 
-.metric-value {
-  font-size: 20px;
-  font-weight: 700;
-  line-height: 1.3;
-  font-variant-numeric: tabular-nums;
+/* 快速入口 */
+.quick-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
 }
 
-/* 表格里的标题链接 */
-.row-title {
-  color: var(--el-color-primary, #1f4e79);
-  text-decoration: none;
-}
+@media (max-width: 900px) {
+  .pool-metrics {
+    grid-template-columns: repeat(2, 1fr);
+  }
 
-.row-title:hover {
-  text-decoration: underline;
-}
-
-/* 匹配分沿用项目语义色 */
-.score-ok {
-  color: var(--c-ok, #1c7c54);
-}
-
-.score-warn {
-  color: var(--c-warn, #a8620a);
-}
-
-.score-danger {
-  color: var(--c-danger, #b3261e);
-}
-
-/* 时间线 */
-.timeline {
-  padding-left: 2px;
-}
-
-.timeline :deep(.el-timeline-item__timestamp) {
-  font-variant-numeric: tabular-nums;
-}
-
-.tl-message {
-  line-height: 1.6;
+  .pool-bars {
+    flex-direction: column;
+    gap: 6px;
+  }
 }
 </style>

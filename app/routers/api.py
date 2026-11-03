@@ -30,7 +30,16 @@ from ..analysis import (
 from ..render import fonts
 from ..render import pdf as pdf_render
 from ..schemas import LANG_CHOICES, TEMPLATES, normalize_profile, profile_stats, profile_to_text
-from ..services import ai_analysis, ai_chat, exporting, matching, pdf_import, repository, rewrite
+from ..services import (
+    ai_analysis,
+    ai_chat,
+    exporting,
+    matching,
+    overview,
+    pdf_import,
+    repository,
+    rewrite,
+)
 from ..utils import now_iso
 
 
@@ -424,6 +433,20 @@ def stats() -> dict[str, Any]:
     board_stats = repository.board()["stats"]
     recent = repository.timeline(limit=8)
     return ok({"counts": counts, "board": board_stats, "recent": recent})
+
+
+@api.get("/overview")
+def overview_data(
+    days: int = Query(30, ge=1, le=180), log_limit: int = Query(30, ge=1, le=200)
+) -> dict[str, Any]:
+    """3.6 工作总览：简历池健康度 + 投递漏斗 + 活动趋势 + 工作日志 + 行动建议。
+
+    所有指标都基于真实数据计算；没有数据时返回空结构，绝不填充假数据。
+    """
+    data = overview.overview()
+    data["trend"] = overview.activity_trend(days)
+    data["log"] = overview.work_log(limit=log_limit)
+    return ok(data)
 
 
 # ---------------------------------------------------------------- 1.1 简历 CRUD
