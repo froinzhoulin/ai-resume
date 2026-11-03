@@ -69,6 +69,16 @@ def main() -> int:
     else:
         check("能定位 CSS 产物", False)
 
+    # 安全回归：静态资源路由必须拒绝目录穿越，否则能读 data/app.db 与 config.json
+    # （曾真实存在：/app/assets/..%2f..%2f..%2fdata%2fapp.db 返回整个数据库）
+    for name, payload in (
+        ("穿越读数据库", "/app/assets/..%2f..%2f..%2fdata%2fapp.db"),
+        ("穿越读配置", "/app/assets/..%2f..%2f..%2fdata%2fconfig.json"),
+        ("穿越读源码", "/app/assets/..%2f..%2f..%2frun.py"),
+    ):
+        st, body = fetch(payload)
+        check(f"静态资源拒绝{name}", st == 404 and "SQLite format" not in body)
+
     section("SPA 依赖的后端端点")
     for path, key in (
         ("/api/health", "db"),

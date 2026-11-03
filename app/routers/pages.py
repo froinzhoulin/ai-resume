@@ -56,7 +56,14 @@ SPA_DIST = Path(__file__).resolve().parent.parent.parent / "frontend" / "dist"
 @pages.get("/app/{rest:path}")
 def spa(rest: str = "") -> Any:
     if rest.startswith("assets/"):
-        asset = SPA_DIST / rest
+        # 安全：rest 来自 URL（攻击者可编码成 ../），解析后必须仍落在 dist 内。
+        # 少了这步，`/app/assets/..%2f..%2f..%2fdata%2fapp.db` 能未授权下载整个
+        # 数据库（含全部简历个人信息），`data/config.json` 里的 API Key 同样会泄漏。
+        asset = (SPA_DIST / rest).resolve()
+        try:
+            asset.relative_to(SPA_DIST.resolve())
+        except ValueError:
+            return HTMLResponse("非法的静态资源路径", status_code=404)
         if asset.is_file():
             return FileResponse(asset)
     index = SPA_DIST / "index.html"
