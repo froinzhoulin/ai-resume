@@ -7,6 +7,10 @@ __pycache__/
 *.pyc
 *.pyo
 .pytest_cache/
+.pytest_cache_v2/
+# pytest 在某些 Windows 沙箱下无法复用 .pytest_cache 时会在根目录建临时目录
+pytest-cache-files-*/
+.ruff_cache/
 .DS_Store
 Thumbs.db
 frontend/node_modules/
