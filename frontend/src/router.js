@@ -9,6 +9,7 @@ const routes = [
   { path: '/resumes/:id', name: 'resume-edit', component: () => import('./views/EditorView.vue') },
   { path: '/analyze', name: 'analyze', component: () => import('./views/AnalyzeView.vue') },
   { path: '/ai-analyze', name: 'ai-analyze', component: () => import('./views/AiAnalyzeView.vue') },
+  { path: '/agent', name: 'agent', component: () => import('./views/AgentAnalyzeView.vue') },
   { path: '/board', name: 'board', component: () => import('./views/BoardView.vue') },
   { path: '/applications/:id', name: 'application', component: () => import('./views/ApplicationDetailView.vue') },
   { path: '/jobs', name: 'jobs', component: () => import('./views/JobsView.vue') },

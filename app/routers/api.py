@@ -31,6 +31,7 @@ from ..render import fonts
 from ..render import pdf as pdf_render
 from ..schemas import LANG_CHOICES, TEMPLATES, normalize_profile, profile_stats, profile_to_text
 from ..services import (
+    agent_review,
     ai_analysis,
     ai_chat,
     exporting,
@@ -451,6 +452,125 @@ def overview_data(
 
 # ---------------------------------------------------------------- 1.1 简历 CRUD
 
+
+# ---------------------------------------------------------------- AI 智能体分析
+
+
+class AgentReviewRequest(_LooseModel):
+    """智能体点评：可传已有简历，也可直接传结构/文本。"""
+
+    resume_id: int | None = None
+    version_id: int | None = None
+    profile: dict[str, Any] | None = None
+    text: str = ""
+    title: str = ""
+    use_llm: bool = True
+    open_session: bool = True
+
+
+@api.post("/agent/review")
+async def agent_review_resume(req: AgentReviewRequest) -> Any:
+    """AI 智能体分析：对一份简历做整体点评 + 可选开对话会话。"""
+    data = req.data()
+    profile: dict[str, Any] | None = data.get("profile")
+    resume_id = data.get("resume_id")
+    version_id = data.get("version_id")
+
+    if not profile and resume_id:
+        try:
+            profile = repository.get_resume(int(resume_id))["profile"]
+        except KeyError:
+            return fail("简历不存在", status=404)
+    if not profile and version_id:
+        try:
+            profile = repository.get_version(int(version_id))["profile"]
+        except KeyError:
+            return fail("版本不存在", status=404)
+    if not profile and str(data.get("text") or "").strip():
+        parsed = await asyncio.to_thread(pdf_import.parse_resume_text, str(data["text"]))
+        profile = parsed["profile"]
+    if not profile:
+        return fail("请提供 resume_id / version_id / profile / text 之一")
+
+    prof = normalize_profile(profile)
+    if not data.get("open_session", True):
+        result = await asyncio.to_thread(
+            agent_review.review, prof, use_llm=bool(data.get("use_llm", True))
+        )
+        return ok(result)
+
+    result = await asyncio.to_thread(
+        agent_review.quick_start,
+        prof,
+        use_llm=bool(data.get("use_llm", True)),
+        resume_id=int(resume_id) if resume_id else None,
+        title=str(data.get("title") or ""),
+    )
+    return ok(result)
+
+
+@api.post("/agent/review/upload")
+async def agent_review_upload(
+    file: UploadFile | None = File(default=None),
+    text: str = Form(default=""),
+    title: str = Form(default=""),
+    use_llm: str = Form(default="true"),
+    save: str = Form(default="true"),
+) -> Any:
+    """上传即分析：PDF 或粘贴文本 → 解析 → AI 点评 →（可选）存成简历并开会话。"""
+    raw_text = str(text or "")
+    features: dict[str, Any] = {}
+    if file is not None:
+        suffix = Path(file.filename or "upload.pdf").suffix.lower() or ".pdf"
+        if suffix != ".pdf":
+            return fail("目前仅支持 PDF；其他格式请复制文本后粘贴")
+        target = await _save_upload(file, suffix)
+        try:
+            extracted = await asyncio.to_thread(_parse_upload_sync, target)
+        except Exception as exc:  # noqa: BLE001
+            return fail(f"PDF 解析失败：{exc}", status=500)
+        raw_text = extracted["text"]
+        features = extracted["features"]
+    if not raw_text.strip():
+        return fail("请上传 PDF 或粘贴简历文本")
+
+    parsed = await asyncio.to_thread(pdf_import.parse_resume_text, raw_text)
+    profile = parsed["profile"]
+    if not profile:
+        return fail("没能从内容里解析出简历结构，请检查文本")
+
+    resume_id: int | None = None
+    resume_title = title.strip() or f"{profile['basics'].get('name') or '导入'}的简历"
+    if str(save).lower() in ("1", "true", "yes", "on"):
+        created = await asyncio.to_thread(
+            repository.create_resume, resume_title, profile, lang="zh"
+        ) if _create_resume_accepts_lang() else await asyncio.to_thread(
+            repository.create_resume, resume_title, profile
+        )
+        resume_id = created["id"]
+
+    result = await asyncio.to_thread(
+        agent_review.quick_start,
+        profile,
+        use_llm=str(use_llm).lower() in ("1", "true", "yes", "on"),
+        resume_id=resume_id,
+        title=resume_title,
+    )
+    result["resume_id"] = resume_id
+    result["parsed"] = {
+        "confidence": parsed.get("confidence"),
+        "warnings": parsed.get("warnings"),
+        "unmatched": parsed.get("unmatched"),
+    }
+    result["features"] = features
+    return ok(result)
+
+
+def _create_resume_accepts_lang() -> bool:
+    """create_resume 是否支持 lang 参数（保持向后兼容）。"""
+    import inspect
+
+    return "lang" in inspect.signature(repository.create_resume).parameters
 
 @api.get("/resumes")
 def list_resumes(

@@ -62,8 +62,11 @@ def chat(
     scene: str = "generic",
     json_mode: bool = False,
     max_tokens: int = 1200,
+    timeout: float | None = None,
 ) -> str:
-    return chat_with_tools(messages, scene=scene, json_mode=json_mode, max_tokens=max_tokens)["content"]
+    return chat_with_tools(
+        messages, scene=scene, json_mode=json_mode, max_tokens=max_tokens, timeout=timeout
+    )["content"]
 
 
 def chat_with_tools(
@@ -73,11 +76,14 @@ def chat_with_tools(
     json_mode: bool = False,
     max_tokens: int = 1200,
     tools: list[dict[str, Any]] | None = None,
+    timeout: float | None = None,
 ) -> dict[str, Any]:
     """调用 OpenAI 兼容接口，返回 {"content": str, "tool_calls": [...]}。
 
     tools 为空时等价于 chat()；传了 tools 则模型可能返回 tool_calls
     （function calling），调用方执行工具后把结果回传，继续对话。
+
+    timeout 显式指定时覆盖配置里的默认值（长输出场景如简历点评需要更长时间）。
     """
     cfg = llm_settings()
     if not is_configured():
@@ -102,7 +108,8 @@ def chat_with_tools(
 
     started = time.perf_counter()
     try:
-        with urllib.request.urlopen(request, timeout=float(cfg.get("timeout") or 60)) as resp:
+        effective_timeout = float(timeout) if timeout is not None else float(cfg.get("timeout") or 60)
+        with urllib.request.urlopen(request, timeout=effective_timeout) as resp:
             body = json.loads(resp.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:300]
@@ -115,9 +122,28 @@ def chat_with_tools(
     try:
         message = body["choices"][0]["message"]
         content = message.get("content") or ""
+        finish_reason = body["choices"][0].get("finish_reason")
     except (KeyError, IndexError, TypeError) as exc:
         _audit(scene, str(cfg.get("model")), False, int((time.perf_counter() - started) * 1000), f"响应结构异常: {str(body)[:200]}")
         raise LLMError(f"LLM 响应结构异常：{str(body)[:200]}") from exc
+
+    # 推理型模型（deepseek-r1 / o1 / v4 等）的思考过程也计入 max_tokens。
+    # 额度不够时 token 全耗在 reasoning_content 上，content 为空、finish_reason=length，
+    # 表面看就是「模型返回空响应」，极难排查。这里明确报出来。
+    if not content and finish_reason == "length":
+        reasoning = message.get("reasoning_content") or message.get("reasoning") or ""
+        hint = f"（已消耗约 {len(reasoning)} 字推理内容）" if reasoning else ""
+        _audit(
+            scene,
+            str(cfg.get("model")),
+            False,
+            int((time.perf_counter() - started) * 1000),
+            f"输出被 max_tokens={max_tokens} 截断，content 为空{hint}",
+        )
+        raise LLMError(
+            f"模型输出被 max_tokens={max_tokens} 截断，没有产出正文{hint}。"
+            "推理型模型的思考过程也占额度，请调大 max_tokens 或换用非推理模型。"
+        )
 
     tool_calls: list[dict[str, Any]] = []
     for call in message.get("tool_calls") or []:
@@ -166,8 +192,14 @@ def extract_json(text: str) -> Any:
     raise LLMError("无法解析模型返回的 JSON")
 
 
-def chat_json(messages: list[dict[str, str]], *, scene: str = "generic", max_tokens: int = 1400) -> Any:
-    return extract_json(chat(messages, scene=scene, json_mode=True, max_tokens=max_tokens))
+def chat_json(
+    messages: list[dict[str, str]],
+    *,
+    scene: str = "generic",
+    max_tokens: int = 1400,
+    timeout: float | None = None,
+) -> Any:
+    return extract_json(chat(messages, scene=scene, json_mode=True, max_tokens=max_tokens, timeout=timeout))
 
 
 def recent_calls(limit: int = 20) -> list[dict[str, Any]]:

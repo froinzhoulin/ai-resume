@@ -9,6 +9,7 @@ import { useRoute } from 'vue-router'
 
 import {
   Aim,
+  ChatDotRound,
   DataAnalysis,
   Document,
   Files,
@@ -48,6 +49,7 @@ const GROUPS = [
     items: [
       { to: '/analyze', label: '要点诊断', icon: DataAnalysis },
       { to: '/ai-analyze', label: 'AI 简历分析', icon: MagicStick },
+      { to: '/agent', label: 'AI 智能体分析', icon: ChatDotRound },
     ],
   },
   {
