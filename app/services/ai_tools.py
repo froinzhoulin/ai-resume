@@ -131,9 +131,13 @@ def _parse_bullet_path(path: str) -> tuple[str, int, int]:
     if len(parts) != 4 or parts[0] not in ("experiences", "projects") or parts[2] != "bullets":
         raise ToolError(f"path 格式应为 experiences.<i>.bullets.<j>，收到：{path}")
     try:
-        return parts[0], int(parts[1]), int(parts[3])
+        idx, bidx = int(parts[1]), int(parts[3])
     except ValueError as exc:
         raise ToolError(f"path 里的序号必须是整数：{path}") from exc
+    # 负数会被 Python 当成"从末尾数"，-1 能绕过越界检查改到真实的最后一条要点。
+    if idx < 0 or bidx < 0:
+        raise ToolError(f"path 里的序号不能为负数：{path}")
+    return parts[0], idx, bidx
 
 
 def _parse_entry_path(path: str) -> tuple[str, int]:
@@ -141,9 +145,12 @@ def _parse_entry_path(path: str) -> tuple[str, int]:
     if len(parts) != 2 or parts[0] not in ("experiences", "projects"):
         raise ToolError(f"path 格式应为 experiences.<i> 或 projects.<i>，收到：{path}")
     try:
-        return parts[0], int(parts[1])
+        idx = int(parts[1])
     except ValueError as exc:
         raise ToolError(f"path 里的序号必须是整数：{path}") from exc
+    if idx < 0:
+        raise ToolError(f"path 里的序号不能为负数：{path}")
+    return parts[0], idx
 
 
 def _clean_text(text: Any) -> str:

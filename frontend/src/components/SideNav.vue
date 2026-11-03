@@ -97,7 +97,11 @@ function toggleCollapse() {
 }
 
 function onKey(e) {
-  if (e.key === '[') toggleCollapse()
+  if (e.key !== '[') return
+  // 在输入框/文本域里打方括号不应折叠侧栏（否则写 JD 时侧栏乱跳）
+  const t = e.target
+  if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return
+  toggleCollapse()
 }
 
 // 折叠状态：?nav=collapsed|expanded 优先（便于分享/调试），否则读 localStorage。

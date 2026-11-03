@@ -65,14 +65,21 @@ def test_create_version_and_default_switching():
     assert repository.get_default_profile(rid)["summary"].startswith("5 年")
 
 
-def test_create_version_same_name_upserts():
+def test_create_version_same_name_does_not_overwrite():
+    """同名保存不能覆盖旧版本——旧内容必须能回退（曾因 upsert 静默丢历史）。"""
     resume = repository.create_resume("pytest-同名版本", BACKEND_RESUME)
     rid = resume["id"]
     v1 = repository.create_version(rid, name="pytest-同name", profile=BACKEND_RESUME)
     v2 = repository.create_version(rid, name="pytest-同name", profile=BACKEND_RESUME, note="第二次")
-    assert v2["id"] == v1["id"]
-    assert len(repository.list_versions(rid)) == 2  # 自动默认版 + 同名 upsert 的这一版
-    assert repository.get_version(v1["id"])["note"] == "第二次"
+    assert v2["id"] != v1["id"], "同名应生成新版本，而不是覆盖"
+    versions = repository.list_versions(rid)
+    assert len(versions) == 3  # 自动默认版 + 两版「同name」
+    names = [v["name"] for v in versions]
+    assert "pytest-同name" in names
+    assert "pytest-同name (2)" in names
+    # 第一版的内容与备注保持原样，没被第二次冲掉
+    assert repository.get_version(v1["id"])["note"] == ""
+    assert repository.get_version(v2["id"])["note"] == "第二次"
 
 
 def test_version_stores_profile_snapshot():

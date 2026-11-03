@@ -986,8 +986,15 @@ def apply_rewrite(resume_id: int, req: ApplyRewriteRequest) -> Any:
     if len(parts) != 4 or parts[0] not in ("experiences", "projects") or parts[2] != "bullets":
         return fail("path 格式应为 experiences.<i>.bullets.<j>")
     try:
+        e_idx, b_idx = int(parts[1]), int(parts[3])
+    except ValueError:
+        return fail("path 里的序号必须是整数")
+    # 负数会被 Python 解析成"从末尾数"，-1 能绕过越界检查改掉最后一条要点
+    if e_idx < 0 or b_idx < 0:
+        return fail("path 里的序号不能为负数")
+    try:
         bucket = profile[parts[0]]
-        bucket[int(parts[1])]["bullets"][int(parts[3])] = new_text
+        bucket[e_idx]["bullets"][b_idx] = new_text
     except (IndexError, KeyError, ValueError):
         return fail("path 指向的要点不存在")
     updated = repository.update_resume(resume_id, {"profile": profile})

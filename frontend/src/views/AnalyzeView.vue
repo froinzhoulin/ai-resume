@@ -126,8 +126,11 @@ async function loadResumes() {
 }
 
 async function loadVersions() {
-  versions.value = []
+  // 保留当前选择：深链 ?version_id=N 或切换简历时，被无条件清空会导致下拉回到「默认版本」。
+  // 只有当这个版本确实不在新简历的版本列表里，才回退到默认。
+  const keep = versionId.value
   versionId.value = ''
+  versions.value = []
   if (!resumeId.value) return
   const res = await api('/api/resumes/' + resumeId.value + '/versions')
   if (!res.ok) {
@@ -135,6 +138,9 @@ async function loadVersions() {
     return
   }
   versions.value = Array.isArray(res.data) ? res.data : []
+  if (keep && versions.value.some((v) => String(v.id) === String(keep))) {
+    versionId.value = String(keep)
+  }
 }
 
 watch(resumeId, loadVersions)
@@ -289,8 +295,13 @@ onMounted(async () => {
   await loadResumes()
   // 跨页约定：从岗位页跳来时带 resume_id 预填；sessionStorage.pendingJd 带 JD 文本
   const qResume = route.query.resume_id
-  if (qResume) resumeId.value = String(qResume)
   const qVersion = route.query.version_id
+  if (qResume) {
+    resumeId.value = String(qResume)
+    // 先等版本列表加载完（loadVersions 会重置 versionId），再设深链版本，
+    // 否则会被 watch(resumeId) 触发的 loadVersions 覆盖回「默认版本」。
+    await loadVersions()
+  }
   if (qVersion) versionId.value = String(qVersion)
   const pending = sessionStorage.getItem('pendingJd')
   if (pending) {

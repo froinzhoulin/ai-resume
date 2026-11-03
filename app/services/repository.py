@@ -244,8 +244,17 @@ def create_version(
         if is_default:
             db.execute("UPDATE versions SET is_default = 0 WHERE resume_id = ?", (resume_id,))
         if existing:
-            db.update("versions", int(existing["id"]), payload)
-            version_id = int(existing["id"])
+            # 同名不覆盖：生成「名字 (2)」这样的新版本，保留历史可回退。
+            # 直接 UPDATE 会把上一次的内容静默冲掉，用户以为只是"再存一次"，
+            # 实际已经把旧版本永久丢了（无法回退）。
+            base_name = payload["name"]
+            n = 2
+            while db.query_one(
+                "SELECT id FROM versions WHERE resume_id = ? AND name = ?", (resume_id, f"{base_name} ({n})")
+            ):
+                n += 1
+            payload["name"] = f"{base_name} ({n})"
+            version_id = db.insert("versions", {**payload, "created_at": ts})
         else:
             version_id = db.insert("versions", {**payload, "created_at": ts})
         if not db.query_one("SELECT id FROM versions WHERE resume_id = ? AND is_default = 1", (resume_id,)):
@@ -759,7 +768,18 @@ def backup() -> dict[str, Any]:
         with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as zf:
             zf.write(tmp_db, "app.db")
             if config.CONFIG_PATH.exists():
-                zf.write(config.CONFIG_PATH, "config.json")
+                # 安全：备份包会被用户下载/网盘同步/发给别人，绝不能带明文 API Key。
+                # 剔除 api_key 并留标记，恢复后重新填一次即可。
+                import json as _json
+
+                try:
+                    cfg = config.load_config()
+                    if isinstance(cfg.get("llm"), dict):
+                        cfg["llm"]["api_key"] = ""
+                        cfg["llm"]["api_key_omitted"] = "备份出于安全考虑剔除了 API Key，恢复后请重新填写"
+                    zf.writestr("config.json", _json.dumps(cfg, ensure_ascii=False, indent=2))
+                except Exception:  # noqa: BLE001 - 读配置失败时宁可不带配置，也不带明文 key
+                    pass
             meta = {
                 "created_at": now_iso(),
                 "version": 1,

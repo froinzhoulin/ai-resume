@@ -151,6 +151,39 @@ function joinLines(arr) {
   return (arr || []).join('\n')
 }
 
+/* 要点 / 课程 / 技术栈的文本域：不能「每次 input 就 split 再 join 回 model-value」——
+ * splitLines 会 trim 掉行尾换行，el-input 又把 model-value 写回 DOM，
+ * 结果用户每敲一个回车就被吃掉，第二条要点根本打不出来（核心录入不可用）。
+ * 改为：输入时只更新本地草稿，失焦或保存时才解析成数组。 */
+function entryText(it, field, sep) {
+  const draft = it['_draft_' + field]
+  if (draft !== undefined) return draft
+  const val = it[field]
+  return field === 'bullets' ? joinLines(val) : (val || []).join(sep)
+}
+
+function setEntryText(it, field, text) {
+  it['_draft_' + field] = text
+}
+
+function commitEntryText(it, field) {
+  const key = '_draft_' + field
+  if (it[key] === undefined) return
+  const text = it[key]
+  delete it[key]
+  it[field] = field === 'bullets' ? splitLines(text) : splitList(text)
+}
+
+function commitAllEntryTexts() {
+  for (const key of ['experiences', 'projects', 'education']) {
+    for (const it of profile[key] || []) {
+      commitEntryText(it, 'bullets')
+      commitEntryText(it, 'courses')
+      commitEntryText(it, 'tags')
+    }
+  }
+}
+
 /* certificates / awards / languages 在表单里以多行文本编辑，保存时写回 profile */
 const certsText = ref('')
 const awardsText = ref('')
@@ -172,6 +205,8 @@ function applyProfile(next) {
 }
 
 function collectAll() {
+  // 先把各段的文本草稿解析成数组（覆盖「还没失焦就点保存」的情况）
+  commitAllEntryTexts()
   profile.certificates = splitLines(certsText.value)
   profile.awards = splitLines(awardsText.value)
   profile.languages = String(langsText.value || '')
@@ -905,22 +940,25 @@ const completenessColor = computed(() => {
                       </el-form-item>
                       <el-form-item label="要点 bullet（每行一条，建议含数字）">
                         <el-input
-                          :model-value="joinLines(it.bullets)"
+                          :model-value="entryText(it, 'bullets', '\n')"
                           type="textarea"
                           :rows="5"
-                          @input="it.bullets = splitLines($event)"
+                          @update:model-value="setEntryText(it, 'bullets', $event)"
+                          @blur="commitEntryText(it, 'bullets')"
                         />
                       </el-form-item>
                       <el-form-item v-if="sec.kind === 'education'" label="主修课程（逗号分隔）">
                         <el-input
-                          :model-value="(it.courses || []).join('，')"
-                          @input="it.courses = splitList($event)"
+                          :model-value="entryText(it, 'courses', '，')"
+                          @update:model-value="setEntryText(it, 'courses', $event)"
+                          @blur="commitEntryText(it, 'courses')"
                         />
                       </el-form-item>
                       <el-form-item v-else label="技术栈 / 标签（顿号或逗号分隔）">
                         <el-input
-                          :model-value="(it.tags || []).join('、')"
-                          @input="it.tags = splitList($event)"
+                          :model-value="entryText(it, 'tags', '、')"
+                          @update:model-value="setEntryText(it, 'tags', $event)"
+                          @blur="commitEntryText(it, 'tags')"
                         />
                       </el-form-item>
                     </el-form>

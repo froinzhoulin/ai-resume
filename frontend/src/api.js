@@ -1,25 +1,37 @@
-/* API 调用封装：JSON 信封解析 + 网络异常兜底。
+/* API 调用封装：JSON 信封解析 + 网络异常兜底 + 超时。
  * 加固逻辑与旧 app.js 的 api() 等价移植（见提交 d790d56）：
- * fetch 与 resp.text() 都兜网络异常，绝不向调用方抛裸异常。 */
+ * fetch 与 resp.text() 都兜网络异常，绝不向调用方抛裸异常。
+ * 超时（默认 120s）：LLM/OCR/同步导出挂住时提前失败，避免 loading 永远转圈。 */
+
+const DEFAULT_TIMEOUT_MS = 120000
 
 export async function api(path, options = {}) {
-  const opts = { headers: {}, ...options }
+  const { timeout = DEFAULT_TIMEOUT_MS, ...rest } = options
+  const opts = { headers: {}, ...rest }
   if (opts.body !== undefined && !(opts.body instanceof FormData)) {
     opts.headers['Content-Type'] = 'application/json'
     opts.body = JSON.stringify(opts.body)
   }
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), timeout)
   let resp
   try {
-    resp = await fetch(path, opts)
+    resp = await fetch(path, { ...opts, signal: ctrl.signal })
   } catch (e) {
+    clearTimeout(timer)
+    if (e && e.name === 'AbortError') {
+      return { ok: false, error: `请求超时（${Math.round(timeout / 1000)} 秒），请稍后重试` }
+    }
     return { ok: false, error: '网络错误：' + (e && e.message ? e.message : String(e)) }
   }
   let text = ''
   try {
     text = await resp.text()
   } catch (e) {
+    clearTimeout(timer)
     return { ok: false, error: '网络错误：' + (e && e.message ? e.message : String(e)) }
   }
+  clearTimeout(timer)
   let data = null
   try {
     data = text ? JSON.parse(text) : null
@@ -28,6 +40,10 @@ export async function api(path, options = {}) {
   }
   if (!resp.ok && data && data.ok === undefined) data.ok = false
   if (!data) data = { ok: false, error: '空响应' }
+  // FastAPI 的 422 校验错误是 {detail: [...]}，转成可读文案
+  if (data.ok === false && !data.error && data.detail) {
+    data.error = typeof data.detail === 'string' ? data.detail : '请求参数不合法'
+  }
   return data
 }
 
