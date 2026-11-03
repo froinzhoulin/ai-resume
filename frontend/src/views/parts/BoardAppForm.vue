@@ -1,5 +1,8 @@
 <script setup>
 import { computed, onMounted, reactive, ref } from 'vue'
+
+import { Check, Close } from '@element-plus/icons-vue'
+
 import { api } from '../../api'
 import { toast } from '../../stores/tasks'
 
@@ -21,6 +24,7 @@ const emit = defineEmits(['close', 'saved'])
 
 const isEdit = computed(() => !!(props.app && props.app.id))
 
+const visible = ref(true) // 抽屉开合；关闭后由 @close 通知父组件卸载本组件
 const form = reactive({
   company: '',
   role: '',
@@ -112,55 +116,156 @@ async function save() {
   toast('已保存', 'ok')
   emit('saved')
 }
+
+/* 抽屉关闭（右上角关闭按钮 / 点击遮罩 / 取消按钮）→ 通知父组件清空 formTarget */
+function onClosed() {
+  emit('close')
+}
 </script>
 
 <template>
-  <div class="card">
-    <h2>{{ isEdit ? '编辑投递记录 #' + app.id : '新建投递记录' }}</h2>
-    <div class="grid c3">
-      <div><label>公司 *</label><input v-model="form.company" type="text"></div>
-      <div><label>岗位 *</label><input v-model="form.role" type="text"></div>
-      <div>
-        <label>状态</label>
-        <select v-model="form.status">
-          <option v-for="s in STATUS_ORDER" :key="s" :value="s">{{ STATUS_LABELS[s] }}</option>
-        </select>
+  <el-drawer
+    v-model="visible"
+    class="board-form-drawer"
+    direction="rtl"
+    size="540px"
+    :title="isEdit ? '编辑投递记录 #' + app.id : '新建投递记录'"
+    @close="onClosed"
+  >
+    <el-form :model="form" label-width="92px" label-position="top" @submit.prevent>
+      <el-row :gutter="12">
+        <el-col :span="12">
+          <el-form-item label="公司" required>
+            <el-input v-model="form.company" placeholder="公司名称" />
+          </el-form-item>
+        </el-col>
+        <el-col :span="12">
+          <el-form-item label="岗位" required>
+            <el-input v-model="form.role" placeholder="岗位名称" />
+          </el-form-item>
+        </el-col>
+
+        <el-col :span="8">
+          <el-form-item label="状态">
+            <el-select v-model="form.status" style="width: 100%">
+              <el-option v-for="s in STATUS_ORDER" :key="s" :label="STATUS_LABELS[s]" :value="s" />
+            </el-select>
+          </el-form-item>
+        </el-col>
+        <el-col :span="8">
+          <el-form-item label="城市">
+            <el-input v-model="form.city" placeholder="城市" />
+          </el-form-item>
+        </el-col>
+        <el-col :span="8">
+          <el-form-item label="薪资">
+            <el-input v-model="form.salary" placeholder="薪资区间" />
+          </el-form-item>
+        </el-col>
+
+        <el-col :span="8">
+          <el-form-item label="投递渠道">
+            <el-input v-model="form.channel" placeholder="官网 / Boss / 内推" />
+          </el-form-item>
+        </el-col>
+        <el-col :span="16">
+          <el-form-item label="联系方式">
+            <el-input v-model="form.contact" placeholder="HR / 邮箱 / 微信" />
+          </el-form-item>
+        </el-col>
+
+        <el-col :span="12">
+          <el-form-item label="关联简历">
+            <el-select v-model="form.resume_id" placeholder="不关联" style="width: 100%" @change="loadVersions">
+              <el-option label="-" value="" />
+              <el-option v-for="r in resumes" :key="r.id" :label="r.title" :value="String(r.id)" />
+            </el-select>
+          </el-form-item>
+        </el-col>
+        <el-col :span="12">
+          <el-form-item label="关联版本">
+            <el-select v-model="form.version_id" placeholder="不关联" style="width: 100%">
+              <el-option label="-" value="" />
+              <el-option
+                v-for="v in versionOptions"
+                :key="v.id"
+                :label="v.name + (v.is_default ? '（默认）' : '')"
+                :value="String(v.id)"
+              />
+            </el-select>
+          </el-form-item>
+        </el-col>
+
+        <el-col :span="24">
+          <el-form-item label="关联岗位库 JD">
+            <el-select v-model="form.jd_id" placeholder="不关联" style="width: 100%">
+              <el-option label="-" value="" />
+              <el-option
+                v-for="j in jobs"
+                :key="j.id"
+                :label="j.company + ' · ' + j.title"
+                :value="String(j.id)"
+              />
+            </el-select>
+          </el-form-item>
+        </el-col>
+
+        <el-col :span="12">
+          <el-form-item label="下一步动作">
+            <el-input v-model="form.next_action" placeholder="如：跟进 HR、准备二面" />
+          </el-form-item>
+        </el-col>
+        <el-col :span="12">
+          <el-form-item label="下一步时间">
+            <el-date-picker
+              v-model="form.next_action_at"
+              type="date"
+              value-format="YYYY-MM-DD"
+              placeholder="选择日期"
+              style="width: 100%"
+            />
+          </el-form-item>
+        </el-col>
+
+        <el-col :span="24">
+          <el-form-item label="备注">
+            <el-input v-model="form.note" type="textarea" :rows="3" placeholder="补充说明" />
+          </el-form-item>
+        </el-col>
+
+        <el-col :span="24">
+          <el-form-item label="匹配分">
+            <el-checkbox v-model="form.auto_match">自动计算匹配分（需关联 JD）</el-checkbox>
+          </el-form-item>
+        </el-col>
+      </el-row>
+    </el-form>
+
+    <template #footer>
+      <div class="form-actions">
+        <el-button :icon="Close" @click="visible = false">取消</el-button>
+        <el-button type="primary" :icon="Check" :loading="saving" @click="save">
+          {{ saving ? '保存中…' : '保存' }}
+        </el-button>
       </div>
-      <div><label>城市</label><input v-model="form.city" type="text"></div>
-      <div><label>薪资</label><input v-model="form.salary" type="text"></div>
-      <div><label>投递渠道</label><input v-model="form.channel" type="text" placeholder="官网 / Boss / 内推"></div>
-      <div>
-        <label>关联简历</label>
-        <select v-model="form.resume_id" @change="loadVersions">
-          <option value="">-</option>
-          <option v-for="r in resumes" :key="r.id" :value="String(r.id)">{{ r.title }}</option>
-        </select>
-      </div>
-      <div>
-        <label>关联版本</label>
-        <select v-model="form.version_id">
-          <option value="">-</option>
-          <option v-for="v in versionOptions" :key="v.id" :value="String(v.id)">{{ v.name }}{{ v.is_default ? '（默认）' : '' }}</option>
-        </select>
-      </div>
-      <div>
-        <label>关联岗位库 JD</label>
-        <select v-model="form.jd_id">
-          <option value="">-</option>
-          <option v-for="j in jobs" :key="j.id" :value="String(j.id)">{{ j.company }} · {{ j.title }}</option>
-        </select>
-      </div>
-      <div><label>联系方式</label><input v-model="form.contact" type="text"></div>
-      <div><label>下一步动作</label><input v-model="form.next_action" type="text"></div>
-      <div><label>下一步时间</label><input v-model="form.next_action_at" type="date"></div>
-    </div>
-    <div class="mt-3"><label>备注</label><textarea v-model="form.note" rows="3"></textarea></div>
-    <div class="row mt-3">
-      <label class="row small" style="margin: 0"><input v-model="form.auto_match" type="checkbox" class="w-auto"> 自动计算匹配分（需关联 JD）</label>
-    </div>
-    <div class="row end mt-4">
-      <button class="btn" @click="emit('close')">取消</button>
-      <button class="btn primary" :disabled="saving" @click="save">{{ saving ? '保存中…' : '保存' }}</button>
-    </div>
-  </div>
+    </template>
+  </el-drawer>
 </template>
+
+<style scoped>
+/* 抽屉表单：标签在上、控件满宽，窄栏里更好读 */
+.board-form-drawer :deep(.el-drawer__body) {
+  padding-top: 6px;
+}
+
+.board-form-drawer :deep(.el-form-item__label) {
+  padding-bottom: 2px;
+  color: var(--c-ink-soft);
+}
+
+.form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--sp-3);
+}
+</style>

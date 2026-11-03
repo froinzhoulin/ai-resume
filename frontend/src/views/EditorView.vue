@@ -1,9 +1,32 @@
 <script setup>
 /* 简历编辑器（SPA 版）：结构化录入 + 版本 / 导出 / JD 裁剪。
  * 功能等价移植自旧 app/templates/editor.html + app/static/editor.js，
- * 差异：新建保存后 router.replace 跳转（不再整页 reload）；所有失败分支 toast。 */
+ * 差异：新建保存后 router.replace 跳转（不再整页 reload）；所有失败分支 toast。
+ *
+ * 本轮改造：视图层整体换成 Element Plus 组件（el-form / el-tabs / el-card /
+ * el-table / el-collapse / el-progress / el-descriptions / el-popconfirm …），
+ * 脚本逻辑、字段名与所有加固分支一字未改——含「应用 JSON」的类型守卫。 */
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { ElMessageBox } from 'element-plus'
+import {
+  ArrowDown,
+  ArrowUp,
+  Check,
+  Clock,
+  DataAnalysis,
+  Delete,
+  Document,
+  Download,
+  Files,
+  Finished,
+  Histogram,
+  MagicStick,
+  Plus,
+  Refresh,
+  Star,
+  Upload,
+} from '@element-plus/icons-vue'
 
 import { api } from '../api'
 import { toast } from '../stores/tasks'
@@ -17,6 +40,9 @@ const currentId = ref(null)
 const resumeMeta = ref({})
 
 const form = reactive({ title: '我的简历', lang: 'zh', tags: '' })
+/* 外层页签：结构化 / JSON */
+const mainTab = ref('form')
+/* 内层分区：基本信息 / 经历 / 项目 / 教育 / 技能 */
 const activeTab = ref('basics')
 
 /* 照片：与旧版一致，方形裁剪 + 压成 JPEG data URL 存进 basics.photo */
@@ -186,6 +212,13 @@ const ENTRY_FIELDS = {
   ],
 }
 
+/* 三类可重复条目共用一套渲染（经历 / 项目 / 教育），差异只体现在字段表上 */
+const ENTRY_SECTIONS = [
+  { id: 'exp', kind: 'experiences', add: '添加工作经历', empty: '还没有工作经历' },
+  { id: 'proj', kind: 'projects', add: '添加项目经历', empty: '还没有项目经历' },
+  { id: 'edu', kind: 'education', add: '添加教育经历', empty: '还没有教育经历' },
+]
+
 function addLink() {
   profile.basics.links.push({ label: '', url: '' })
 }
@@ -206,8 +239,8 @@ function blankEntry(kind) {
 function addEntry(kind) {
   profile[kind].push(blankEntry(kind))
 }
+/* 删除确认由模板里的 el-popconfirm 负责（旧版是原生 confirm） */
 function removeEntry(kind, i) {
-  if (!confirm('删除这条记录？')) return
   profile[kind].splice(i, 1)
 }
 function moveEntry(kind, i, delta) {
@@ -522,7 +555,16 @@ async function setDefaultVersion(v) {
 }
 
 async function deleteVersion(v) {
-  if (!confirm('删除该版本「' + (v.name || '') + '」？')) return
+  // 删除的是已保存的产物，用弹窗二次确认（旧版是原生 confirm）
+  try {
+    await ElMessageBox.confirm('删除该版本「' + (v.name || '') + '」？', '删除版本', {
+      type: 'warning',
+      confirmButtonText: '删除',
+      cancelButtonText: '取消',
+    })
+  } catch {
+    return // 用户取消
+  }
   const res = await api('/api/versions/' + v.id, { method: 'DELETE' })
   if (!res.ok) {
     toast(res.error || '删除失败', 'err')
@@ -616,14 +658,22 @@ async function doTailor() {
   }
 }
 
-const tabs = [
+/* ---------------- 视图辅助 ---------------- */
+
+/* 内层分区切换（结构化页签下） */
+const SECTIONS = [
   { id: 'basics', label: '基本信息' },
   { id: 'exp', label: '工作经历' },
   { id: 'proj', label: '项目经历' },
   { id: 'edu', label: '教育 / 证书' },
   { id: 'skills', label: '技能 / 其他' },
-  { id: 'json', label: 'JSON 源码' },
 ]
+
+/* 完整度进度条分档：与旧版 .bar.ok/.warn/.danger 阈值一致 */
+const completenessColor = computed(() => {
+  const v = (stats.value && stats.value.completeness) || 0
+  return v >= 75 ? 'var(--c-ok, #1c7c54)' : v >= 45 ? 'var(--c-warn, #a8620a)' : 'var(--c-danger, #b3261e)'
+})
 </script>
 
 <template>
@@ -640,395 +690,794 @@ const tabs = [
         </div>
       </div>
       <div class="row">
-        <button v-if="currentId" class="btn" type="button" @click="goAnalyze">诊断这份简历</button>
-        <button class="btn primary" type="button" :disabled="saving" @click="save()">保存简历</button>
+        <el-button v-if="currentId" type="primary" plain :icon="DataAnalysis" @click="goAnalyze">
+          诊断这份简历
+        </el-button>
+        <el-button type="primary" :icon="Finished" :loading="saving" @click="save()">保存简历</el-button>
       </div>
     </div>
 
-    <div v-if="loading" class="spa-card small muted">加载中…</div>
+    <el-alert v-if="loading" class="mb-3" type="info" :closable="false" show-icon title="正在加载简历…" />
 
-    <div class="split">
-      <div class="spa-card">
-        <div class="row top">
-          <div class="grow">
-            <label>简历名称</label>
-            <input v-model="form.title" type="text" />
-          </div>
-          <div class="w-lang">
-            <label>语言</label>
-            <select v-model="form.lang">
-              <option value="zh">中文</option>
-              <option value="en">English</option>
-            </select>
-          </div>
-          <div class="w-tags">
-            <label>标签（逗号分隔）</label>
-            <input v-model="form.tags" type="text" />
-          </div>
-        </div>
-
-        <div class="tabs mt-4">
-          <button
-            v-for="t in tabs"
-            :key="t.id"
-            type="button"
-            :class="{ active: activeTab === t.id }"
-            @click="activeTab = t.id"
-          >
-            {{ t.label }}
-          </button>
-        </div>
-
-        <!-- 基本信息 -->
-        <div v-show="activeTab === 'basics'">
-          <div class="grid c2">
-            <div><label>姓名</label><input v-model="profile.basics.name" type="text" /></div>
-            <div>
-              <label>一句话定位</label>
-              <input v-model="profile.basics.headline" type="text" placeholder="5 年后端 · 高并发与分布式" />
-            </div>
-            <div><label>手机</label><input v-model="profile.basics.phone" type="text" /></div>
-            <div><label>邮箱</label><input v-model="profile.basics.email" type="text" /></div>
-            <div><label>城市</label><input v-model="profile.basics.city" type="text" /></div>
-          </div>
-
-          <h3>其他（动态行，如 求职状态）</h3>
-          <div v-for="(_, i) in profile.basics.extra" :key="i" class="bullet-row">
-            <input v-model="profile.basics.extra[i]" type="text" />
-            <button class="btn small danger" type="button" @click="removeExtra(i)">删除</button>
-          </div>
-          <button class="btn small" type="button" @click="addExtra">+ 添加一行</button>
-
-          <h3>链接</h3>
-          <div v-for="(l, i) in profile.basics.links" :key="i" class="bullet-row">
-            <input v-model="l.label" type="text" placeholder="名称（GitHub / 博客）" class="w-label" />
-            <input v-model="l.url" type="text" placeholder="链接" class="grow" />
-            <button class="btn small danger" type="button" @click="removeLink(i)">删除</button>
-          </div>
-          <div v-if="!profile.basics.links.length" class="small muted">暂无链接</div>
-          <button class="btn small" type="button" @click="addLink">+ 添加链接</button>
-
-          <h3>照片（可选）</h3>
-          <div class="row top" style="gap: 14px">
-            <div class="photo-preview" :class="{ 'has-photo': profile.basics.photo }" :style="photoStyle" title="点击可更换" @click="pickPhoto">
-              <span class="photo-empty">未设置</span>
-            </div>
-            <div>
-              <div class="row">
-                <button class="btn small" type="button" @click="pickPhoto">上传照片</button>
-                <button class="btn small danger" type="button" @click="removePhoto">移除</button>
-              </div>
-              <p class="hint" style="margin: 6px 0 0">
-                留空即不使用照片。上传后会裁成方形并压缩（约 40KB），随简历一起本地保存、导出时嵌入 PDF；
-                也可以直接在「JSON 源码」里填一个图片 URL。
-              </p>
-              <input ref="photoFile" type="file" accept="image/*" style="display: none" @change="onPhotoChange" />
-            </div>
-          </div>
-
-          <h3>个人简介</h3>
-          <textarea v-model="profile.summary" rows="4" placeholder="2-3 行：几年经验 + 方向 + 最强成果（含数字）"></textarea>
-        </div>
-
-        <!-- 工作经历 -->
-        <div v-show="activeTab === 'exp'">
-          <div v-for="(it, i) in profile.experiences" :key="i" class="repeat-item">
-            <div class="head">
-              <span class="idx">#{{ i + 1 }} {{ it.company }}</span>
-              <div class="row">
-                <button class="btn small" type="button" :disabled="i === 0" @click="moveEntry('experiences', i, -1)">↑</button>
-                <button class="btn small" type="button" :disabled="i === profile.experiences.length - 1" @click="moveEntry('experiences', i, 1)">↓</button>
-                <button class="btn small danger" type="button" @click="removeEntry('experiences', i)">删除</button>
-              </div>
-            </div>
-            <div class="grid c3">
-              <div v-for="f in ENTRY_FIELDS.experiences" :key="f.k">
-                <label>{{ f.l }}</label>
-                <input v-model="it[f.k]" type="text" />
-              </div>
-            </div>
-            <label>概述（可选）</label>
-            <textarea v-model="it.summary" rows="2"></textarea>
-            <label>要点 bullet（每行一条，建议含数字）</label>
-            <textarea :value="joinLines(it.bullets)" rows="5" @input="it.bullets = splitLines($event.target.value)"></textarea>
-            <label>技术栈 / 标签（顿号或逗号分隔）</label>
-            <input :value="(it.tags || []).join('、')" type="text" @input="it.tags = splitList($event.target.value)" />
-          </div>
-          <div v-if="!profile.experiences.length" class="small muted">暂无记录</div>
-          <button class="btn small" type="button" @click="addEntry('experiences')">+ 添加工作经历</button>
-        </div>
-
-        <!-- 项目经历 -->
-        <div v-show="activeTab === 'proj'">
-          <div v-for="(it, i) in profile.projects" :key="i" class="repeat-item">
-            <div class="head">
-              <span class="idx">#{{ i + 1 }} {{ it.company }}</span>
-              <div class="row">
-                <button class="btn small" type="button" :disabled="i === 0" @click="moveEntry('projects', i, -1)">↑</button>
-                <button class="btn small" type="button" :disabled="i === profile.projects.length - 1" @click="moveEntry('projects', i, 1)">↓</button>
-                <button class="btn small danger" type="button" @click="removeEntry('projects', i)">删除</button>
-              </div>
-            </div>
-            <div class="grid c3">
-              <div v-for="f in ENTRY_FIELDS.projects" :key="f.k">
-                <label>{{ f.l }}</label>
-                <input v-model="it[f.k]" type="text" />
-              </div>
-            </div>
-            <label>概述（可选）</label>
-            <textarea v-model="it.summary" rows="2"></textarea>
-            <label>要点 bullet（每行一条，建议含数字）</label>
-            <textarea :value="joinLines(it.bullets)" rows="5" @input="it.bullets = splitLines($event.target.value)"></textarea>
-            <label>技术栈 / 标签（顿号或逗号分隔）</label>
-            <input :value="(it.tags || []).join('、')" type="text" @input="it.tags = splitList($event.target.value)" />
-          </div>
-          <div v-if="!profile.projects.length" class="small muted">暂无记录</div>
-          <button class="btn small" type="button" @click="addEntry('projects')">+ 添加项目经历</button>
-        </div>
-
-        <!-- 教育 / 证书 -->
-        <div v-show="activeTab === 'edu'">
-          <div v-for="(it, i) in profile.education" :key="i" class="repeat-item">
-            <div class="head">
-              <span class="idx">#{{ i + 1 }} {{ it.company }}</span>
-              <div class="row">
-                <button class="btn small" type="button" :disabled="i === 0" @click="moveEntry('education', i, -1)">↑</button>
-                <button class="btn small" type="button" :disabled="i === profile.education.length - 1" @click="moveEntry('education', i, 1)">↓</button>
-                <button class="btn small danger" type="button" @click="removeEntry('education', i)">删除</button>
-              </div>
-            </div>
-            <div class="grid c3">
-              <div v-for="f in ENTRY_FIELDS.education" :key="f.k">
-                <label>{{ f.l }}</label>
-                <input v-model="it[f.k]" type="text" />
-              </div>
-            </div>
-            <label>概述（可选）</label>
-            <textarea v-model="it.summary" rows="2"></textarea>
-            <label>要点 bullet（每行一条，建议含数字）</label>
-            <textarea :value="joinLines(it.bullets)" rows="5" @input="it.bullets = splitLines($event.target.value)"></textarea>
-            <label>主修课程（逗号分隔）</label>
-            <input :value="(it.courses || []).join('，')" type="text" @input="it.courses = splitList($event.target.value)" />
-          </div>
-          <div v-if="!profile.education.length" class="small muted">暂无记录</div>
-          <button class="btn small" type="button" @click="addEntry('education')">+ 添加教育经历</button>
-
-          <h3>证书 / 资质（每行一条）</h3>
-          <textarea v-model="certsText" rows="3"></textarea>
-
-          <h3>荣誉奖项（每行一条）</h3>
-          <textarea v-model="awardsText" rows="3"></textarea>
-        </div>
-
-        <!-- 技能 / 其他 -->
-        <div v-show="activeTab === 'skills'">
-          <div v-for="(g, i) in profile.skills" :key="i" class="repeat-item">
-            <div class="head">
-              <span class="idx">#{{ i + 1 }}</span>
-              <button class="btn small danger" type="button" @click="removeSkill(i)">删除</button>
-            </div>
-            <label>分组名称（如 编程语言）</label>
-            <input v-model="g.group" type="text" />
-            <label>技能项（顿号 / 逗号分隔）</label>
-            <input :value="(g.items || []).join('、')" type="text" @input="g.items = splitList($event.target.value)" />
-          </div>
-          <div v-if="!profile.skills.length" class="small muted">暂无技能分组</div>
-          <button class="btn small" type="button" @click="addSkill">+ 添加技能分组</button>
-
-          <h3>语言能力（每行「语言（等级）」）</h3>
-          <textarea v-model="langsText" rows="2"></textarea>
-
-          <h3>自定义板块</h3>
-          <div v-for="(b, i) in profile.custom" :key="i" class="repeat-item">
-            <div class="head">
-              <span class="idx">#{{ i + 1 }}</span>
-              <button class="btn small danger" type="button" @click="removeCustom(i)">删除</button>
-            </div>
-            <label>板块标题</label>
-            <input v-model="b.heading" type="text" />
-            <label>条目（每行一条）</label>
-            <textarea :value="joinLines(b.items)" rows="3" @input="b.items = splitLines($event.target.value)"></textarea>
-          </div>
-          <button class="btn small" type="button" @click="addCustom">+ 添加自定义板块</button>
-        </div>
-
-        <!-- JSON 源码 -->
-        <div v-show="activeTab === 'json'">
-          <p class="hint">结构化 JSON（模块 1.1）。可直接编辑后点「应用 JSON」，适合从别处粘贴或批量修改。</p>
-          <textarea v-model="jsonText" rows="22" class="mono"></textarea>
-          <div class="row" style="margin-top: 8px">
-            <button class="btn" type="button" @click="applyJson">应用 JSON</button>
-            <button class="btn" type="button" @click="refreshJson">用当前表单内容刷新</button>
-          </div>
-        </div>
-
-        <div class="sticky-actions">
-          <span class="small muted grow">{{ saveHint }}</span>
-          <button class="btn" type="button" @click="goAnalyze">诊断</button>
-          <button class="btn primary" type="button" :disabled="saving" @click="save()">保存简历</button>
-        </div>
-      </div>
-
-      <div>
-        <!-- 结构体检 -->
-        <div class="spa-card">
-          <h2>结构体检</h2>
-          <div v-if="!stats" class="small muted">保存后显示统计。</div>
-          <div v-else class="kv">
-            <div class="k">完整度</div>
-            <div>
-              <div class="bar" :class="stats.completeness >= 75 ? 'ok' : stats.completeness >= 45 ? 'warn' : 'danger'">
-                <span :style="{ width: stats.completeness + '%' }"></span>
-              </div>
-              <span class="small muted">{{ stats.completeness }}%</span>
-            </div>
-            <div class="k">经历</div>
-            <div>{{ stats.experience_count }} 段工作 · {{ stats.project_count }} 个项目</div>
-            <div class="k">要点</div>
-            <div>{{ stats.bullet_count }} 条</div>
-            <div class="k">技能</div>
-            <div>{{ stats.skill_count }} 项</div>
-            <div class="k">字数</div>
-            <div>{{ stats.char_count }}</div>
-          </div>
-        </div>
-
-        <!-- 版本管理 -->
-        <div class="spa-card">
-          <h2>版本管理（3.1 / 3.2）</h2>
-          <template v-if="currentId">
-            <div class="row">
-              <input v-model="versionName" type="text" class="grow" placeholder="版本名，如 2024-05 电商后端版" />
-              <select v-model="verTemplate" class="w-auto">
-                <option v-for="t in templates" :key="t.id" :value="t.id">{{ t.label }}</option>
-              </select>
-              <select v-model="verLang" class="w-auto">
-                <option value="zh">中文</option>
-                <option value="en">EN</option>
-              </select>
-              <button class="btn" type="button" @click="saveVersion">存为新版本</button>
-            </div>
-            <div style="margin-top: 10px">
-              <table v-if="versions.length">
-                <thead>
-                  <tr><th>版本</th><th>模板</th><th>操作</th></tr>
-                </thead>
-                <tbody>
-                  <tr v-for="v in versions" :key="v.id">
-                    <td>
-                      {{ v.name }}
-                      <span v-if="v.is_default" class="badge ok">默认</span>
-                      <div class="small muted">{{ versionTime(v) }} · {{ v.note || '' }}</div>
-                    </td>
-                    <td class="small">{{ v.template }} / {{ v.lang }}</td>
-                    <td>
-                      <div class="row">
-                        <button class="btn small" type="button" @click="loadVersion(v)">载入</button>
-                        <button class="btn small" type="button" @click="exportVersionFile(v, 'pdf')">PDF</button>
-                        <button class="btn small" type="button" @click="exportVersionFile(v, 'docx')">Word</button>
-                        <button class="btn small" type="button" @click="setDefaultVersion(v)">设默认</button>
-                        <button class="btn small danger" type="button" @click="deleteVersion(v)">删除</button>
-                      </div>
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-              <div v-else class="small muted">暂无版本</div>
+    <el-row :gutter="16">
+      <!-- 左：内容编辑 -->
+      <el-col :xs="24" :lg="16">
+        <el-card shadow="never" class="panel">
+          <template #header>
+            <div class="panel-head">
+              <span class="panel-title">
+                <el-icon><Document /></el-icon>
+                简历内容
+              </span>
+              <span class="small muted">{{ profile.basics.name || '还没填姓名' }}</span>
             </div>
           </template>
-          <p v-else class="hint">先保存简历，系统会自动创建「默认版本」。</p>
-        </div>
+
+          <!-- 文档级元信息 -->
+          <el-form label-position="top">
+            <el-row :gutter="12">
+              <el-col :xs="24" :sm="12">
+                <el-form-item label="简历名称">
+                  <el-input v-model="form.title" placeholder="我的简历" />
+                </el-form-item>
+              </el-col>
+              <el-col :xs="12" :sm="4">
+                <el-form-item label="语言">
+                  <el-select v-model="form.lang" class="w-100">
+                    <el-option label="中文" value="zh" />
+                    <el-option label="English" value="en" />
+                  </el-select>
+                </el-form-item>
+              </el-col>
+              <el-col :xs="12" :sm="8">
+                <el-form-item label="标签（逗号分隔）">
+                  <el-input v-model="form.tags" placeholder="后端, 校招" />
+                </el-form-item>
+              </el-col>
+            </el-row>
+          </el-form>
+
+          <el-tabs v-model="mainTab" class="editor-tabs">
+            <!-- 结构化 -->
+            <el-tab-pane label="结构化" name="form">
+              <el-radio-group v-model="activeTab" size="small" class="section-switch">
+                <el-radio-button v-for="s in SECTIONS" :key="s.id" :value="s.id" :label="s.label" />
+              </el-radio-group>
+
+              <!-- 基本信息 -->
+              <div v-show="activeTab === 'basics'">
+                <el-form label-position="top">
+                  <el-row :gutter="12">
+                    <el-col :xs="24" :sm="12">
+                      <el-form-item label="姓名">
+                        <el-input v-model="profile.basics.name" />
+                      </el-form-item>
+                    </el-col>
+                    <el-col :xs="24" :sm="12">
+                      <el-form-item label="一句话定位">
+                        <el-input v-model="profile.basics.headline" placeholder="5 年后端 · 高并发与分布式" />
+                      </el-form-item>
+                    </el-col>
+                    <el-col :xs="24" :sm="12">
+                      <el-form-item label="手机">
+                        <el-input v-model="profile.basics.phone" />
+                      </el-form-item>
+                    </el-col>
+                    <el-col :xs="24" :sm="12">
+                      <el-form-item label="邮箱">
+                        <el-input v-model="profile.basics.email" />
+                      </el-form-item>
+                    </el-col>
+                    <el-col :xs="24" :sm="12">
+                      <el-form-item label="城市">
+                        <el-input v-model="profile.basics.city" />
+                      </el-form-item>
+                    </el-col>
+                  </el-row>
+                </el-form>
+
+                <div class="block">
+                  <div class="block-title">其他（动态行，如 求职状态）</div>
+                  <el-row v-for="(_, i) in profile.basics.extra" :key="i" :gutter="8" class="mb-1">
+                    <el-col :span="20">
+                      <el-input v-model="profile.basics.extra[i]" />
+                    </el-col>
+                    <el-col :span="4">
+                      <el-popconfirm title="删除这一行？" width="180" @confirm="removeExtra(i)">
+                        <template #reference>
+                          <el-button class="w-100" type="danger" plain size="small" :icon="Delete">删除</el-button>
+                        </template>
+                      </el-popconfirm>
+                    </el-col>
+                  </el-row>
+                  <el-button size="small" :icon="Plus" @click="addExtra">添加一行</el-button>
+                </div>
+
+                <div class="block">
+                  <div class="block-title">链接</div>
+                  <el-row v-for="(l, i) in profile.basics.links" :key="i" :gutter="8" class="mb-1">
+                    <el-col :xs="24" :sm="7">
+                      <el-input v-model="l.label" placeholder="名称（GitHub / 博客）" />
+                    </el-col>
+                    <el-col :xs="18" :sm="13">
+                      <el-input v-model="l.url" placeholder="链接" />
+                    </el-col>
+                    <el-col :xs="6" :sm="4">
+                      <el-popconfirm title="删除这个链接？" width="180" @confirm="removeLink(i)">
+                        <template #reference>
+                          <el-button class="w-100" type="danger" plain size="small" :icon="Delete">删除</el-button>
+                        </template>
+                      </el-popconfirm>
+                    </el-col>
+                  </el-row>
+                  <el-empty v-if="!profile.basics.links.length" description="暂无链接" :image-size="48" />
+                  <el-button size="small" :icon="Plus" @click="addLink">添加链接</el-button>
+                </div>
+
+                <div class="block">
+                  <div class="block-title">照片（可选）</div>
+                  <div class="photo-row">
+                    <div
+                      class="photo-preview"
+                      :class="{ 'has-photo': profile.basics.photo }"
+                      :style="photoStyle"
+                      title="点击可更换"
+                      @click="pickPhoto"
+                    >
+                      <span class="photo-empty">未设置</span>
+                    </div>
+                    <div class="grow">
+                      <div class="row">
+                        <el-button size="small" :icon="Upload" @click="pickPhoto">上传照片</el-button>
+                        <el-button size="small" type="danger" plain :icon="Delete" @click="removePhoto">移除</el-button>
+                      </div>
+                      <p class="hint mt-1">
+                        留空即不使用照片。上传后会裁成方形并压缩（约 40KB），随简历一起本地保存、导出时嵌入 PDF；
+                        也可以直接在「JSON」页签里填一个图片 URL。
+                      </p>
+                      <input ref="photoFile" type="file" accept="image/*" style="display: none" @change="onPhotoChange" />
+                    </div>
+                  </div>
+                </div>
+
+                <div class="block">
+                  <div class="block-title">个人简介</div>
+                  <el-input
+                    v-model="profile.summary"
+                    type="textarea"
+                    :rows="4"
+                    placeholder="2-3 行：几年经验 + 方向 + 最强成果（含数字）"
+                  />
+                </div>
+              </div>
+
+              <!-- 经历 / 项目 / 教育（三类条目共用同一套结构） -->
+              <template v-for="sec in ENTRY_SECTIONS" :key="sec.kind">
+                <div v-show="activeTab === sec.id">
+                  <el-card
+                    v-for="(it, i) in profile[sec.kind]"
+                    :key="i"
+                    shadow="never"
+                    class="entry-card"
+                  >
+                    <template #header>
+                      <div class="panel-head">
+                        <span class="entry-title">
+                          <span class="entry-idx">{{ i + 1 }}</span>
+                          {{ it.company || '（未命名）' }}
+                        </span>
+                        <div class="row">
+                          <el-tooltip content="上移" placement="top">
+                            <el-button
+                              size="small"
+                              :icon="ArrowUp"
+                              :disabled="i === 0"
+                              @click="moveEntry(sec.kind, i, -1)"
+                            />
+                          </el-tooltip>
+                          <el-tooltip content="下移" placement="top">
+                            <el-button
+                              size="small"
+                              :icon="ArrowDown"
+                              :disabled="i === profile[sec.kind].length - 1"
+                              @click="moveEntry(sec.kind, i, 1)"
+                            />
+                          </el-tooltip>
+                          <el-popconfirm title="删除这条记录？" width="180" @confirm="removeEntry(sec.kind, i)">
+                            <template #reference>
+                              <el-button size="small" type="danger" plain :icon="Delete">删除</el-button>
+                            </template>
+                          </el-popconfirm>
+                        </div>
+                      </div>
+                    </template>
+
+                    <el-form label-position="top">
+                      <el-row :gutter="12">
+                        <el-col v-for="f in ENTRY_FIELDS[sec.kind]" :key="f.k" :xs="24" :sm="12" :md="8">
+                          <el-form-item :label="f.l">
+                            <el-input v-model="it[f.k]" />
+                          </el-form-item>
+                        </el-col>
+                      </el-row>
+                      <el-form-item label="概述（可选）">
+                        <el-input v-model="it.summary" type="textarea" :rows="2" />
+                      </el-form-item>
+                      <el-form-item label="要点 bullet（每行一条，建议含数字）">
+                        <el-input
+                          :model-value="joinLines(it.bullets)"
+                          type="textarea"
+                          :rows="5"
+                          @input="it.bullets = splitLines($event)"
+                        />
+                      </el-form-item>
+                      <el-form-item v-if="sec.kind === 'education'" label="主修课程（逗号分隔）">
+                        <el-input
+                          :model-value="(it.courses || []).join('，')"
+                          @input="it.courses = splitList($event)"
+                        />
+                      </el-form-item>
+                      <el-form-item v-else label="技术栈 / 标签（顿号或逗号分隔）">
+                        <el-input
+                          :model-value="(it.tags || []).join('、')"
+                          @input="it.tags = splitList($event)"
+                        />
+                      </el-form-item>
+                    </el-form>
+                  </el-card>
+
+                  <el-empty v-if="!profile[sec.kind].length" :description="sec.empty" :image-size="72" />
+                  <el-button size="small" :icon="Plus" @click="addEntry(sec.kind)">{{ sec.add }}</el-button>
+                </div>
+              </template>
+
+              <!-- 教育分区追加：证书 / 荣誉 -->
+              <div v-show="activeTab === 'edu'">
+                <div class="block">
+                  <div class="block-title">证书 / 资质（每行一条）</div>
+                  <el-input v-model="certsText" type="textarea" :rows="3" />
+                </div>
+                <div class="block">
+                  <div class="block-title">荣誉奖项（每行一条）</div>
+                  <el-input v-model="awardsText" type="textarea" :rows="3" />
+                </div>
+              </div>
+
+              <!-- 技能 / 其他 -->
+              <div v-show="activeTab === 'skills'">
+                <el-card v-for="(g, i) in profile.skills" :key="i" shadow="never" class="entry-card">
+                  <template #header>
+                    <div class="panel-head">
+                      <span class="entry-title">
+                        <span class="entry-idx">{{ i + 1 }}</span>
+                        {{ g.group || '技能分组' }}
+                      </span>
+                      <el-popconfirm title="删除这个技能分组？" width="180" @confirm="removeSkill(i)">
+                        <template #reference>
+                          <el-button size="small" type="danger" plain :icon="Delete">删除</el-button>
+                        </template>
+                      </el-popconfirm>
+                    </div>
+                  </template>
+                  <el-form label-position="top">
+                    <el-row :gutter="12">
+                      <el-col :xs="24" :sm="8">
+                        <el-form-item label="分组名称（如 编程语言）">
+                          <el-input v-model="g.group" />
+                        </el-form-item>
+                      </el-col>
+                      <el-col :xs="24" :sm="16">
+                        <el-form-item label="技能项（顿号 / 逗号分隔）">
+                          <el-input
+                            :model-value="(g.items || []).join('、')"
+                            @input="g.items = splitList($event)"
+                          />
+                        </el-form-item>
+                      </el-col>
+                    </el-row>
+                  </el-form>
+                </el-card>
+                <el-empty v-if="!profile.skills.length" description="暂无技能分组" :image-size="72" />
+                <el-button size="small" :icon="Plus" @click="addSkill">添加技能分组</el-button>
+
+                <div class="block">
+                  <div class="block-title">语言能力（每行「语言（等级）」）</div>
+                  <el-input v-model="langsText" type="textarea" :rows="3" />
+                </div>
+
+                <div class="block">
+                  <div class="block-title">自定义板块</div>
+                  <el-card v-for="(b, i) in profile.custom" :key="i" shadow="never" class="entry-card">
+                    <template #header>
+                      <div class="panel-head">
+                        <span class="entry-title">
+                          <span class="entry-idx">{{ i + 1 }}</span>
+                          {{ b.heading || '自定义板块' }}
+                        </span>
+                        <el-popconfirm title="删除这个板块？" width="180" @confirm="removeCustom(i)">
+                          <template #reference>
+                            <el-button size="small" type="danger" plain :icon="Delete">删除</el-button>
+                          </template>
+                        </el-popconfirm>
+                      </div>
+                    </template>
+                    <el-form label-position="top">
+                      <el-form-item label="板块标题">
+                        <el-input v-model="b.heading" />
+                      </el-form-item>
+                      <el-form-item label="条目（每行一条）">
+                        <el-input
+                          :model-value="joinLines(b.items)"
+                          type="textarea"
+                          :rows="3"
+                          @input="b.items = splitLines($event)"
+                        />
+                      </el-form-item>
+                    </el-form>
+                  </el-card>
+                  <el-button size="small" :icon="Plus" @click="addCustom">添加自定义板块</el-button>
+                </div>
+              </div>
+            </el-tab-pane>
+
+            <!-- JSON 源码 -->
+            <el-tab-pane label="JSON" name="json">
+              <el-alert type="info" :closable="false" show-icon class="mb-3">
+                <template #title>
+                  结构化 JSON（模块 1.1）。可直接编辑后点「应用 JSON」，适合从别处粘贴或批量修改。
+                </template>
+              </el-alert>
+              <el-input v-model="jsonText" type="textarea" :rows="22" class="json-box" />
+              <div class="row mt-2">
+                <el-button type="primary" :icon="Check" @click="applyJson">应用 JSON</el-button>
+                <el-button :icon="Refresh" @click="refreshJson">用当前表单内容刷新</el-button>
+              </div>
+            </el-tab-pane>
+          </el-tabs>
+        </el-card>
+      </el-col>
+
+      <!-- 右：辅助面板 -->
+      <el-col :xs="24" :lg="8">
+        <!-- 结构体检 -->
+        <el-card shadow="never" class="rail-card">
+          <template #header>
+            <span class="panel-title">
+              <el-icon><Histogram /></el-icon>
+              结构体检
+            </span>
+          </template>
+          <el-empty v-if="!stats" description="保存后显示统计" :image-size="64" />
+          <template v-else>
+            <div class="kv-row">
+              <span class="small muted">完整度</span>
+              <span class="small num">{{ stats.completeness }}%</span>
+            </div>
+            <el-progress
+              :percentage="Math.min(100, Math.max(0, stats.completeness || 0))"
+              :color="completenessColor"
+              :stroke-width="10"
+              :show-text="false"
+            />
+            <el-descriptions :column="1" border size="small" class="mt-3">
+              <el-descriptions-item label="经历">
+                {{ stats.experience_count }} 段工作 · {{ stats.project_count }} 个项目
+              </el-descriptions-item>
+              <el-descriptions-item label="要点">{{ stats.bullet_count }} 条</el-descriptions-item>
+              <el-descriptions-item label="技能">{{ stats.skill_count }} 项</el-descriptions-item>
+              <el-descriptions-item label="字数">{{ stats.char_count }}</el-descriptions-item>
+            </el-descriptions>
+          </template>
+        </el-card>
 
         <!-- 导出 -->
-        <div class="spa-card">
-          <h2>导出（1.2 / 1.4 / 1.5）</h2>
+        <el-card shadow="never" class="rail-card">
+          <template #header>
+            <span class="panel-title">
+              <el-icon><Download /></el-icon>
+              导出（1.2 / 1.4 / 1.5）
+            </span>
+          </template>
+          <el-form label-position="top">
+            <el-row :gutter="10">
+              <el-col :span="16">
+                <el-form-item label="模板">
+                  <el-select v-model="expTemplate" class="w-100">
+                    <el-option v-for="t in templates" :key="t.id" :label="t.label" :value="t.id" />
+                  </el-select>
+                </el-form-item>
+              </el-col>
+              <el-col :span="8">
+                <el-form-item label="语言">
+                  <el-select v-model="expLang" class="w-100">
+                    <el-option label="中文" value="zh" />
+                    <el-option label="EN" value="en" />
+                  </el-select>
+                </el-form-item>
+              </el-col>
+            </el-row>
+          </el-form>
           <div class="row">
-            <select v-model="expTemplate" class="grow">
-              <option v-for="t in templates" :key="t.id" :value="t.id">{{ t.label }}</option>
-            </select>
-            <select v-model="expLang" class="w-auto">
-              <option value="zh">中文</option>
-              <option value="en">EN</option>
-            </select>
+            <el-button type="primary" :icon="Download" :loading="exporting" @click="doExport('pdf')">
+              导出 PDF
+            </el-button>
+            <el-button :icon="Document" :loading="exporting" @click="doExport('docx')">导出 Word</el-button>
           </div>
-          <div class="row" style="margin-top: 8px">
-            <button class="btn primary" type="button" :disabled="exporting" @click="doExport('pdf')">导出 PDF</button>
-            <button class="btn" type="button" :disabled="exporting" @click="doExport('docx')">导出 Word</button>
-            <label class="row small" style="margin: 0">
-              <input v-model="saveOnExport" type="checkbox" />
-              同时存新版本
-            </label>
-          </div>
-          <div style="margin-top: 10px">
+          <el-checkbox v-model="saveOnExport" class="mt-2">同时存新版本</el-checkbox>
+          <div class="mt-2">
             <div v-if="exporting" class="small muted">正在渲染…</div>
             <div v-else-if="exportResult" class="row">
-              <span class="badge ok">导出完成</span>
-              <a class="btn small primary" :href="exportResult.url" target="_blank">打开 / 下载</a>
+              <el-tag type="success" effect="light">导出完成</el-tag>
+              <el-button
+                tag="a"
+                size="small"
+                type="primary"
+                plain
+                :icon="Download"
+                :href="exportResult.url"
+                target="_blank"
+                rel="noopener"
+              >
+                打开 / 下载
+              </el-button>
               <span class="small muted">
                 {{ exportResult.display_name || '' }}{{ exportResult.pages ? ' · ' + exportResult.pages + ' 页' : '' }}
               </span>
             </div>
+            <el-empty v-else description="还没有导出记录" :image-size="56" />
           </div>
-        </div>
+        </el-card>
 
         <!-- JD 裁剪 -->
-        <div class="spa-card">
-          <h2>JD 动态裁剪（1.3）</h2>
-          <textarea v-model="jdText" rows="6" placeholder="粘贴目标岗位 JD，系统按相关性保留 / 重排 bullet points"></textarea>
-          <div class="row" style="margin-top: 8px">
-            <label class="small" style="margin: 0">保留比例</label>
-            <input v-model.number="keepRatio" type="number" step="0.1" min="0.3" max="1" class="w-ratio" />
-            <button class="btn primary" type="button" :disabled="tailoring" @click="doTailor">生成裁剪版</button>
-            <label class="row small" style="margin: 0">
-              <input v-model="tailorApply" type="checkbox" />
-              直接应用到编辑器
-            </label>
+        <el-card shadow="never" class="rail-card">
+          <template #header>
+            <span class="panel-title">
+              <el-icon><MagicStick /></el-icon>
+              JD 动态裁剪（1.3）
+            </span>
+          </template>
+          <el-form label-position="top">
+            <el-form-item label="目标岗位 JD">
+              <el-input
+                v-model="jdText"
+                type="textarea"
+                :rows="6"
+                placeholder="粘贴目标岗位 JD，系统按相关性保留 / 重排 bullet points"
+              />
+            </el-form-item>
+            <el-form-item label="保留比例">
+              <el-slider v-model="keepRatio" :min="0.3" :max="1" :step="0.1" show-input />
+            </el-form-item>
+          </el-form>
+          <el-checkbox v-model="tailorApply">直接应用到编辑器</el-checkbox>
+          <div class="mt-2">
+            <el-button type="primary" :icon="MagicStick" :loading="tailoring" @click="doTailor">
+              生成裁剪版
+            </el-button>
           </div>
-          <div style="margin-top: 10px">
+          <div class="mt-2">
             <div v-if="tailoring" class="small muted">计算中…</div>
             <template v-else-if="tailorResult">
               <div class="row">
-                <span class="badge ok">匹配分 {{ tailorResult.match_before }} → {{ tailorResult.match_after }}</span>
-                <span class="small muted">要点 {{ tailorResult.before.bullet_count }} → {{ tailorResult.after.bullet_count }} 条</span>
+                <el-tag type="success" effect="light">
+                  匹配分 {{ tailorResult.match_before }} → {{ tailorResult.match_after }}
+                </el-tag>
+                <el-tag type="info" effect="plain">
+                  要点 {{ tailorResult.before.bullet_count }} → {{ tailorResult.after.bullet_count }} 条
+                </el-tag>
               </div>
-              <div class="small muted" style="margin-top: 6px">{{ tailorResult.note }}</div>
-              <details v-if="tailorResult.changes && tailorResult.changes.length" style="margin-top: 6px">
-                <summary>查看 {{ tailorResult.changes.length }} 处调整</summary>
-                <pre class="raw">{{ JSON.stringify(tailorResult.changes, null, 1) }}</pre>
-              </details>
+              <p class="small muted mt-1">{{ tailorResult.note }}</p>
+              <el-collapse v-if="tailorResult.changes && tailorResult.changes.length" class="mt-1">
+                <el-collapse-item :title="'查看 ' + tailorResult.changes.length + ' 处调整'" name="changes">
+                  <pre class="raw">{{ JSON.stringify(tailorResult.changes, null, 1) }}</pre>
+                </el-collapse-item>
+              </el-collapse>
             </template>
           </div>
-        </div>
+        </el-card>
 
         <!-- 操作日志 -->
-        <div v-if="events.length" class="spa-card">
-          <h2>操作日志（3.4）</h2>
-          <ul class="timeline">
-            <li v-for="e in events" :key="e.id">
+        <el-card v-if="events.length" shadow="never" class="rail-card">
+          <template #header>
+            <span class="panel-title">
+              <el-icon><Clock /></el-icon>
+              操作日志（3.4）
+            </span>
+          </template>
+          <el-timeline class="log-timeline">
+            <el-timeline-item
+              v-for="e in events"
+              :key="e.id"
+              :timestamp="String(e.created_at || '').replace('T', ' ').slice(0, 16)"
+              placement="top"
+            >
               <div class="small">{{ e.message }}</div>
-              <div class="ts">{{ String(e.created_at || '').replace('T', ' ').slice(0, 16) }} · {{ e.kind }}</div>
-            </li>
-          </ul>
+              <div class="small muted mono">{{ e.kind }}</div>
+            </el-timeline-item>
+          </el-timeline>
+        </el-card>
+      </el-col>
+    </el-row>
+
+    <!-- 版本管理：表格需要整行宽度，单独占一整块 -->
+    <el-card shadow="never" class="panel mt-3">
+      <template #header>
+        <div class="panel-head">
+          <span class="panel-title">
+            <el-icon><Files /></el-icon>
+            版本管理（3.1 / 3.2）
+          </span>
+          <span class="small muted">保存后可存新版本、导出、设默认</span>
         </div>
-      </div>
+      </template>
+
+      <template v-if="currentId">
+        <el-row :gutter="10" class="mb-3">
+          <el-col :xs="24" :sm="12">
+            <el-input v-model="versionName" placeholder="版本名，如 2024-05 电商后端版" />
+          </el-col>
+          <el-col :xs="12" :sm="5">
+            <el-select v-model="verTemplate" class="w-100">
+              <el-option v-for="t in templates" :key="t.id" :label="t.label" :value="t.id" />
+            </el-select>
+          </el-col>
+          <el-col :xs="12" :sm="3">
+            <el-select v-model="verLang" class="w-100">
+              <el-option label="中文" value="zh" />
+              <el-option label="EN" value="en" />
+            </el-select>
+          </el-col>
+          <el-col :xs="24" :sm="4">
+            <el-button class="w-100" type="primary" :icon="Plus" @click="saveVersion">存为新版本</el-button>
+          </el-col>
+        </el-row>
+
+        <el-table :data="versions" size="small">
+          <el-table-column label="版本" min-width="240">
+            <template #default="{ row }">
+              <div class="ver-name">
+                {{ row.name }}
+                <el-tag v-if="row.is_default" type="success" size="small" effect="light">默认</el-tag>
+              </div>
+              <div class="small muted">
+                {{ versionTime(row) }}<span v-if="row.note"> · {{ row.note }}</span>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column label="模板 / 语言" width="150">
+            <template #default="{ row }">
+              <span class="small mono">{{ row.template }} / {{ row.lang }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="440">
+            <template #default="{ row }">
+              <div class="row">
+                <el-button size="small" :icon="Upload" @click="loadVersion(row)">载入</el-button>
+                <el-button size="small" :icon="Download" @click="exportVersionFile(row, 'pdf')">PDF</el-button>
+                <el-button size="small" :icon="Document" @click="exportVersionFile(row, 'docx')">Word</el-button>
+                <el-button size="small" :icon="Star" @click="setDefaultVersion(row)">设默认</el-button>
+                <el-button size="small" type="danger" plain :icon="Delete" @click="deleteVersion(row)">删除</el-button>
+              </div>
+            </template>
+          </el-table-column>
+          <template #empty>
+            <el-empty description="暂无版本" :image-size="72" />
+          </template>
+        </el-table>
+      </template>
+      <el-alert v-else type="info" :closable="false" show-icon title="先保存简历，系统会自动创建「默认版本」。" />
+    </el-card>
+
+    <!-- 吸底操作条 -->
+    <div class="action-bar">
+      <span class="small muted grow">{{ saveHint }}</span>
+      <el-button :icon="DataAnalysis" @click="goAnalyze">诊断</el-button>
+      <el-button type="primary" :icon="Finished" :loading="saving" @click="save()">保存简历</el-button>
     </div>
   </div>
 </template>
 
 <style scoped>
 .editor-page {
-  max-width: 1240px;
+  max-width: 1320px;
 }
-.w-lang {
-  width: 120px;
+
+/* 面板标题：图标 + 文字，语义图标代替装饰性前缀 */
+.panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
 }
-.w-tags {
-  width: 200px;
+
+.panel-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 650;
+  font-size: 14px;
+  color: var(--c-ink, #16202b);
 }
-.w-label {
-  max-width: 150px;
+
+.panel-title .el-icon {
+  color: var(--c-brand, #1f4e79);
 }
-.w-ratio {
-  width: 74px;
+
+/* 主卡片与辅助卡片：靠底色区分层次，而不是靠更多描边 */
+.rail-card {
+  --el-card-bg-color: var(--c-surface-2, #fafbfd);
+  margin-bottom: 12px;
+}
+
+.rail-card :deep(.el-card__body) {
+  padding: 12px 14px;
+}
+
+.panel :deep(.el-card__body) {
+  padding: 14px 16px 18px;
+}
+
+.panel :deep(.el-card__header) {
+  padding: 10px 16px;
+}
+
+/* 内层分区切换 */
+.section-switch {
+  margin-bottom: 16px;
+}
+
+.section-switch :deep(.el-radio-button__inner) {
+  padding: 6px 14px;
+  font-weight: 500;
+}
+
+/* 小节标题 */
+.block {
+  margin-top: 18px;
+}
+
+.block-title {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--c-ink-2, #3d4a58);
+  margin-bottom: 8px;
+}
+
+/* 条目卡：左侧品牌色竖条，像简历里的时间轴条目 */
+.entry-card {
+  margin-bottom: 10px;
+  border-left: 3px solid var(--c-brand, #1f4e79);
+}
+
+.entry-card :deep(.el-card__header) {
+  padding: 8px 14px;
+  background: var(--c-surface-3, #f2f5f8);
+}
+
+.entry-card :deep(.el-card__body) {
+  padding: 12px 14px 2px;
+}
+
+.entry-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--c-ink-2, #3d4a58);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.entry-idx {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 6px;
+  background: var(--c-brand, #1f4e79);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.ver-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+}
+
+/* 键值行 */
+.kv-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-bottom: 4px;
+}
+
+/* 照片行 */
+.photo-row {
+  display: flex;
+  gap: 14px;
+  align-items: flex-start;
+}
+
+.photo-preview {
+  width: 104px;
+  height: 104px;
+  flex: 0 0 104px;
+  border-radius: var(--radius, 10px);
+  border: 1px dashed #c3d2e0;
+  background: var(--c-surface-2, #fafbfd) center/cover no-repeat;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.photo-preview.has-photo {
+  border-style: solid;
+  border-color: var(--c-line, #dde3ea);
+}
+
+.photo-preview .photo-empty {
+  font-size: 12px;
+  color: var(--c-ink-soft, #5b6875);
+}
+
+.photo-preview.has-photo .photo-empty {
+  display: none;
+}
+
+/* JSON 文本域用等宽字体 */
+.json-box :deep(.el-textarea__inner) {
+  font-family: var(--font-mono, Consolas, monospace);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+/* 日志时间线 */
+.log-timeline {
+  padding-left: 2px;
+}
+
+.log-timeline :deep(.el-timeline-item__timestamp) {
+  font-size: 11px;
+}
+
+/* 吸底操作条 */
+.action-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 14px;
+  padding: 10px 14px;
+  background: rgba(255, 255, 255, 0.93);
+  backdrop-filter: blur(6px);
+  border: 1px solid var(--c-line, #dde3ea);
+  border-radius: var(--radius-lg, 14px);
+  box-shadow: var(--shadow, 0 1px 2px rgba(16, 32, 48, 0.06), 0 6px 18px rgba(16, 32, 48, 0.06));
+}
+
+/* 空态收紧：默认 el-empty 上下留白太大，在侧栏里会撑出一大片空白 */
+:deep(.el-empty) {
+  padding: 12px 0;
+}
+
+:deep(.el-empty__description) {
+  margin-top: 6px;
+}
+
+:deep(.el-empty__description p) {
+  font-size: 12.5px;
 }
 </style>

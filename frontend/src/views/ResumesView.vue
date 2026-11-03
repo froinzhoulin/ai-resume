@@ -1,8 +1,28 @@
 <script setup>
+// 简历库：Element Plus 组件化改版。
+// 接口、字段、筛选语义、导出流程与旧版 1:1；仅把原生控件换成组件，
+// 删除二次确认由 el-popconfirm 承担（替代原生 confirm()）。
 import { computed, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
+import {
+  Box,
+  CopyDocument,
+  Delete,
+  Document,
+  Download,
+  Edit,
+  MagicStick,
+  Plus,
+  Refresh,
+  RefreshLeft,
+  Search,
+  Upload,
+} from '@element-plus/icons-vue'
 
 import { api } from '../api'
 import { toast } from '../stores/tasks'
+
+const router = useRouter()
 
 const q = ref('')
 const includeArchived = ref(false)
@@ -40,8 +60,12 @@ function langLabel(l) {
   return LANG_LABELS[l] || l || '-'
 }
 
-function barClass(v) {
-  return v >= 75 ? 'ok' : v >= 45 ? 'warn' : 'danger'
+// 旧 barClass：>=75 绿 / >=45 橙 / 否则红 → el-progress 的 status
+function progressStatus(v) {
+  const n = Number(v || 0)
+  if (n >= 75) return 'success'
+  if (n >= 45) return 'warning'
+  return 'exception'
 }
 
 async function reload() {
@@ -96,8 +120,8 @@ async function onArchive(r) {
   }
 }
 
+// 删除二次确认交给 el-popconfirm（见模板），这里只负责真正的删除请求
 async function onDelete(r) {
-  if (!confirm('删除后不可恢复（含其所有版本），确认删除？')) return
   const res = await api('/api/resumes/' + r.id, { method: 'DELETE' })
   if (res.ok) {
     toast('已删除', 'ok')
@@ -128,6 +152,14 @@ async function doExport(kind) {
   toast('导出完成', 'ok')
 }
 
+function openEditor(r) {
+  router.push('/resumes/' + r.id)
+}
+
+function openAnalyze(r) {
+  router.push({ path: '/analyze', query: { resume_id: String(r.id) } })
+}
+
 onMounted(() => {
   reload()
   loadTemplates()
@@ -137,154 +169,363 @@ onMounted(() => {
 <template>
   <div class="spa-page">
     <div class="spa-page-head">
-      <div>
-        <div class="spa-page-title">简历库</div>
+      <div class="head-text">
+        <div class="spa-page-title">
+          <el-icon class="page-icon"><Document /></el-icon>简历库
+        </div>
         <div class="small muted">共 {{ list.length }} 份简历</div>
       </div>
-      <router-link class="btn primary" to="/resumes/new">+ 新建简历</router-link>
+      <div class="head-actions">
+        <el-button type="primary" @click="router.push('/resumes/new')">
+          <el-icon><Plus /></el-icon>新建简历
+        </el-button>
+      </div>
     </div>
 
     <!-- 筛选（照搬旧版：服务端 LIKE + 含已归档） -->
-    <div class="card">
-      <div class="row">
-        <input
-          v-model="q"
-          type="text"
-          class="grow"
-          placeholder="按名称 / 姓名 / 内容搜索（服务端 LIKE，检索历史简历请用全文检索页）"
-          @keydown.enter="reload"
-        />
-        <label class="filter-label">
-          <input v-model="includeArchived" type="checkbox" @change="reload" />
-          含已归档
-        </label>
-        <button class="btn" :disabled="loading" @click="reload">刷新</button>
-      </div>
-    </div>
+    <el-card class="block-card" shadow="never">
+      <el-row :gutter="10" align="middle">
+        <el-col :xs="24" :md="13">
+          <el-input
+            v-model="q"
+            type="search"
+            clearable
+            placeholder="按名称 / 姓名 / 内容搜索（服务端 LIKE，检索历史简历请用全文检索页）"
+            :prefix-icon="Search"
+            @keydown.enter="reload"
+            @clear="reload"
+          />
+        </el-col>
+        <el-col :xs="12" :md="6">
+          <el-switch v-model="includeArchived" active-text="含已归档" @change="reload" />
+        </el-col>
+        <el-col :xs="12" :md="5">
+          <div class="filter-actions">
+            <el-button :loading="loading" @click="reload">
+              <el-icon><Refresh /></el-icon>刷新
+            </el-button>
+          </div>
+        </el-col>
+      </el-row>
+    </el-card>
 
     <!-- 列表 -->
-    <div class="card">
-      <h2>简历列表 <span class="badge ghost">{{ list.length }}</span></h2>
-      <div v-if="loadError" class="empty">
-        加载失败：{{ loadError }}
-        <div class="mt-3"><button class="btn small" :disabled="loading" @click="reload">重试</button></div>
-      </div>
-      <div v-else-if="loading && !list.length" class="empty">加载中…</div>
-      <div v-else-if="!list.length" class="empty">
-        没有简历。可以 <router-link to="/resumes/new">手动新建</router-link>，或
-        <router-link to="/import">从 PDF 导入</router-link>。
-      </div>
-      <table v-else>
-        <thead>
-          <tr>
-            <th>名称</th>
-            <th>语言</th>
-            <th>标签</th>
-            <th>完整度</th>
-            <th>要点/量化</th>
-            <th>版本</th>
-            <th>状态</th>
-            <th>操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="r in list" :key="r.id">
-            <td>
-              <router-link :to="'/resumes/' + r.id">{{ r.title }}</router-link>
-              <div class="small muted">{{ r.owner_name || '-' }} · 更新 {{ fmtTime(r.updated_at) }}</div>
-            </td>
-            <td><span class="badge ghost">{{ langLabel(r.lang) }}</span></td>
-            <td>
-              <span v-for="t in r.tags || []" :key="t" class="chip">{{ t }}</span>
-              <template v-if="!(r.tags || []).length">-</template>
-            </td>
-            <td class="completeness-cell">
-              <div class="bar" :class="barClass(r.stats.completeness)">
-                <span :style="{ width: r.stats.completeness + '%' }"></span>
-              </div>
-              <div class="small muted">{{ r.stats.completeness }}%</div>
-            </td>
-            <td>{{ r.stats.bullet_count }} 条 / {{ r.stats.experience_count }} 段经历</td>
-            <td>{{ r.version_count }}</td>
-            <td>
-              <span v-if="r.is_archived" class="badge ghost">已归档</span>
-              <span v-else class="badge ok">在用</span>
-            </td>
-            <td>
-              <div class="row nowrap">
-                <router-link class="btn small" :to="'/resumes/' + r.id">编辑</router-link>
-                <router-link
-                  class="btn small"
-                  :to="{ path: '/analyze', query: { resume_id: String(r.id) } }"
-                >诊断</router-link>
-                <button class="btn small" @click="onDuplicate(r)">副本</button>
-                <button class="btn small" @click="onArchive(r)">{{ r.is_archived ? '恢复' : '归档' }}</button>
-                <button class="btn small danger" @click="onDelete(r)">删除</button>
-              </div>
-            </td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
+    <el-card class="block-card" shadow="never">
+      <template #header>
+        <div class="card-head">
+          <el-icon class="card-head-icon"><Document /></el-icon>
+          <span>简历列表</span>
+          <el-tag size="small" effect="plain" type="info">{{ list.length }}</el-tag>
+        </div>
+      </template>
+
+      <el-alert
+        v-if="loadError"
+        type="error"
+        show-icon
+        :closable="false"
+        title="简历列表加载失败"
+      >
+        <div class="alert-body">
+          <span>{{ loadError }}</span>
+          <el-button size="small" type="danger" plain :loading="loading" @click="reload">
+            <el-icon><Refresh /></el-icon>重试
+          </el-button>
+        </div>
+      </el-alert>
+
+      <el-skeleton v-else-if="loading && !list.length" :rows="5" animated />
+
+      <el-empty
+        v-else-if="!list.length"
+        description="没有简历。可以手动新建，或从 PDF 导入。"
+      >
+        <el-button type="primary" size="small" @click="router.push('/resumes/new')">
+          <el-icon><Plus /></el-icon>手动新建
+        </el-button>
+        <el-button size="small" @click="router.push('/import')">
+          <el-icon><Upload /></el-icon>从 PDF 导入
+        </el-button>
+      </el-empty>
+
+      <el-table v-else :data="list" border stripe size="small" row-key="id">
+        <el-table-column label="名称" min-width="200">
+          <template #default="{ row }">
+            <router-link class="row-title" :to="'/resumes/' + row.id">{{ row.title }}</router-link>
+            <div class="small muted">{{ row.owner_name || '-' }} · 更新 {{ fmtTime(row.updated_at) }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="语言" width="84">
+          <template #default="{ row }">
+            <el-tag size="small" effect="plain" type="info">{{ langLabel(row.lang) }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="标签" min-width="130">
+          <template #default="{ row }">
+            <el-tag
+              v-for="t in row.tags || []"
+              :key="t"
+              size="small"
+              effect="plain"
+              type="primary"
+              class="tag-item"
+            >
+              {{ t }}
+            </el-tag>
+            <template v-if="!(row.tags || []).length">-</template>
+          </template>
+        </el-table-column>
+        <el-table-column label="完整度" width="128">
+          <template #default="{ row }">
+            <el-progress
+              :percentage="Number(row.stats?.completeness ?? 0)"
+              :status="progressStatus(row.stats?.completeness)"
+              :stroke-width="6"
+              :show-text="false"
+            />
+            <div class="small muted">{{ row.stats?.completeness ?? 0 }}%</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="要点/量化" width="136">
+          <template #default="{ row }">
+            {{ row.stats?.bullet_count ?? 0 }} 条 / {{ row.stats?.experience_count ?? 0 }} 段经历
+          </template>
+        </el-table-column>
+        <el-table-column label="版本" width="76" align="center">
+          <template #default="{ row }">{{ row.version_count }}</template>
+        </el-table-column>
+        <el-table-column label="状态" width="92">
+          <template #default="{ row }">
+            <el-tag v-if="row.is_archived" size="small" effect="plain" type="info">已归档</el-tag>
+            <el-tag v-else size="small" effect="light" type="success">在用</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="268" fixed="right">
+          <template #default="{ row }">
+            <div class="ops">
+              <el-button link type="primary" size="small" @click="openEditor(row)">
+                <el-icon><Edit /></el-icon>编辑
+              </el-button>
+              <el-button link type="primary" size="small" @click="openAnalyze(row)">
+                <el-icon><MagicStick /></el-icon>诊断
+              </el-button>
+              <el-button link type="primary" size="small" @click="onDuplicate(row)">
+                <el-icon><CopyDocument /></el-icon>副本
+              </el-button>
+              <el-button link type="primary" size="small" @click="onArchive(row)">
+                <el-icon>
+                  <RefreshLeft v-if="row.is_archived" />
+                  <Box v-else />
+                </el-icon>{{ row.is_archived ? '恢复' : '归档' }}
+              </el-button>
+              <el-popconfirm
+                title="删除后不可恢复（含其所有版本），确认删除？"
+                width="240"
+                confirm-button-text="删除"
+                cancel-button-text="取消"
+                confirm-button-type="danger"
+                @confirm="onDelete(row)"
+              >
+                <template #reference>
+                  <el-button link type="danger" size="small">
+                    <el-icon><Delete /></el-icon>删除
+                  </el-button>
+                </template>
+              </el-popconfirm>
+            </div>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-card>
 
     <!-- 导出（照搬旧版） -->
-    <div class="card">
-      <h2>导出为 PDF / Word</h2>
-      <div v-if="templatesError" class="empty">
-        模板列表加载失败：{{ templatesError }}
-        <div class="mt-3"><button class="btn small" @click="loadTemplates">重试</button></div>
-      </div>
-      <template v-else>
-        <div class="row">
-          <select v-model="expResumeId" class="grow">
-            <option v-for="r in list" :key="r.id" :value="r.id">{{ r.title }}</option>
-          </select>
-          <select v-model="expTemplateId" class="w-auto">
-            <option v-for="t in templates" :key="t.id" :value="t.id">{{ t.label }}</option>
-          </select>
-          <select v-model="expLang" class="w-auto">
-            <option value="zh">中文</option>
-            <option value="en">English</option>
-          </select>
-          <button class="btn primary" :disabled="!!exportLoading" @click="doExport('pdf')">导出 PDF</button>
-          <button class="btn" :disabled="!!exportLoading" @click="doExport('docx')">导出 Word</button>
+    <el-card class="block-card" shadow="never">
+      <template #header>
+        <div class="card-head">
+          <el-icon class="card-head-icon"><Download /></el-icon>
+          <span>导出为 PDF / Word</span>
         </div>
+      </template>
+
+      <el-alert
+        v-if="templatesError"
+        type="error"
+        show-icon
+        :closable="false"
+        title="模板列表加载失败"
+      >
+        <div class="alert-body">
+          <span>{{ templatesError }}</span>
+          <el-button size="small" type="danger" plain @click="loadTemplates">
+            <el-icon><Refresh /></el-icon>重试
+          </el-button>
+        </div>
+      </el-alert>
+
+      <template v-else>
+        <el-row :gutter="10" align="middle">
+          <el-col :xs="24" :md="7">
+            <el-select v-model="expResumeId" placeholder="选择简历" class="w-full">
+              <el-option v-for="r in list" :key="r.id" :label="r.title" :value="r.id" />
+            </el-select>
+          </el-col>
+          <el-col :xs="24" :md="5">
+            <el-select v-model="expTemplateId" placeholder="选择模板" class="w-full">
+              <el-option v-for="t in templates" :key="t.id" :label="t.label" :value="t.id" />
+            </el-select>
+          </el-col>
+          <el-col :xs="12" :md="3">
+            <el-select v-model="expLang" class="w-full">
+              <el-option label="中文" value="zh" />
+              <el-option label="English" value="en" />
+            </el-select>
+          </el-col>
+          <el-col :xs="12" :md="9">
+            <div class="export-actions">
+              <el-button
+                type="primary"
+                :disabled="!!exportLoading"
+                :loading="exportLoading === 'pdf'"
+                @click="doExport('pdf')"
+              >
+                <el-icon><Download /></el-icon>导出 PDF
+              </el-button>
+              <el-button
+                :disabled="!!exportLoading"
+                :loading="exportLoading === 'docx'"
+                @click="doExport('docx')"
+              >
+                <el-icon><Document /></el-icon>导出 Word
+              </el-button>
+            </div>
+          </el-col>
+        </el-row>
+
         <p class="hint mt-3 mb-0">
           导出会按「简历当前内容」渲染；若要以某个历史版本导出，请进入简历详情页选择版本。
         </p>
-        <div v-if="exportLoading" class="mt-3">
-          <span class="muted small">正在渲染…</span>
-        </div>
-        <div v-else-if="exportResult" class="row mt-3">
-          <span class="badge ok">{{ (exportResult.kind || 'export').toUpperCase() }} 已生成</span>
-          <a class="btn small primary" :href="exportResult.url" target="_blank">打开 / 下载</a>
-          <span class="small muted">{{ exportMeta }}</span>
-        </div>
+
+        <el-alert
+          v-if="exportLoading"
+          type="info"
+          show-icon
+          :closable="false"
+          :title="'正在渲染 ' + (exportLoading === 'pdf' ? 'PDF' : 'Word') + '…'"
+          class="mt-3"
+        />
+
+        <el-alert
+          v-else-if="exportResult"
+          type="success"
+          show-icon
+          :closable="false"
+          class="mt-3"
+        >
+          <template #title>
+            <span>{{ (exportResult.kind || 'export').toUpperCase() }} 已生成</span>
+          </template>
+          <div class="export-result">
+            <el-link :href="exportResult.url" target="_blank" type="primary">
+              <el-icon><Download /></el-icon>打开 / 下载
+            </el-link>
+            <span class="small muted">{{ exportMeta }}</span>
+          </div>
+        </el-alert>
       </template>
-    </div>
+    </el-card>
   </div>
 </template>
 
 <style scoped>
-/* 勾选「含已归档」的标签：压掉全局 label 的块级/小字样式，跟输入框同排 */
-.filter-label {
+/* 页头 */
+.head-text {
+  min-width: 0;
+}
+
+.head-actions {
   display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.spa-page-title {
+  display: inline-flex;
   align-items: center;
   gap: 6px;
-  margin: 0;
-  color: var(--c-ink);
-  font-size: var(--fs-sm);
-  white-space: nowrap;
 }
 
-.completeness-cell {
-  width: 110px;
+.page-icon {
+  color: var(--el-color-primary, #1f4e79);
+  font-size: 18px;
 }
 
-/* 行操作按钮保持一行；窄屏放不下时自然换行 */
-@media (max-width: 900px) {
-  .completeness-cell {
-    width: auto;
-  }
+/* 卡片通用间距与标题行 */
+.block-card {
+  margin-bottom: 12px;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.card-head-icon {
+  color: var(--el-color-primary, #1f4e79);
+  font-size: 15px;
+}
+
+/* 错误条：文案与重试按钮同排 */
+.alert-body {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+/* 筛选行：刷新按钮靠右 */
+.filter-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 8px;
+}
+
+/* 表格内 */
+.row-title {
+  color: var(--el-color-primary, #1f4e79);
+  text-decoration: none;
+}
+
+.row-title:hover {
+  text-decoration: underline;
+}
+
+.tag-item {
+  margin-right: 4px;
+}
+
+.ops {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 2px;
+}
+
+/* 导出区 */
+.w-full {
+  width: 100%;
+}
+
+.export-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.export-result {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 </style>

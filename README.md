@@ -37,10 +37,13 @@
 | | Vue 3 SPA | 旧版 Jinja |
 |---|---|---|
 | 入口 | http://127.0.0.1:8765/app/ | http://127.0.0.1:8765/ |
-| 技术 | Vue 3 + Vite + vue-router（组合式 API，SFC） | 服务端渲染模板 + 原生 JS |
+| 技术 | Vue 3 + Vite + vue-router + Element Plus | 服务端渲染模板 + 原生 JS |
 | 状态 | 两版并存，互不影响 | 同左 |
 
 Vue 版是迁移中的新界面，**旧版保留为回退路径**——`/resumes`、`/analyze` 等原路由不受影响。
+
+**UI 组件库**：Element Plus（按需自动引入，主题色对齐项目设计令牌 `--c-brand #1f4e79`）。
+主题定制在 `frontend/src/styles/element-theme.css`；侧栏、任务抽屉、顶栏在 `frontend/src/components/`。
 
 前端改动后需要重新构建（产物在 `frontend/dist`，已被 .gitignore 忽略）：
 
@@ -156,9 +159,24 @@ app/
     pages.py         页面路由 + WebSocket
   templates/         Jinja2 页面
   static/            原生 CSS / JS（无构建步骤）
+frontend/
+  package.json        前端依赖与脚本（Vue 3 / Vite / Element Plus）
+  vite.config.js      构建配置：/app 前缀、Element Plus 按需自动引入、dev 代理
+  src/
+    main.js           入口：引入全局样式并挂载
+    App.vue           外壳：侧栏 + 顶栏 + 内容区 + 任务抽屉
+    api.js            api() 封装（JSON 信封 + 网络异常兜底）
+    router.js         路由表（/app 前缀，视图懒加载）
+    styles/
+      element-theme.css  Element Plus 主题定制（对齐项目设计令牌）
+      spa.css            布局原语（.spa-page/.spa-card/.spa-stat…）
+    components/       SideNav / TaskDrawer / ToastHost
+    stores/tasks.js   任务中心：WebSocket + 指数退避重连 + toast
+    views/            11 个页面视图
 tools/
   http_check.py      HTTP 层端到端校验
   pip_bootstrap.py   受限环境下的 pip 引导
+  spa_check.py       Vue SPA 层校验（产物可访问性 + 组件库产物）
 smoke.py             核心链路自检
 ```
 
