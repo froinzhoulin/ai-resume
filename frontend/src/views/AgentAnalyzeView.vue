@@ -294,7 +294,6 @@ onMounted(async () => {
               v-model="resumeId"
               class="w-full"
               placeholder="从我的简历里选一份"
-              filterable
               @change="onResumeChange"
             >
               <el-option

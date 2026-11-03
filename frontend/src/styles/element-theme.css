@@ -324,6 +324,26 @@
   color: var(--c-ink-faint, #8b96a3);
 }
 
+/* 下拉框的占位提示：filterable 模式下走的是内部 input，
+   Element Plus 默认样式在部分主题覆盖后会「看不见」（实测空白框），
+   这里显式给颜色，保证「请选择」类提示始终可见。 */
+.el-select__placeholder {
+  color: var(--c-ink-faint, #8b96a3) !important;
+  font-size: 13px;
+}
+
+.el-select__input::placeholder,
+.el-select__selected-item .el-select__placeholder {
+  color: var(--c-ink-faint, #8b96a3) !important;
+}
+
+.el-select__wrapper.is-filterable .el-select__input {
+  color: var(--c-ink, #16202b);
+  /* filterable 的 select 在没选中值时，内部 input 宽度会塌缩成 0，
+     连带 placeholder 一起看不见（实测空白框）。给个最小宽度兜住。 */
+  min-width: 80px;
+}
+
 .el-input__count,
 .el-textarea .el-input__count {
   color: var(--c-ink-faint, #8b96a3);
