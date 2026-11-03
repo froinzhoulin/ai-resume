@@ -160,63 +160,73 @@
 
 /* ---- 深色侧栏里的 el-menu 细节 ----
    注意：本文件是全局样式（非 scoped），不能用 :deep()，直接用类名即可。 */
-.side-menu .el-menu-item,
-.side-menu .el-sub-menu__title {
+.side-menu .el-sub-menu__title,
+.side-menu .el-menu-item {
   transition: background 0.18s ease, color 0.18s ease;
 }
 
-.side-menu .el-menu-item:hover,
-.side-menu .el-sub-menu__title:hover {
+.side-menu .el-sub-menu__title:hover,
+.side-menu .el-menu-item:hover {
   background: rgba(255, 255, 255, 0.08);
 }
 
-.side-menu .el-menu-item.is-active::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: 50%;
-  transform: translateY(-50%);
-  width: 3px;
-  height: 16px;
-  border-radius: 0 3px 3px 0;
-  background: #7cc0ff;
+/* 子菜单（手风琴展开区）跟随深色侧栏：Element Plus 的 el-menu--inline
+ * 默认用 --el-menu-bg-color（白色），不处理会出现白底浅字的空白块。 */
+.side-menu .el-menu--inline {
+  background: transparent;
 }
 
-/* 折叠态：图标居中 */
-.side.is-collapsed .side-menu .el-menu-item {
-  margin: 3px 8px;
+.side-menu .el-menu--inline .el-menu-item {
+  background: transparent;
+}
+
+.side-menu .el-menu--inline .el-menu-item:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.side-menu .el-menu--inline .el-menu-item.is-active {
+  background: rgba(255, 255, 255, 0.16);
+  color: #fff;
+}
+
+/* 折叠态：只留图标，内容居中（el-sub-menu 由 Element Plus 自动变成浮层菜单） */
+.side.is-collapsed .side-menu {
+  width: 100%;
+}
+
+.side.is-collapsed .side-menu .el-menu-item,
+.side.is-collapsed .side-menu .el-sub-menu__title {
   padding: 0 !important;
+  margin: 3px 8px;
   justify-content: center;
-  height: 44px;
 }
 
-/* 关键修复：el-menu-item-group 在 collapse 模式下不会自动隐藏标题
- * （Element Plus 只对 el-sub-menu 自动处理），会竖排挤在 64px 宽度里。
- * 折叠时必须把分组标题藏掉，否则整个菜单被撑破。 */
-.side.is-collapsed .side-menu .el-menu-item-group__title {
+/* 折叠态隐藏文字与展开箭头（el-sub-menu__title 里额外还有 span/箭头） */
+.side.is-collapsed .side-menu .el-sub-menu__title > span,
+.side.is-collapsed .side-menu .el-sub-menu__icon-arrow,
+.side.is-collapsed .side-menu .el-menu-item > span {
   display: none !important;
 }
 
-/* 折叠态：分组之间留出呼吸感（用间距替代标题） */
-.side.is-collapsed .side-menu .el-menu-item-group + .el-menu-item-group {
-  margin-top: 10px;
+/* 折叠态下 Element Plus 的浮层子菜单跟随深色主题 */
+.side.is-collapsed .side-menu .el-menu--popup {
+  background: #1e4a72;
+  border-radius: 8px;
 }
 
-/* 折叠态：品牌区与底部按钮居中 */
-.side.is-collapsed .side-brand {
-  justify-content: center;
-  padding: 16px 0 14px;
+.side.is-collapsed .side-menu .el-menu--popup .el-menu-item {
+  color: #d7e3ee;
+  margin: 2px 4px;
 }
 
-.side.is-collapsed .side-foot {
-  padding: 8px 0;
+.side.is-collapsed .side-menu .el-menu--popup .el-menu-item.is-active {
+  background: rgba(255, 255, 255, 0.16);
+  color: #fff;
 }
 
-.side.is-collapsed .side-collapse {
-  justify-content: center;
-  margin: 0 8px;
-  width: calc(100% - 16px);
-  padding: 7px 0;
+/* 折叠态下隐藏底部快捷键提示 */
+.side.is-collapsed .side-hint {
+  display: none;
 }
 
 /* ---- 全局表单细节 ---- */

@@ -1,17 +1,19 @@
 <script setup>
-// 侧边导航：Element Plus el-menu + 图标，深色渐变侧栏。
-// 分组与旧版一致（总览/简历生成/优化分析/简历管理/岗位匹配/系统），
-// 当前分组自动展开，折叠状态记忆在 localStorage；快捷键 [ 折叠/展开。
+// 侧边导航：伸缩 + 点击展开式。
+// 设计：分组用 el-sub-menu 手风琴（点标题展开子项，同时只开一个），
+// 整体可折叠成图标条（顶部汉堡按钮或快捷键 [）；当前路由所在分组自动展开。
+// 用 el-sub-menu 而非 el-menu-item-group：前者在 collapse 模式下由 Element Plus
+// 原生支持浮层菜单，后者不会自动隐藏标题（曾把 64px 侧栏撑破）。
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 
 import {
   Aim,
-  DArrowLeft,
-  DArrowRight,
   DataAnalysis,
   Document,
   Files,
+  Fold,
+  Expand,
   FolderOpened,
   HomeFilled,
   Setting,
@@ -68,15 +70,22 @@ const GROUPS = [
 ]
 
 const collapsed = ref(false)
-const activeGroup = ref('overview')
 
 const activeMenu = computed(() => route.path)
 
-const openedGroups = computed(() => {
-  const path = route.path
-  const hit = GROUPS.find((g) => g.items.some((i) => i.to === path))
-  return [hit ? hit.key : 'overview']
+// 当前路由所在分组（用于自动展开该分组）
+const activeGroupKey = computed(() => {
+  const hit = GROUPS.find((g) => g.items.some((i) => i.to === route.path))
+  if (hit) return hit.key
+  if (route.path.startsWith('/resumes')) return 'resume'
+  if (route.path.startsWith('/applications')) return 'manage'
+  return 'overview'
 })
+
+// 手风琴：同一时间只展开一个分组（unique-opened）。
+// el-menu 没有受控 openeds 的 v-model，用 default-openeds 初始展开当前分组；
+// 路由切换后由 Element Plus 自动把 active 项所在分组展开。
+const defaultOpeneds = computed(() => [activeGroupKey.value])
 
 function toggleCollapse() {
   collapsed.value = !collapsed.value
@@ -87,8 +96,8 @@ function onKey(e) {
   if (e.key === '[') toggleCollapse()
 }
 
-// 折叠状态：优先 ?nav=collapsed|expanded（便于分享与调试），否则读 localStorage。
-// 注意：初始导航完成前 route.query 还是空对象，所以用 watch + immediate 而不是只在 onMounted 里读。
+// 折叠状态：?nav=collapsed|expanded 优先（便于分享/调试），否则读 localStorage。
+// 用 watch + immediate 而不是只在 onMounted 读：初始导航完成前 route.query 是空对象。
 function applyNavQuery() {
   const forced = String(route.query.nav || '')
   if (forced === 'collapsed') collapsed.value = true
@@ -105,58 +114,60 @@ watch(
   { immediate: true },
 )
 
-onMounted(() => {
-  window.addEventListener('keydown', onKey)
-})
-
+onMounted(() => window.addEventListener('keydown', onKey))
 onUnmounted(() => window.removeEventListener('keydown', onKey))
 </script>
 
 <template>
   <aside class="side" :class="{ 'is-collapsed': collapsed }">
-    <!-- 品牌区 -->
+    <!-- 品牌区 + 汉堡按钮 -->
     <div class="side-brand">
       <div class="side-logo" aria-hidden="true">
-        <el-icon :size="20"><DataAnalysis /></el-icon>
+        <el-icon :size="19"><DataAnalysis /></el-icon>
       </div>
       <div v-show="!collapsed" class="side-brand-text">
         <div class="side-title">AI 求职工作台</div>
         <div class="side-sub">本地优先 · 不上云</div>
       </div>
+      <button
+        class="side-hamburger"
+        type="button"
+        :title="collapsed ? '展开导航 [ ]' : '收起导航 [ ]'"
+        @click="toggleCollapse"
+      >
+        <el-icon :size="15">
+          <component :is="collapsed ? Expand : Fold" />
+        </el-icon>
+      </button>
     </div>
 
-    <!-- 导航菜单 -->
+    <!-- 导航菜单（手风琴） -->
     <el-scrollbar class="side-scroll">
       <el-menu
         :default-active="activeMenu"
+        :default-openeds="defaultOpeneds"
         :collapse="collapsed"
         :collapse-transition="false"
+        :unique-opened="true"
         class="side-menu"
         router
       >
-        <el-menu-item index="/">
-          <el-icon><HomeFilled /></el-icon>
-          <template #title>工作台总览</template>
-        </el-menu-item>
-
-        <el-menu-item-group v-for="g in GROUPS.slice(1)" :key="g.key" :title="g.label">
+        <el-sub-menu v-for="g in GROUPS" :key="g.key" :index="g.key">
+          <template #title>
+            <el-icon><component :is="g.icon" /></el-icon>
+            <span>{{ g.label }}</span>
+          </template>
           <el-menu-item v-for="item in g.items" :key="item.to" :index="item.to">
             <el-icon><component :is="item.icon" /></el-icon>
             <template #title>{{ item.label }}</template>
           </el-menu-item>
-        </el-menu-item-group>
+        </el-sub-menu>
       </el-menu>
     </el-scrollbar>
 
-    <!-- 底部：折叠按钮 + 快捷键提示 -->
+    <!-- 底部提示 -->
     <div class="side-foot">
-      <button class="side-collapse" type="button" :title="collapsed ? '展开导航 [ ]' : '收起导航 [ ]'" @click="toggleCollapse">
-        <el-icon :size="16">
-          <component :is="collapsed ? DArrowRight : DArrowLeft" />
-        </el-icon>
-        <span v-show="!collapsed" class="side-foot-text">收起导航</span>
-        <kbd v-show="!collapsed" class="side-kbd">[</kbd>
-      </button>
+      <span v-show="!collapsed" class="side-hint">按 <kbd>[</kbd> 可折叠</span>
     </div>
   </aside>
 </template>
@@ -185,9 +196,9 @@ onUnmounted(() => window.removeEventListener('keydown', onKey))
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 16px 14px 14px;
+  padding: 14px 12px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-  min-height: 62px;
+  min-height: 58px;
 }
 
 .side-logo {
@@ -203,6 +214,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKey))
 
 .side-brand-text {
   min-width: 0;
+  flex: 1;
 }
 
 .side-title {
@@ -219,6 +231,30 @@ onUnmounted(() => window.removeEventListener('keydown', onKey))
   margin-top: 1px;
 }
 
+/* 汉堡按钮：点击伸缩 */
+.side-hamburger {
+  flex: 0 0 auto;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  border: none;
+  background: rgba(255, 255, 255, 0.1);
+  color: #d7e3ee;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: background 0.18s;
+}
+
+.side-hamburger:hover {
+  background: rgba(255, 255, 255, 0.22);
+  color: #fff;
+}
+
+.side.is-collapsed .side-hamburger {
+  margin-left: auto;
+}
+
 /* 菜单 */
 .side-scroll {
   flex: 1;
@@ -231,71 +267,102 @@ onUnmounted(() => window.removeEventListener('keydown', onKey))
   --el-menu-text-color: #d7e3ee;
   --el-menu-hover-bg-color: rgba(255, 255, 255, 0.08);
   --el-menu-active-color: #ffffff;
-  --el-menu-item-height: 40px;
-  --el-menu-sub-item-height: 38px;
+  --el-menu-item-height: 38px;
+  --el-menu-sub-item-height: 36px;
 }
 
-.side-menu :deep(.el-menu-item),
-.side-menu :deep(.el-sub-menu__title) {
+.side-menu :deep(.el-sub-menu__title),
+.side-menu :deep(.el-menu-item) {
   font-size: 13px;
-  margin: 2px 8px;
+  margin: 1px 8px;
   border-radius: 8px;
+}
+
+/* 分组标题：左侧图标 + 文字 + 右侧箭头 */
+.side-menu :deep(.el-sub-menu__title) {
+  color: #d7e3ee;
+  font-weight: 550;
+}
+
+.side-menu :deep(.el-sub-menu__icon-arrow) {
+  color: #8fabca;
+  font-size: 12px;
+}
+
+.side-menu :deep(.el-sub-menu.is-opened > .el-sub-menu__title) {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.07);
 }
 
 .side-menu :deep(.el-menu-item.is-active) {
   background: rgba(255, 255, 255, 0.16);
   font-weight: 600;
   box-shadow: inset 2px 0 0 #7cc0ff;
-}
-
-.side-menu :deep(.el-menu-item-group__title) {
-  font-size: 11px;
-  letter-spacing: 0.04em;
-  color: #8fabca;
-  padding: 12px 16px 4px;
+  color: #fff;
 }
 
 .side-menu :deep(.el-icon) {
   font-size: 16px;
 }
 
+/* 子菜单缩进层次 */
+.side-menu :deep(.el-sub-menu .el-menu-item) {
+  font-size: 12.5px;
+  color: #b9cde0;
+}
+
+.side-menu :deep(.el-sub-menu .el-menu-item.is-active) {
+  color: #fff;
+}
+
 /* 底部 */
 .side-foot {
-  padding: 8px;
+  padding: 10px 14px;
   border-top: 1px solid rgba(255, 255, 255, 0.08);
-}
-
-.side-collapse {
-  width: 100%;
+  min-height: 42px;
   display: flex;
   align-items: center;
-  gap: 8px;
-  background: rgba(255, 255, 255, 0.08);
-  border: none;
-  color: #d7e3ee;
-  border-radius: 8px;
-  padding: 7px 10px;
-  cursor: pointer;
-  font-size: 12px;
-  font-family: inherit;
-  transition: background 0.18s;
 }
 
-.side-collapse:hover {
-  background: rgba(255, 255, 255, 0.16);
+.side-hint {
+  font-size: 11px;
+  color: #8fabca;
 }
 
-.side-foot-text {
-  flex: 1;
-  text-align: left;
-}
-
-.side-kbd {
+.side-hint kbd {
   background: rgba(0, 0, 0, 0.24);
   border-radius: 4px;
-  padding: 1px 5px;
+  padding: 0 5px;
   font-family: var(--font-mono, Consolas, monospace);
-  font-size: 11px;
+  font-size: 10.5px;
   color: #a9c3dc;
+}
+
+.side.is-collapsed .side-foot {
+  justify-content: center;
+  padding: 10px 0;
+  min-height: 34px;
+}
+
+/* 折叠态品牌区：64px 放不下 32px logo + 26px 按钮 + 内边距，
+ * 紧凑排列，避免互相挤压/裁切 */
+.side.is-collapsed .side-brand {
+  padding: 14px 2px;
+  gap: 3px;
+  justify-content: center;
+}
+
+.side.is-collapsed .side-logo {
+  width: 26px;
+  height: 26px;
+  flex: 0 0 26px;
+  border-radius: 7px;
+}
+
+.side.is-collapsed .side-hamburger {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  margin-left: 0;
 }
 </style>
