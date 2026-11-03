@@ -102,7 +102,10 @@ def main() -> int:
         check(f"GET {path}", ok, detail)
 
     section("旧版界面并存（回退路径）")
-    for path in ("/", "/resumes", "/analyze", "/board", "/settings"):
+    # / 已切到 Vue 版（307 → /app/），旧版首页移到 /legacy
+    st, body = fetch("/")
+    check("GET / 跳转到 Vue 版", st in (301, 302, 307, 308) or 'id="app"' in body, f"HTTP {st}")
+    for path in ("/legacy", "/resumes", "/analyze", "/board", "/settings"):
         st, body = fetch(path)
         check(f"GET {path} 仍可用", st == 200 and len(body) > 500, f"HTTP {st} / {len(body)} bytes")
 

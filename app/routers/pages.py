@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
 from .. import config, db, tasks
@@ -76,7 +76,18 @@ def spa(rest: str = "") -> Any:
     return FileResponse(index)
 
 
-@pages.get("/", response_class=HTMLResponse)
+@pages.get("/")
+def root_redirect() -> Any:
+    """站点首页直接进 Vue 版。
+
+    旧版 Jinja2 页面缺「AI 简历分析 / AI 智能体分析」等新入口，
+    继续把 / 指向旧版会让用户以为功能没生效（真实踩过这个坑）。
+    旧版仍可从 /legacy 访问，便于对比与回退。
+    """
+    return RedirectResponse("/app/", status_code=307)
+
+
+@pages.get("/legacy", response_class=HTMLResponse)
 def dashboard(request: Request) -> HTMLResponse:
     resumes = repository.list_resumes(limit=6)
     board_data = repository.board()

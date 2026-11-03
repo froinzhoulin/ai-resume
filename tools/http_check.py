@@ -105,8 +105,19 @@ def main() -> int:
     status, health, _ = request("/api/health")
     check("GET /api/health", status == 200 and health.get("ok"), json.dumps(health.get("data", {}).get("fonts", {}), ensure_ascii=False))
 
+    # / 已切到 Vue 版（307 跳到 /app/），旧版首页在 /legacy
+    status_root, root_body, _ = request("/")
+    root_body = root_body if isinstance(root_body, str) else ""
+    check(
+        "GET / 跳转到 Vue 版",
+        status_root in (301, 302, 307, 308) or 'id="app"' in root_body,
+        f"HTTP {status_root}",
+    )
+    status, home, _ = request("/legacy")
+    home = home if isinstance(home, str) else ""
+    check("GET /legacy 旧版首页可用", status == 200 and len(home) > 500, f"{len(home)} bytes")
+
     pages = [
-        ("/", "工作台"),
         ("/resumes", "简历库"),
         ("/resumes/new", "新建简历"),
         ("/import", "导入"),
@@ -326,7 +337,8 @@ def main() -> int:
     section("界面：可展开导航列与设计令牌")
     import re as _re
 
-    status, home, _ = request("/")
+    # / 已跳到 Vue 版，旧版页面的检查从 /legacy 取
+    status, home, _ = request("/legacy")
     home = home if isinstance(home, str) else ""
     groups = len(_re.findall(r'class="nav-group"', home))
     children = sum(
