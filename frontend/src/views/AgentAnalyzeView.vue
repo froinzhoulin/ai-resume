@@ -25,13 +25,19 @@ const llmConfigured = ref(true)
 const running = ref(false)
 const error = ref('')
 
-// 上传方式：pdf / text
-const sourceMode = ref('pdf')
+// 上传方式：pdf / text / library（从我的简历选）
+const sourceMode = ref('library')
 const pastedText = ref('')
 const titleInput = ref('')
 const saveAsResume = ref(true)
 const fileList = ref([])
 const uploadRef = ref(null)
+
+// 从简历库选择
+const resumes = ref([])
+const resumeId = ref('')
+const versions = ref([])
+const versionId = ref('')
 
 // 点评结果
 const review = ref(null)
@@ -81,7 +87,7 @@ function clearFile() {
   uploadRef.value && uploadRef.value.clearFiles()
 }
 
-// 上传 PDF 或粘贴文本 → 点评
+// 上传 PDF / 粘贴文本 / 选已有简历 → 点评
 async function startReview() {
   error.value = ''
   const hasFile = fileList.value.length > 0
@@ -91,6 +97,10 @@ async function startReview() {
   }
   if (sourceMode.value === 'text' && !pastedText.value.trim()) {
     toast('请粘贴简历文本', 'err')
+    return
+  }
+  if (sourceMode.value === 'library' && !resumeId.value) {
+    toast('请先选择一份我的简历', 'err')
     return
   }
 
@@ -103,6 +113,12 @@ async function startReview() {
     form.append('use_llm', String(llmConfigured.value))
     form.append('save', String(saveAsResume.value))
     res = await api('/api/agent/review/upload', { method: 'POST', body: form, timeout: 180000 })
+  } else if (sourceMode.value === 'library') {
+    // 直接用库里已有的简历：可指定版本快照，点评结果也能直接对应到这份简历去改
+    const body = { use_llm: llmConfigured.value, open_session: true }
+    if (versionId.value) body.version_id = Number(versionId.value)
+    else body.resume_id = Number(resumeId.value)
+    res = await api('/api/agent/review', { method: 'POST', timeout: 180000, body })
   } else {
     res = await api('/api/agent/review', {
       method: 'POST',
@@ -127,6 +143,20 @@ async function startReview() {
   messages.value = []
   toolCalls.value = []
   toast(res.data.source === 'llm' ? 'AI 点评完成' : '点评完成（规则引擎）', 'ok')
+}
+
+// ---- 从简历库选择 ----
+async function loadResumes() {
+  const res = await api('/api/resumes?limit=200')
+  if (res.ok) resumes.value = Array.isArray(res.data) ? res.data : []
+}
+
+async function onResumeChange() {
+  versionId.value = ''
+  versions.value = []
+  if (!resumeId.value) return
+  const res = await api('/api/resumes/' + resumeId.value + '/versions')
+  if (res.ok) versions.value = Array.isArray(res.data) ? res.data : []
 }
 
 async function sendChat() {
@@ -193,7 +223,9 @@ function toolLabel(t) {
   return TOOL_LABELS[t.name] || t.name
 }
 
-onMounted(loadStatus)
+onMounted(async () => {
+  await Promise.all([loadStatus(), loadResumes()])
+})
 </script>
 
 <template>
@@ -232,9 +264,52 @@ onMounted(loadStatus)
         <div class="small muted">支持 PDF，也可以直接粘贴文本。解析后不会长期保存原始文件。</div>
       </div>
 
-      <el-segmented v-model="sourceMode" :options="[{ label: '上传 PDF', value: 'pdf' }, { label: '粘贴文本', value: 'text' }]" class="mt-3" />
+      <el-segmented
+        v-model="sourceMode"
+        :options="[
+          { label: '我的简历', value: 'library' },
+          { label: '上传 PDF', value: 'pdf' },
+          { label: '粘贴文本', value: 'text' },
+        ]"
+        class="mt-3"
+      />
 
-      <div v-if="sourceMode === 'pdf'" class="mt-3">
+      <!-- 从简历库选 -->
+      <div v-if="sourceMode === 'library'" class="mt-3">
+        <el-form label-position="top">
+          <el-form-item label="选择简历">
+            <el-select
+              v-model="resumeId"
+              class="w-full"
+              placeholder="从我的简历里选一份"
+              filterable
+              @change="onResumeChange"
+            >
+              <el-option
+                v-for="r in resumes"
+                :key="r.id"
+                :label="r.title + (r.owner_name ? ' · ' + r.owner_name : '')"
+                :value="String(r.id)"
+              />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="版本（可选，默认用当前内容）">
+            <el-select v-model="versionId" class="w-full" placeholder="当前简历内容" clearable>
+              <el-option
+                v-for="v in versions"
+                :key="v.id"
+                :label="v.name + (v.is_default ? '（默认）' : '')"
+                :value="String(v.id)"
+              />
+            </el-select>
+          </el-form-item>
+        </el-form>
+        <div class="small muted mt-1">
+          {{ resumes.length ? `共 ${resumes.length} 份简历可选` : '还没有简历，去「新建简历」或上传一份' }}
+        </div>
+      </div>
+
+      <div v-else-if="sourceMode === 'pdf'" class="mt-3">
         <el-upload
           ref="uploadRef"
           drag
@@ -263,8 +338,10 @@ onMounted(loadStatus)
       </div>
 
       <div class="upload-options mt-3">
-        <el-input v-model="titleInput" placeholder="简历名称（可选，留空自动用姓名）" class="title-input" />
-        <el-checkbox v-model="saveAsResume">同时存为我的简历</el-checkbox>
+        <template v-if="sourceMode !== 'library'">
+          <el-input v-model="titleInput" placeholder="简历名称（可选，留空自动用姓名）" class="title-input" />
+          <el-checkbox v-model="saveAsResume">同时存为我的简历</el-checkbox>
+        </template>
         <el-button type="primary" size="large" :loading="running" :icon="MagicStick" @click="startReview">
           {{ running ? '分析中…' : '开始 AI 点评' }}
         </el-button>
@@ -548,6 +625,10 @@ onMounted(loadStatus)
 
 .title-input {
   max-width: 280px;
+}
+
+.w-full {
+  width: 100%;
 }
 
 /* 点评结果 */

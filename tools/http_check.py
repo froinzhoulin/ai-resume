@@ -419,6 +419,25 @@ def main() -> int:
     ws_ok = check_websocket()
     check("WebSocket /ws 握手", ws_ok, "收到 snapshot 或 ping 帧")
 
+    section("AI 智能体分析")
+    # 选已有简历 → 点评 + 开会话（不配 LLM 时走规则版，仍应返回完整结构）
+    status, agent, _ = request(
+        "/api/agent/review",
+        "POST",
+        {"resume_id": new_id, "use_llm": False, "open_session": True},
+    )
+    adata = agent.get("data", {}) if isinstance(agent, dict) else {}
+    check("POST /api/agent/review（选已有简历）", status == 200 and agent.get("ok"), f"score={adata.get('score')}")
+    check("点评返回归属 resume_id", adata.get("resume_id") == new_id, str(adata.get("resume_id")))
+    check("点评创建了对话会话", bool(adata.get("session_id")), str(adata.get("session_id")))
+    check(
+        "点评包含问题与建议",
+        isinstance(adata.get("issues"), list) and isinstance(adata.get("suggestions"), list),
+        f"{len(adata.get('issues') or [])} 个问题 / {len(adata.get('suggestions') or [])} 条建议",
+    )
+    if adata.get("session_id"):
+        request(f"/api/ai/sessions/{adata['session_id']}", "DELETE")
+
     section("错误处理")
     status, _, _ = request("/api/resumes/999999")
     check("不存在资源返回 404", status == 404)

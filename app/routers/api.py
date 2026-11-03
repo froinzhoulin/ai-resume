@@ -506,6 +506,10 @@ async def agent_review_resume(req: AgentReviewRequest) -> Any:
         resume_id=int(resume_id) if resume_id else None,
         title=str(data.get("title") or ""),
     )
+    # 统一在顶层回传归属信息：前端「去编辑器」按钮靠它跳转，
+    # 只放在 result["resume"] 里会多一层解析。
+    result["resume_id"] = int(resume_id) if resume_id else None
+    result["version_id"] = int(version_id) if version_id else None
     return ok(result)
 
 
