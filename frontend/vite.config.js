@@ -11,7 +11,7 @@ export default defineConfig({
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url)),
       // 复用服务端渲染版的全部设计令牌与组件样式，保证两版 UI 视觉一致
-      '@css': fileURLToPath(new URL('../app/static/app.css', import.meta.url)),
+      '@css': fileURLToPath(new URL('../app/static', import.meta.url)),
     },
   },
   server: {

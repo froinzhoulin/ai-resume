@@ -32,6 +32,35 @@
 
 常用参数：`--port 8766`、`--host 0.0.0.0`、`--reload`、`--open`、`--no-seed`。
 
+## 两套前端：Vue SPA（/app）与旧版（Jinja）
+
+| | Vue 3 SPA | 旧版 Jinja |
+|---|---|---|
+| 入口 | http://127.0.0.1:8765/app/ | http://127.0.0.1:8765/ |
+| 技术 | Vue 3 + Vite + vue-router（组合式 API，SFC） | 服务端渲染模板 + 原生 JS |
+| 状态 | 两版并存，互不影响 | 同左 |
+
+Vue 版是迁移中的新界面，**旧版保留为回退路径**——`/resumes`、`/analyze` 等原路由不受影响。
+
+前端改动后需要重新构建（产物在 `frontend/dist`，已被 .gitignore 忽略）：
+
+```powershell
+cd frontend
+npm install          # 首次
+npm run build        # 产出 frontend/dist
+cd ..
+```
+
+开发模式（热更新，代理 /api 与 /ws 到本地服务）：
+
+```powershell
+cd frontend
+npm run dev          # http://127.0.0.1:5173/app/
+```
+
+> `npm install` 在受限环境下可能因临时目录不可写失败，把缓存指到工作区即可：
+> `npm install --cache ..\.work\npm-cache`
+
 ## 自检
 
 ```powershell
@@ -49,9 +78,12 @@
 
 # 4) 静态检查（pytest/ruff 属开发依赖：pip install -r requirements-dev.txt）
 .\.venv\Scripts\python.exe -m ruff check .
+
+# 5) SPA 层（需先 npm run build 并启动服务）：Vue 产物可访问性 + 路由回落 + 依赖端点
+.\.venv\Scripts\python.exe tools\spa_check.py
 ```
 
-当前结果：`pytest` 46 用例、`smoke.py` 92 项、`tools/http_check.py` 83 项、`tools/verify_fixes.py` 14 项全部通过，`ruff check` 0 告警。
+当前结果：`pytest` 46 用例、`smoke.py` 92 项、`tools/http_check.py` 83 项、`tools/verify_fixes.py` 14 项、`tools/spa_check.py` 23 项全部通过，`ruff check` 0 告警。
 
 ## 需求覆盖
 

@@ -1104,6 +1104,12 @@ def get_task(task_id: str) -> Any:
 # ---------------------------------------------------------------- 5.3 设置
 
 
+@api.get("/llm/status")
+def llm_status() -> dict[str, Any]:
+    """LLM 配置状态与最近调用记录（旧版由 Jinja 注入，SPA 需要自己取）。"""
+    return ok(llm.status())
+
+
 @api.get("/config")
 def get_config() -> dict[str, Any]:
     return ok(config.public_config())

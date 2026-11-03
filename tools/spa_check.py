@@ -1,0 +1,108 @@
+"""Vue SPA（/app 前缀）的 HTTP 层自检。
+
+与 tools/http_check.py 互补：那个脚本验旧版 Jinja 界面与全部 API，
+这个脚本验 Vue 构建产物的可访问性与关键路由回落。
+
+用法（需先启动服务）：
+    .\\.venv\\Scripts\\python.exe tools\\spa_check.py [base_url]
+"""
+from __future__ import annotations
+
+import json
+import re
+import sys
+import urllib.error
+import urllib.request
+
+BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8767"
+
+PASS: list[str] = []
+FAIL: list[str] = []
+
+
+def check(name: str, ok: bool, detail: str = "") -> bool:
+    (PASS if ok else FAIL).append(name)
+    print(f"  [{'OK' if ok else 'FAIL'}]   {name}" + (f" — {detail}" if detail else ""))
+    return ok
+
+
+def fetch(path: str) -> tuple[int, str]:
+    try:
+        with urllib.request.urlopen(BASE + path, timeout=20) as resp:
+            return resp.status, resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", "replace")
+    except Exception as exc:  # noqa: BLE001
+        return 0, str(exc)
+
+
+def section(title: str) -> None:
+    print(f"\n=== {title} ===")
+
+
+def main() -> int:
+    section("SPA 入口")
+    status, html = fetch("/app/")
+    check("GET /app/ 返回 200", status == 200, f"HTTP {status}")
+    check("含 Vue 挂载点 <div id=\"app\">", '<div id="app">' in html)
+    check("引用了构建后的 JS 产物", bool(re.search(r'/app/assets/[\w.-]+\.js', html)), html[:80])
+
+    section("history 模式路由回落")
+    for path in ("/app/resumes", "/app/analyze", "/app/board", "/app/settings", "/app/resumes/1"):
+        st, body = fetch(path)
+        check(f"GET {path} 回落 index.html", st == 200 and '<div id="app">' in body, f"HTTP {st}")
+
+    section("静态资源")
+    match = re.search(r'(/app/assets/[\w.-]+\.js)', html)
+    if match:
+        st, body = fetch(match.group(1))
+        check("主 JS 产物可下载", st == 200 and len(body) > 1000, f"{len(body)} bytes")
+        check("JS 含 Vue 运行时特征", "createApp" in body or "createRouter" in body or "__VUE" in body)
+    else:
+        check("能定位 JS 产物", False)
+
+    css = re.search(r'(/app/assets/[\w.-]+\.css)', html)
+    if css:
+        st, body = fetch(css.group(1))
+        check("主 CSS 产物可下载", st == 200 and len(body) > 500, f"{len(body)} bytes")
+    else:
+        check("能定位 CSS 产物", False)
+
+    section("SPA 依赖的后端端点")
+    for path, key in (
+        ("/api/health", "db"),
+        ("/api/stats", "counts"),
+        ("/api/resumes", None),
+        ("/api/templates", "templates"),
+        ("/api/llm/status", "configured"),
+        ("/api/jobs/adapters", "adapters"),
+        ("/api/applications/board", "columns"),
+    ):
+        st, body = fetch(path)
+        ok = st == 200
+        detail = f"HTTP {st}"
+        if ok and key:
+            try:
+                data = json.loads(body)
+                ok = key in (data.get("data") or {})
+                detail = f"HTTP {st} · 含 {key}"
+            except json.JSONDecodeError:
+                ok = False
+        check(f"GET {path}", ok, detail)
+
+    section("旧版界面并存（回退路径）")
+    for path in ("/", "/resumes", "/analyze", "/board", "/settings"):
+        st, body = fetch(path)
+        check(f"GET {path} 仍可用", st == 200 and len(body) > 500, f"HTTP {st} / {len(body)} bytes")
+
+    print(f"\n{'=' * 56}")
+    print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项")
+    if FAIL:
+        print("失败项：" + "、".join(FAIL))
+        return 1
+    print("SPA 层校验全部通过 ✅")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

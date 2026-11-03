@@ -1,0 +1,381 @@
+<script setup>
+// /settings：模块 5.3 LLM / 2.2 OCR / 渲染与投递参数 / 5.4 备份 + 运行环境。
+// settings.html 的 Vue 3 迁移。
+// api_key 脱敏语义：后端 GET /api/config 返回 llm.api_key 已打码 + llm.api_key_set 标记；
+// 留空则**不提交** api_key 字段（后端「脱敏值回传保留旧 key」的等价做法）。
+import { onMounted, reactive, ref } from 'vue'
+
+import { api } from '../api'
+import { toast } from '../stores/tasks'
+
+const config = ref(null)
+const llmStatus = ref(null)
+const health = ref(null)
+const templates = ref([])
+const backups = ref([])
+const exports = ref([])
+const backupResult = ref('')
+const llmState = ref('')
+const testing = ref(false)
+
+const llmForm = reactive({ base_url: '', model: '', api_key: '', temperature: 0.3, timeout: 60 })
+const ocrForm = reactive({ enabled: false, lang: 'chi_sim+eng', tesseract_cmd: '' })
+const renderForm = reactive({ default_template: 'cn_pro', page_size: 'A4', daily_limit: 10 })
+
+async function loadAll() {
+  const [cfg, llm, hl, tpl, bk, ex] = await Promise.all([
+    api('/api/config'),
+    api('/api/llm/status'),
+    api('/api/health'),
+    api('/api/templates'),
+    api('/api/backup'),
+    api('/api/exports'),
+  ])
+  if (cfg.ok && cfg.data) {
+    config.value = cfg.data
+    const llmCfg = cfg.data.llm || {}
+    llmForm.base_url = llmCfg.base_url || ''
+    llmForm.model = llmCfg.model || ''
+    llmForm.temperature = llmCfg.temperature ?? 0.3
+    llmForm.timeout = llmCfg.timeout ?? 60
+    llmForm.api_key = '' // 脱敏值不回填输入框
+    const ocr = cfg.data.ocr || {}
+    ocrForm.enabled = !!ocr.enabled
+    ocrForm.lang = ocr.lang || 'chi_sim+eng'
+    ocrForm.tesseract_cmd = ocr.tesseract_cmd || ''
+    const render = cfg.data.render || {}
+    renderForm.default_template = render.default_template || 'cn_pro'
+    renderForm.page_size = render.page_size || 'A4'
+    renderForm.daily_limit = (cfg.data.delivery || {}).daily_limit ?? 10
+  } else {
+    toast(cfg.error || '配置加载失败', 'err')
+  }
+  if (llm.ok) {
+    llmStatus.value = llm.data
+    llmState.value = llm.data.configured ? '已配置（改写建议 / HR 追问 使用 LLM）' : '未配置（使用规则引擎）'
+  }
+  if (hl.ok) health.value = hl.data
+  if (tpl.ok) templates.value = (tpl.data && tpl.data.templates) || []
+  if (bk.ok) backups.value = Array.isArray(bk.data) ? bk.data : []
+  if (ex.ok) exports.value = Array.isArray(ex.data) ? ex.data : []
+}
+
+async function putConfig(patch, label) {
+  const res = await api('/api/config', { method: 'PUT', body: patch })
+  if (!res.ok) {
+    toast(res.error || (label || '设置') + '保存失败', 'err')
+    return false
+  }
+  toast((label || '设置') + '已保存', 'ok')
+  return true
+}
+
+async function saveLlm() {
+  const patch = {
+    llm: {
+      base_url: llmForm.base_url.trim(),
+      model: llmForm.model.trim(),
+      temperature: Number(llmForm.temperature),
+      timeout: Number(llmForm.timeout),
+    },
+  }
+  // 留空 = 不修改既有 key（后端 api_key 为空字符串时会保留旧值）
+  const key = llmForm.api_key.trim()
+  if (key) patch.llm.api_key = key
+  if (await putConfig(patch, 'LLM 设置')) {
+    llmForm.api_key = ''
+    loadAll()
+  }
+}
+
+async function testLlm() {
+  testing.value = true
+  llmState.value = '测试中…'
+  const res = await api('/api/config/test-llm', { method: 'POST' })
+  testing.value = false
+  if (res.ok) {
+    llmState.value = '可用，模型回复：' + res.data.reply
+    toast('LLM 连通', 'ok')
+  } else {
+    llmState.value = '不可用：' + res.error
+    toast(res.error, 'err')
+  }
+}
+
+async function saveOcr() {
+  if (
+    await putConfig(
+      {
+        ocr: {
+          enabled: !!ocrForm.enabled,
+          lang: ocrForm.lang.trim() || 'chi_sim+eng',
+          tesseract_cmd: ocrForm.tesseract_cmd.trim(),
+        },
+      },
+      'OCR 设置',
+    )
+  ) {
+    loadAll()
+  }
+}
+
+async function saveRender() {
+  if (
+    await putConfig(
+      {
+        render: { default_template: renderForm.default_template, page_size: renderForm.page_size },
+        delivery: { daily_limit: Number(renderForm.daily_limit) },
+      },
+      '渲染设置',
+    )
+  ) {
+    loadAll()
+  }
+}
+
+async function backup() {
+  backupResult.value = '正在备份…'
+  const res = await api('/api/backup', { method: 'POST' })
+  if (!res.ok) {
+    backupResult.value = ''
+    toast(res.error || '备份失败', 'err')
+    return
+  }
+  backupResult.value = res.data.filename
+  toast('已生成备份：' + res.data.filename, 'ok')
+  loadAll()
+}
+
+async function exportJson() {
+  const res = await api('/api/backup/export-json', { method: 'POST' })
+  if (!res.ok) {
+    toast(res.error || '导出失败', 'err')
+    return
+  }
+  backupResult.value = res.data.filename
+  toast('已导出：' + res.data.filename, 'ok')
+  loadAll()
+}
+
+async function cleanup() {
+  const res = await api('/api/maintenance/cleanup-exports?keep=200', { method: 'POST' })
+  if (!res.ok) {
+    toast(res.error || '清理失败', 'err')
+    return
+  }
+  toast('已清理 ' + res.data.removed + ' 个旧文件', 'ok')
+  loadAll()
+}
+
+function fmtTime(s) {
+  return String(s || '').replace('T', ' ').slice(0, 16)
+}
+
+function kb(size) {
+  return Math.round((size || 0) / 1024) + ' KB'
+}
+
+const COVERAGE_ROWS = [
+  ['1.1 结构化录入 / 1.2 多模板 PDF / 1.3 JD 裁剪 / 1.4 Word / 1.5 中英双语', 'ok', '已实现', ''],
+  ['1.6 PDF 反向解析', 'warn', '部分实现', '文本层可解析，扫描件需 OCR，复杂排版会丢失结构（已提供手动修正入口）'],
+  ['2.1 文本提取 / 2.3 覆盖率 / 2.4 语义相似度 / 2.5 量化 / 2.6 空泛词 / 2.7 HR 追问 / 2.9 改写建议', 'ok', '已实现', ''],
+  ['2.2 扫描件 OCR', 'warn', '部分实现', '需本机 tesseract，准确率受图像质量限制'],
+  ['2.8 ATS 兼容性检测', 'warn', '启发式', '基于 PDF 版面结构（分栏/表格/字体/页眉页脚）做有限判断'],
+  ['2.10 行业定制评分模型', 'ghost', '待做', ''],
+  ['3.1 多版本 / 3.2 版本-投递关联 / 3.3 看板 / 3.4 时间线 / 3.5 全文检索', 'ok', '已实现', ''],
+  ['3.6 多端同步', 'ghost', '待做（本地优先不做）', ''],
+  ['4.1 岗位抓取', 'ghost', '待做', '依赖平台、反爬强；当前支持手动粘贴与批量导入'],
+  ['4.2 去重归一化 / 4.3 匹配打分排序 / 4.4 适配器架构', 'ok', '已实现', ''],
+  ['4.5–4.8 半自动投递 / Cookie / 验证码 / 邮件兜底', 'ghost', '待做（第二阶段）', ''],
+  ['4.9 全自动投递', 'danger', '主动不做', '封号与合规风险'],
+  ['5.1 SQLite / 5.2 任务队列+WebSocket / 5.3 LLM / 5.4 备份', 'ok', '已实现', ''],
+  ['5.5 认证 / 5.6 多租户', 'ghost', '待做（超出范围）', ''],
+]
+
+onMounted(loadAll)
+</script>
+
+<template>
+  <div class="spa-page">
+    <div class="spa-page-head">
+      <div>
+        <div class="spa-page-title">设置</div>
+        <div class="small muted">模块 5.3 / 5.4 与运行环境信息 · 所有数据保存在 data/ 目录，不上云</div>
+      </div>
+    </div>
+
+    <div class="spa-card">
+      <h2>LLM 接入（5.3）</h2>
+      <p class="hint">
+        支持任意 OpenAI 兼容接口（OpenAI / DeepSeek / 通义 / 本地 Ollama、vLLM 等）。留空则全部功能走内置规则引擎，依旧可用。
+      </p>
+      <div class="grid c2">
+        <div><label>Base URL</label><input v-model="llmForm.base_url" type="text" placeholder="https://api.openai.com/v1" /></div>
+        <div><label>Model</label><input v-model="llmForm.model" type="text" placeholder="gpt-4o-mini / deepseek-chat" /></div>
+        <div>
+          <label>
+            API Key
+            <span v-if="config && config.llm && config.llm.api_key_set" class="small muted">（已配置：{{ config.llm.api_key }}）</span>
+          </label>
+          <input v-model="llmForm.api_key" type="text" placeholder="留空表示不修改" />
+        </div>
+        <div><label>Temperature</label><input v-model="llmForm.temperature" type="number" step="0.1" min="0" max="2" /></div>
+        <div><label>超时（秒）</label><input v-model="llmForm.timeout" type="number" min="5" max="300" /></div>
+      </div>
+      <div class="row mt-1">
+        <button class="btn primary" type="button" @click="saveLlm">保存</button>
+        <button class="btn" type="button" :disabled="testing" @click="testLlm">{{ testing ? '测试中…' : '测试连通性' }}</button>
+        <span class="small muted">当前状态：{{ llmState }}</span>
+      </div>
+      <details v-if="llmStatus && llmStatus.recent && llmStatus.recent.length" class="mt-1">
+        <summary>最近调用记录</summary>
+        <table>
+          <thead><tr><th>场景</th><th>模型</th><th>结果</th><th>耗时</th><th>时间</th></tr></thead>
+          <tbody>
+            <tr v-for="(c, i) in llmStatus.recent" :key="i">
+              <td>{{ c.scene }}</td>
+              <td class="small">{{ c.model }}</td>
+              <td>
+                <span v-if="c.ok" class="badge ok">成功</span>
+                <span v-else class="badge danger" :title="c.error">失败</span>
+              </td>
+              <td class="small">{{ c.duration_ms }} ms</td>
+              <td class="small muted">{{ fmtTime(c.created_at) }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </details>
+    </div>
+
+    <div class="spa-card">
+      <h2>OCR 兜底（2.2）</h2>
+      <p class="hint">
+        扫描件 PDF 无文本层时使用。需要本机安装 <span class="mono">tesseract</span>，并执行
+        <span class="mono">.\.venv\Scripts\python.exe tools\pip_bootstrap.py install pytesseract pillow</span>。
+      </p>
+      <div class="grid c2">
+        <div>
+          <label>启用 OCR</label>
+          <select v-model="ocrForm.enabled">
+            <option :value="false">关闭（推荐：文本型 PDF 无需 OCR）</option>
+            <option :value="true">开启</option>
+          </select>
+        </div>
+        <div><label>语言包</label><input v-model="ocrForm.lang" type="text" placeholder="chi_sim+eng" /></div>
+        <div><label>tesseract 路径（可选）</label><input v-model="ocrForm.tesseract_cmd" type="text" placeholder="C:\Program Files\Tesseract-OCR\tesseract.exe" /></div>
+      </div>
+      <div class="row mt-1"><button class="btn primary" type="button" @click="saveOcr">保存 OCR 设置</button></div>
+    </div>
+
+    <div class="spa-card">
+      <h2>渲染与投递参数</h2>
+      <div class="grid c3">
+        <div>
+          <label>默认模板</label>
+          <select v-model="renderForm.default_template">
+            <option v-for="t in templates" :key="t.id" :value="t.id">{{ t.label }}</option>
+          </select>
+        </div>
+        <div>
+          <label>纸张</label>
+          <select v-model="renderForm.page_size">
+            <option value="A4">A4</option>
+            <option value="LETTER">Letter</option>
+          </select>
+        </div>
+        <div><label>每日投递上限（4.10 预留）</label><input v-model="renderForm.daily_limit" type="number" /></div>
+      </div>
+      <div class="row mt-1"><button class="btn primary" type="button" @click="saveRender">保存</button></div>
+    </div>
+
+    <div class="spa-card">
+      <h2>运行环境</h2>
+      <div class="kv">
+        <div class="k">渲染字体</div>
+        <div>
+          {{ health ? health.fonts.regular : '-' }} / {{ health ? health.fonts.bold : '-' }}
+          <div class="small muted">{{ health ? health.fonts.source : '' }}</div>
+        </div>
+        <div class="k">中文字体</div>
+        <div>
+          <span v-if="health && health.fonts.has_cjk" class="badge ok">已嵌入</span>
+          <span v-else class="badge warn">CID 字体</span>
+        </div>
+        <div class="k">数据目录</div>
+        <div class="mono small">data/</div>
+        <div class="k">全文检索</div>
+        <div>
+          <span v-if="health && health.fts5" class="badge ok">FTS5 可用</span>
+          <span v-else class="badge warn">退化为 LIKE</span>
+        </div>
+      </div>
+      <p class="hint mt-1">PDF 使用 ReportLab 直接生成矢量文本（可被 ATS 解析）；不生成图片型 PDF。</p>
+    </div>
+
+    <div class="spa-card">
+      <h2>数据备份（5.4）</h2>
+      <div class="row">
+        <button class="btn primary" type="button" @click="backup">立即备份（ZIP）</button>
+        <button class="btn" type="button" @click="exportJson">导出全部数据（JSON）</button>
+      </div>
+      <div v-if="backupResult" class="small mt-1">
+        已生成
+        <a :href="'/backups/' + backupResult" target="_blank" rel="noopener">{{ backupResult }}</a>
+      </div>
+      <table v-if="backups.length" class="mt-1">
+        <thead><tr><th>备份文件</th><th>大小</th><th>时间</th><th></th></tr></thead>
+        <tbody>
+          <tr v-for="b in backups" :key="b.filename">
+            <td class="small mono">{{ b.filename }}</td>
+            <td class="small">{{ kb(b.size) }}</td>
+            <td class="small muted">{{ fmtTime(b.created_at) }}</td>
+            <td><a class="btn small" :href="'/backups/' + b.filename" target="_blank" rel="noopener">下载</a></td>
+          </tr>
+        </tbody>
+      </table>
+      <p v-else class="hint mt-1">还没有备份。</p>
+    </div>
+
+    <div class="spa-card">
+      <h2>导出的文件</h2>
+      <table v-if="exports.length">
+        <thead><tr><th>文件</th><th>大小</th><th></th></tr></thead>
+        <tbody>
+          <tr v-for="f in exports" :key="f.filename || f.url">
+            <td class="small">{{ f.display_name }} <span class="badge ghost">{{ f.kind }}</span></td>
+            <td class="small">{{ kb(f.size) }}</td>
+            <td><a class="btn small" :href="f.url" target="_blank" rel="noopener">打开</a></td>
+          </tr>
+        </tbody>
+      </table>
+      <p v-else class="hint">还没有导出记录。</p>
+      <div class="row mt-1">
+        <button class="btn small" type="button" @click="cleanup">清理旧导出（保留最近 200 个）</button>
+      </div>
+    </div>
+
+    <div class="spa-card">
+      <h2>需求覆盖自检</h2>
+      <table class="small">
+        <thead><tr><th>需求</th><th>状态</th></tr></thead>
+        <tbody>
+          <tr v-for="row in COVERAGE_ROWS" :key="row[0]">
+            <td>{{ row[0] }}</td>
+            <td>
+              <span class="badge" :class="row[1]">{{ row[2] }}</span>
+              <div v-if="row[3]" class="muted">{{ row[3] }}</div>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+h2 {
+  font-size: 15px;
+  font-weight: 650;
+  margin: 0 0 10px;
+}
+</style>
