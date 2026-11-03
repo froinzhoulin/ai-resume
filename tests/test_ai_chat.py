@@ -124,6 +124,64 @@ def test_missing_session_raises():
         pass
 
 
+def test_system_prompt_baseline_uses_real_profile(monkeypatch):
+    """基线必须用真实简历结构计算。
+
+    回归：早先用 {"summary": resume_text} 这个假 profile 算基线，
+    所有要点都不存在 → 量化率恒为 0 → AI 误判「简历没有量化结果」，
+    会给用户提完全错误的优化建议。
+    """
+    from app.services import repository
+
+    p = empty_profile()
+    p["basics"]["name"] = "基线测试"
+    p["experiences"] = [
+        {
+            "company": "X",
+            "title": "后端",
+            "period": "2022-2024",
+            "bullets": ["主导分库分表改造，QPS 从 800 提升到 6000"],
+        }
+    ]
+    rid = repository.create_resume("基线测试简历", p, lang="zh")["id"]
+    s = ai_chat.create_session(
+        resume_id=rid,
+        jd_text="熟悉 Java 高并发",
+        job_title="后端",
+        profile=repository.get_resume(rid)["profile"],
+    )
+    prompt = ai_chat._system_prompt(ai_chat.get_session(s["id"]))
+
+    assert "规则基线" in prompt
+    # 量化率必须是真实的 100，而不是假 profile 算出的 0.0
+    import re
+
+    m = re.search(r"'quantification': ([\d.]+)", prompt)
+    assert m, f"基线里没有 quantification 字段：{prompt[-300:]}"
+    assert float(m.group(1)) == 100.0, "量化率算错了（用了假 profile）"
+    repository.delete_resume(rid)
+
+
+def test_session_profile_prefers_version():
+    """绑定版本时用版本快照算基线。"""
+    from app.services import repository
+
+    p = empty_profile()
+    p["basics"]["name"] = "版本优先"
+    rid = repository.create_resume("版本优先简历", p, lang="zh")["id"]
+    v = repository.create_version(rid, name="快照版", profile=p)
+    sess = {"id": "x", "resume_id": rid, "version_id": v["id"]}
+    prof = ai_chat._session_profile(sess)
+    assert prof is not None
+    assert prof["basics"]["name"] == "版本优先"
+    repository.delete_resume(rid)
+
+
+def test_session_profile_missing_returns_none():
+    """简历被删了要安全返回 None，不能抛异常。"""
+    assert ai_chat._session_profile({"id": "x", "resume_id": 999999, "version_id": None}) is None
+
+
 def test_tables_exist():
     """两个新表都应建好。"""
     names = {r["name"] for r in db.query("SELECT name FROM sqlite_master WHERE type='table'")}

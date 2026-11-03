@@ -131,6 +131,14 @@
   font-weight: 650;
 }
 
+/* AI 对话抽屉：内部用 flex 撑满，消息区滚动、输入区固定底部 */
+.ai-chat-drawer .el-drawer__body {
+  display: flex;
+  flex-direction: column;
+  padding: 16px 20px;
+  overflow: hidden;
+}
+
 .el-progress-bar__outer {
   background: var(--c-surface-3, #f2f5f8);
 }

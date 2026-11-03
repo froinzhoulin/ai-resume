@@ -270,7 +270,13 @@ def _system_prompt(session: dict[str, Any]) -> str:
     baseline = ""
     if resume_text and jd:
         try:
-            match = analysis.match_resume_to_jd({"summary": resume_text}, jd)
+            # 基线必须用真实结构算：早先传 {"summary": resume_text} 是假的 profile，
+            # 所有要点都不存在，量化率恒为 0，会让 AI 误判「简历没有量化结果」。
+            real_profile = _session_profile(session)
+            if real_profile is not None:
+                match = analysis.match_resume_to_jd(real_profile, jd)
+            else:
+                match = analysis.match_resume_to_jd(normalize_profile({"summary": resume_text}), jd)
             baseline = f"规则基线：匹配分 {match['score']}（{match['verdict']}），四维明细 {match['breakdown']}。"
         except Exception:  # noqa: BLE001 - 基线只是辅助信息，失败不影响对话
             baseline = ""
@@ -284,6 +290,25 @@ def _system_prompt(session: dict[str, Any]) -> str:
     if baseline:
         parts.append(baseline)
     return "\n\n".join(parts)
+
+
+def _session_profile(session: dict[str, Any]) -> dict[str, Any] | None:
+    """取会话绑定的真实简历结构（优先版本快照，其次简历本体）。
+
+    返回 None 表示取不到（简历被删了）——调用方应退回纯文本基线。
+    """
+    from . import repository
+
+    version_id = session.get("version_id")
+    resume_id = session.get("resume_id")
+    try:
+        if version_id:
+            return normalize_profile(repository.get_version(int(version_id))["profile"])
+        if resume_id:
+            return normalize_profile(repository.get_resume(int(resume_id))["profile"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return None
 
 
 def _history_messages(session: dict[str, Any], current: str) -> list[dict[str, str]]:

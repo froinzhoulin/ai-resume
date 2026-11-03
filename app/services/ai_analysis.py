@@ -245,8 +245,25 @@ def _call_llm(
         scene="ai_job_analysis",
         max_tokens=1800,
     )
+    # 少数模型会忽略 json_object 约束，直接返回数组或包了一层 {"result": {...}}。
+    # 这里做一次形态归一，能救回来就用，实在不行才降级到规则版。
+    if isinstance(data, list):
+        for item in data:
+            if isinstance(item, dict) and any(
+                k in item for k in ("summary", "strengths", "gaps", "priority_actions")
+            ):
+                return item
+        raise llm.LLMError("LLM 返回的是数组，不是分析报告对象")
+    if isinstance(data, dict) and not any(
+        k in data for k in ("summary", "strengths", "gaps", "priority_actions", "interview_questions")
+    ):
+        for value in data.values():
+            if isinstance(value, dict) and any(
+                k in value for k in ("summary", "strengths", "gaps", "priority_actions")
+            ):
+                return value
     if not isinstance(data, dict):
-        raise llm.LLMError("LLM 返回的不是 JSON 对象")
+        raise llm.LLMError(f"LLM 返回的不是 JSON 对象（实际是 {type(data).__name__}）")
     return data
 
 

@@ -10,6 +10,8 @@ import {
   ChatDotRound,
   CircleCheckFilled,
   CircleCloseFilled,
+  Close,
+  MagicStick,
   QuestionFilled,
   Refresh,
   RefreshRight,
@@ -48,6 +50,34 @@ const chatError = ref('')
 const chatScrollRef = ref(null)
 // 工具调用记录：{name, arguments, result, ok} —— 展示 AI 动手改了什么
 const toolCalls = ref([])
+// 抽屉对话框开关
+const chatOpen = ref(false)
+
+// 常用开场白：降低「不知道能问什么」的门槛
+const QUICK_PROMPTS = [
+  '帮我把量化不够的要点补上数字',
+  '让我的经历更贴合这个岗位的要求',
+  '把第一条经历的要点改得更有冲击力',
+  '我该优先改哪一条？',
+]
+
+// 是否已绑定简历（没绑定的话 AI 改不了任何东西）
+const chatBound = computed(() => !!(resumeId.value || versionId.value))
+
+async function openChat() {
+  chatOpen.value = true
+}
+
+// 抽屉打开时确保会话已就绪（懒创建，避免每次进页面都建会话）
+async function onChatOpen() {
+  if (!llmConfigured.value || !chatBound.value) return
+  await ensureChatSession()
+  scrollChatToBottom()
+}
+
+function useQuickPrompt(text) {
+  chatInput.value = text
+}
 
 // 新消息后滚到底部（等 DOM 更新完）
 function scrollChatToBottom() {
@@ -128,8 +158,8 @@ async function run() {
   }
   result.value = res.data
   toast(res.data.source === 'llm' ? 'AI 分析完成' : '分析完成（规则引擎）', 'ok')
-  // 报告出来后自动开启（或复用）对话会话，便于继续追问
-  await ensureChatSession()
+  // 报告出来后预热对话会话（用户点悬浮按钮时能立刻开聊）
+  if (llmConfigured.value && chatBound.value) await ensureChatSession()
 }
 
 // ---- 对话会话 ----
@@ -434,94 +464,136 @@ onMounted(async () => {
             </el-timeline>
           </el-card>
 
-          <!-- 对话智能体：会话内保留上下文 -->
-          <el-card class="block-card chat-card" shadow="never">
-            <template #header>
-              <div class="chat-head">
-                <div class="card-head">
-                  <span class="dot brand"></span>
-                  <span>与 AI 教练继续聊</span>
-                  <el-tag v-if="chatSessionId" size="small" type="info" effect="plain" class="ml-1">
-                    会话 {{ chatSessionId }}
-                  </el-tag>
-                </div>
-                <div class="chat-actions">
-                  <el-tooltip content="同一会话内保留上下文；换简历/岗位会自动新建会话" placement="top">
-                    <el-icon class="help-icon"><QuestionFilled /></el-icon>
-                  </el-tooltip>
-                  <el-button size="small" text :icon="RefreshRight" :disabled="sending" @click="resetChat">新会话</el-button>
-                </div>
-              </div>
-            </template>
-
-            <el-alert
-              v-if="!llmConfigured"
-              type="warning"
-              show-icon
-              :closable="false"
-              title="对话需要大模型：请在设置页接入后使用（报告已由规则引擎生成）"
-              class="mb-2"
-            />
-            <el-alert v-if="chatError" :title="chatError" type="error" show-icon :closable="false" class="mb-2" />
-
-            <div ref="chatScrollRef" class="chat-messages">
-              <div v-if="!chatMessages.length" class="chat-empty">
-                <el-icon :size="22"><ChatDotRound /></el-icon>
-                <div class="small muted">
-                  分析报告已就绪。可以继续追问，例如「第二条经历怎么改得更贴合这个岗位」「面试前 3 天我该准备什么」「帮我把第 1 条经历的第 2 个要点改得更量化」
-                </div>
-              </div>
-              <!-- 工具调用记录：AI 动手改简历的过程 -->
-              <div v-for="(t, i) in toolCalls" :key="'t' + i" class="tool-item" :class="{ failed: !t.ok }">
-                <el-icon class="tool-icon">
-                  <component :is="t.ok ? CircleCheckFilled : CircleCloseFilled" />
-                </el-icon>
-                <div class="tool-body">
-                  <div class="tool-title">
-                    {{ toolLabel(t) }}
-                    <el-tag size="small" :type="t.ok ? 'success' : 'danger'" effect="plain">
-                      {{ t.ok ? '已执行' : '失败' }}
-                    </el-tag>
-                  </div>
-                  <div v-if="t.result && (t.result.message || t.result.error)" class="small muted">
-                    {{ t.result.message || t.result.error }}
-                  </div>
-                  <div v-if="t.result && t.result.new && t.result.old" class="small tool-diff">
-                    <span class="old">{{ t.result.old }}</span>
-                    <span class="arrow">→</span>
-                    <span class="new">{{ t.result.new }}</span>
-                  </div>
-                </div>
-              </div>
-              <div v-for="(m, i) in chatMessages" :key="m.id || i" class="msg" :class="m.role">
-                <div class="bubble">{{ m.content }}</div>
-              </div>
-              <div v-if="sending" class="msg assistant">
-                <div class="bubble typing">思考中<span class="dots"><i></i><i></i><i></i></span></div>
-              </div>
-            </div>
-
-            <div class="chat-input">
-              <el-input
-                v-model="chatInput"
-                type="textarea"
-                :rows="2"
-                resize="none"
-                placeholder="继续追问…（Ctrl+Enter 发送）"
-                :disabled="!llmConfigured || sending"
-                @keydown.ctrl.enter="sendChat"
-              />
-              <el-button type="primary" :loading="sending" :disabled="!llmConfigured || !chatInput.trim()" @click="sendChat">
-                发送
-              </el-button>
-            </div>
-            <div class="small muted chat-tip">
-              上下文只在这个会话内有效；点「新会话」清空历史，重新从报告开始。
-            </div>
-          </el-card>
         </template>
       </el-col>
     </el-row>
+
+    <!-- 悬浮按钮：唤起 AI 简历修改助手 -->
+    <button class="ai-fab" type="button" title="AI 修改简历" @click="openChat">
+      <el-icon :size="20"><MagicStick /></el-icon>
+      <span class="fab-text">AI 修改简历</span>
+    </button>
+
+    <!-- 抽屉对话框：与 AI 教练对话，直接改简历 -->
+    <el-drawer
+      v-model="chatOpen"
+      :with-header="false"
+      size="520px"
+      class="ai-chat-drawer"
+      @open="onChatOpen"
+    >
+      <div class="drawer-head">
+        <div class="drawer-title">
+          <el-icon class="drawer-icon"><MagicStick /></el-icon>
+          <span>AI 修改简历</span>
+          <el-tag v-if="chatSessionId" size="small" type="info" effect="plain" class="ml-1">
+            会话 {{ chatSessionId }}
+          </el-tag>
+        </div>
+        <div class="drawer-actions">
+          <el-tooltip content="同一会话内保留上下文；换简历/岗位会自动新建会话" placement="bottom">
+            <el-icon class="help-icon"><QuestionFilled /></el-icon>
+          </el-tooltip>
+          <el-button size="small" text :icon="RefreshRight" :disabled="sending" @click="resetChat">新会话</el-button>
+          <el-button size="small" text :icon="Close" @click="chatOpen = false" />
+        </div>
+      </div>
+
+      <div class="drawer-body">
+        <el-alert
+          v-if="!llmConfigured"
+          type="warning"
+          show-icon
+          :closable="false"
+          title="对话需要大模型：请在设置页接入后使用"
+          class="mb-2"
+        />
+        <el-alert
+          v-else-if="!chatBound"
+          type="info"
+          show-icon
+          :closable="false"
+          title="请先在左侧选择简历与岗位，AI 才能针对性地帮你改"
+          class="mb-2"
+        />
+        <el-alert v-if="chatError" :title="chatError" type="error" show-icon :closable="false" class="mb-2" />
+
+        <div ref="chatScrollRef" class="chat-messages drawer-messages">
+          <div v-if="!chatMessages.length && !toolCalls.length" class="chat-empty">
+            <el-icon :size="26"><ChatDotRound /></el-icon>
+            <div class="empty-title">说说你想怎么改</div>
+            <div class="small muted">
+              AI 会先读懂你的简历和这个岗位，再直接改成可用的文字。试试：
+            </div>
+            <div class="quick-prompts">
+              <button
+                v-for="(q, i) in QUICK_PROMPTS"
+                :key="i"
+                type="button"
+                class="quick-prompt"
+                :disabled="sending || !llmConfigured || !chatBound"
+                @click="useQuickPrompt(q)"
+              >
+                {{ q }}
+              </button>
+            </div>
+          </div>
+
+          <!-- 工具调用记录：AI 动手改简历的过程 -->
+          <div v-for="(t, i) in toolCalls" :key="'t' + i" class="tool-item" :class="{ failed: !t.ok }">
+            <el-icon class="tool-icon">
+              <component :is="t.ok ? CircleCheckFilled : CircleCloseFilled" />
+            </el-icon>
+            <div class="tool-body">
+              <div class="tool-title">
+                {{ toolLabel(t) }}
+                <el-tag size="small" :type="t.ok ? 'success' : 'danger'" effect="plain">
+                  {{ t.ok ? '已执行' : '失败' }}
+                </el-tag>
+              </div>
+              <div v-if="t.result && (t.result.message || t.result.error)" class="small muted">
+                {{ t.result.message || t.result.error }}
+              </div>
+              <div v-if="t.result && t.result.new && t.result.old" class="small tool-diff">
+                <span class="old">{{ t.result.old }}</span>
+                <span class="arrow">↓</span>
+                <span class="new">{{ t.result.new }}</span>
+              </div>
+            </div>
+          </div>
+
+          <div v-for="(m, i) in chatMessages" :key="m.id || i" class="msg" :class="m.role">
+            <div class="bubble">{{ m.content }}</div>
+          </div>
+          <div v-if="sending" class="msg assistant">
+            <div class="bubble typing">思考中<span class="dots"><i></i><i></i><i></i></span></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="drawer-foot">
+        <el-input
+          v-model="chatInput"
+          type="textarea"
+          :rows="3"
+          resize="none"
+          placeholder="想让 AI 怎么改？例如「把第一条要点改得更量化」（Ctrl+Enter 发送）"
+          :disabled="!llmConfigured || !chatBound || sending"
+          @keydown.ctrl.enter="sendChat"
+        />
+        <div class="foot-actions">
+          <span class="small muted">AI 会直接写入简历，改动都可在时间线查看</span>
+          <el-button
+            type="primary"
+            :loading="sending"
+            :disabled="!llmConfigured || !chatBound || !chatInput.trim()"
+            @click="sendChat"
+          >
+            发送
+          </el-button>
+        </div>
+      </div>
+    </el-drawer>
   </div>
 </template>
 
@@ -677,9 +749,132 @@ onMounted(async () => {
   margin-top: 4px;
 }
 
-/* ---- 对话智能体 ---- */
-.chat-card {
-  overflow: hidden;
+/* ---- 悬浮按钮 ---- */
+.ai-fab {
+  position: fixed;
+  right: 26px;
+  bottom: 26px;
+  z-index: 2000;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 18px;
+  border: none;
+  border-radius: 999px;
+  background: linear-gradient(135deg, #1f4e79, #3d7cb0);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 6px 20px rgba(31, 78, 121, 0.35);
+  transition: transform 0.16s ease, box-shadow 0.16s ease;
+}
+
+.ai-fab:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 10px 26px rgba(31, 78, 121, 0.45);
+}
+
+.ai-fab:active {
+  transform: translateY(0);
+}
+
+.fab-text {
+  white-space: nowrap;
+}
+
+/* ---- 抽屉 ---- */
+.drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--c-line-soft, #e8edf2);
+  flex: none;
+}
+
+.drawer-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 650;
+  font-size: 15px;
+}
+
+.drawer-icon {
+  color: var(--c-brand, #1f4e79);
+}
+
+.drawer-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.drawer-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 12px 0;
+}
+
+.drawer-messages {
+  flex: 1;
+  max-height: none;
+  overflow-y: auto;
+}
+
+.drawer-foot {
+  flex: none;
+  padding-top: 10px;
+  border-top: 1px solid var(--c-line-soft, #e8edf2);
+}
+
+.foot-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.empty-title {
+  font-weight: 650;
+  font-size: 14px;
+  color: var(--c-ink, #16202b);
+}
+
+.quick-prompts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  margin-top: 6px;
+}
+
+.quick-prompt {
+  width: 100%;
+  text-align: left;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--c-line, #dde3ea);
+  background: #fff;
+  font-size: 12.5px;
+  color: var(--c-ink-2, #3d4a58);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.quick-prompt:hover:not(:disabled) {
+  border-color: var(--c-brand, #1f4e79);
+  background: var(--c-surface-2, #f7f9fc);
+}
+
+.quick-prompt:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .chat-head {
