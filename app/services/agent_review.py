@@ -48,6 +48,8 @@ REVIEW_PROMPT = """请点评这份简历，输出 JSON（不要 markdown 代码�
 
 约束：strengths 2-4 条、issues 3-6 条、suggestions 2-4 条。
 
+{extra}
+
 简历内容：
 {resume}
 """
@@ -139,14 +141,26 @@ def _rule_review(profile: dict[str, Any], meta: dict[str, Any]) -> dict[str, Any
 # ------------------------------------------------------------------ LLM 版点评
 
 
-def _call_llm(profile: dict[str, Any], meta: dict[str, Any]) -> dict[str, Any]:
+def _build_extra(focus: str) -> str:
+    """把用户提示词包装成 prompt 里的一段（为空则提示按通用标准点评）。"""
+    focus = (focus or "").strip()
+    if not focus:
+        return "候选人没有给额外的关注点，请按通用招聘标准点评。"
+    return (
+        "候选人特别希望你把注意力放在下面这点上，请在 issues 与 suggestions 中优先回应"
+        "（但不要因此忽略其他明显问题）：\n"
+        f"「{focus[:300]}」"
+    )
+
+
+def _call_llm(profile: dict[str, Any], meta: dict[str, Any], focus: str = "") -> dict[str, Any]:
     resume_text = profile_to_text(profile)[:MAX_RESUME_CHARS]
     # 点评要产出 3-6 条「问题+为什么+怎么改」，输出量远大于普通对话。
     # 默认 60s 超时不够（实测正好在 60s 被掐断），这里显式放宽到 180s。
     data = llm.chat_json(
         [
             {"role": "system", "content": REVIEW_SYSTEM},
-            {"role": "user", "content": REVIEW_PROMPT.format(resume=resume_text)},
+            {"role": "user", "content": REVIEW_PROMPT.format(resume=resume_text, extra=_build_extra(focus))},
         ],
         scene="agent_review",
         # 推理型模型的思考过程也占额度，2000 会被 reasoning 吃光导致正文为空
@@ -175,17 +189,30 @@ def _call_llm(profile: dict[str, Any], meta: dict[str, Any]) -> dict[str, Any]:
 # ------------------------------------------------------------------ 对外接口
 
 
-def review(profile: dict[str, Any], *, use_llm: bool = True, meta: dict[str, Any] | None = None) -> dict[str, Any]:
-    """对一份简历做整体点评（不依赖岗位）。"""
+def review(
+    profile: dict[str, Any],
+    *,
+    use_llm: bool = True,
+    meta: dict[str, Any] | None = None,
+    focus: str = "",
+) -> dict[str, Any]:
+    """对一份简历做整体点评（不依赖岗位）。
+
+    focus：用户给的关注点提示词（如「重点看技术深度」「我是应届生」），
+    为空则按通用标准点评。
+    """
     prof = normalize_profile(profile)
     meta = meta or {}
     if not use_llm or not llm.is_configured():
         result = _rule_review(prof, meta)
-        if use_llm and not llm.is_configured():
-            pass  # warnings 已在 _rule_review 里写好
+        if focus.strip():
+            result["focus"] = focus.strip()[:300]
         return result
     try:
-        return _call_llm(prof, meta)
+        result = _call_llm(prof, meta, focus)
+        if focus.strip():
+            result["focus"] = focus.strip()[:300]
+        return result
     except llm.LLMError as exc:
         result = _rule_review(prof, meta)
         result["warnings"].append(f"LLM 点评失败，已降级为规则点评：{exc}")
@@ -220,6 +247,7 @@ def quick_start(
     use_llm: bool = True,
     resume_id: int | None = None,
     title: str = "",
+    focus: str = "",
 ) -> dict[str, Any]:
     """一次调用完成：点评 + 开会话。给「上传即分析」用。"""
     meta = {
@@ -227,7 +255,7 @@ def quick_start(
         "title": title or (profile.get("basics") or {}).get("name") or "未命名简历",
         "reviewed_at": now_iso(),
     }
-    result = review(profile, use_llm=use_llm, meta=meta)
+    result = review(profile, use_llm=use_llm, meta=meta, focus=focus)
     session = open_session(profile, resume_id=resume_id, version_id=None, title=title)
     result["session_id"] = session["id"]
     return result

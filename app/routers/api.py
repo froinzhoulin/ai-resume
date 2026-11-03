@@ -466,6 +466,8 @@ class AgentReviewRequest(_LooseModel):
     title: str = ""
     use_llm: bool = True
     open_session: bool = True
+    # 用户关注点提示词（可选）：有就按它倾斜，没有按通用标准
+    focus: str = ""
 
 
 @api.post("/agent/review")
@@ -493,9 +495,10 @@ async def agent_review_resume(req: AgentReviewRequest) -> Any:
         return fail("请提供 resume_id / version_id / profile / text 之一")
 
     prof = normalize_profile(profile)
+    focus = str(data.get("focus") or "")
     if not data.get("open_session", True):
         result = await asyncio.to_thread(
-            agent_review.review, prof, use_llm=bool(data.get("use_llm", True))
+            agent_review.review, prof, use_llm=bool(data.get("use_llm", True)), focus=focus
         )
         return ok(result)
 
@@ -505,6 +508,7 @@ async def agent_review_resume(req: AgentReviewRequest) -> Any:
         use_llm=bool(data.get("use_llm", True)),
         resume_id=int(resume_id) if resume_id else None,
         title=str(data.get("title") or ""),
+        focus=focus,
     )
     # 统一在顶层回传归属信息：前端「去编辑器」按钮靠它跳转，
     # 只放在 result["resume"] 里会多一层解析。
@@ -520,6 +524,7 @@ async def agent_review_upload(
     title: str = Form(default=""),
     use_llm: str = Form(default="true"),
     save: str = Form(default="true"),
+    focus: str = Form(default=""),
 ) -> Any:
     """上传即分析：PDF 或粘贴文本 → 解析 → AI 点评 →（可选）存成简历并开会话。"""
     raw_text = str(text or "")
@@ -559,6 +564,7 @@ async def agent_review_upload(
         use_llm=str(use_llm).lower() in ("1", "true", "yes", "on"),
         resume_id=resume_id,
         title=resume_title,
+        focus=focus,
     )
     result["resume_id"] = resume_id
     result["parsed"] = {

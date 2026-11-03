@@ -52,6 +52,15 @@ const sending = ref(false)
 const chatError = ref('')
 const chatScrollRef = ref(null)
 
+// 关注点提示词（可选）：让点评更有倾向性
+const focusInput = ref('')
+const FOCUS_PRESETS = [
+  '重点看技术深度和项目含金量',
+  '我是在校生，按实习/校招标准看',
+  '想转到管理岗，看领导力体现',
+  '帮我校准到外企，关注英文表达',
+]
+
 const SEVERITY_TYPE = { high: 'danger', medium: 'warning', low: 'info' }
 const SEVERITY_LABEL = { high: '严重', medium: '中等', low: '轻微' }
 const IMPACT_LABEL = { high: '优先', medium: '建议', low: '可选' }
@@ -106,16 +115,18 @@ async function startReview() {
 
   running.value = true
   let res
+  const focus = focusInput.value.trim()
   if (sourceMode.value === 'pdf') {
     const form = new FormData()
     form.append('file', fileList.value[0].raw)
     form.append('title', titleInput.value.trim())
     form.append('use_llm', String(llmConfigured.value))
     form.append('save', String(saveAsResume.value))
+    form.append('focus', focus)
     res = await api('/api/agent/review/upload', { method: 'POST', body: form, timeout: 180000 })
   } else if (sourceMode.value === 'library') {
     // 直接用库里已有的简历：可指定版本快照，点评结果也能直接对应到这份简历去改
-    const body = { use_llm: llmConfigured.value, open_session: true }
+    const body = { use_llm: llmConfigured.value, open_session: true, focus }
     if (versionId.value) body.version_id = Number(versionId.value)
     else body.resume_id = Number(resumeId.value)
     res = await api('/api/agent/review', { method: 'POST', timeout: 180000, body })
@@ -128,6 +139,7 @@ async function startReview() {
         title: titleInput.value.trim(),
         use_llm: llmConfigured.value,
         open_session: true,
+        focus,
       },
     })
   }
@@ -335,6 +347,36 @@ onMounted(async () => {
           :rows="12"
           placeholder="把简历全文粘贴到这里，AI 会先解析结构再点评"
         />
+      </div>
+
+      <!-- 关注点：可选提示词，让点评更有倾向性 -->
+      <div class="focus-block mt-3">
+        <div class="focus-label">
+          <el-icon><Aim /></el-icon>
+          <span>想让 AI 重点关注什么？</span>
+          <span class="small muted">可选，留空按通用标准点评</span>
+        </div>
+        <el-input
+          v-model="focusInput"
+          type="textarea"
+          :rows="2"
+          resize="none"
+          maxlength="300"
+          show-word-limit
+          placeholder="例如：重点看技术深度和项目含金量 / 我是在校生，按校招标准看 / 想转管理岗"
+        />
+        <div class="focus-presets">
+          <button
+            v-for="(p, i) in FOCUS_PRESETS"
+            :key="i"
+            type="button"
+            class="focus-chip"
+            :class="{ active: focusInput === p }"
+            @click="focusInput = focusInput === p ? '' : p"
+          >
+            {{ p }}
+          </button>
+        </div>
       </div>
 
       <div class="upload-options mt-3">
@@ -629,6 +671,63 @@ onMounted(async () => {
 
 .w-full {
   width: 100%;
+}
+
+/* ---- 关注点输入区 ---- */
+.focus-block {
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: linear-gradient(180deg, #f8fbff 0%, #f3f7fc 100%);
+  border: 1px solid var(--c-brand-line, #cfe0f2);
+}
+
+.focus-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--c-brand, #1f4e79);
+}
+
+.focus-label .small.muted {
+  font-weight: 400;
+  margin-left: auto;
+  color: var(--c-ink-faint, #8b96a3);
+}
+
+.focus-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 10px;
+}
+
+.focus-chip {
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--c-line, #dde3ea);
+  background: #fff;
+  font-size: 12.5px;
+  color: var(--c-ink-2, #3d4a58);
+  cursor: pointer;
+  transition: all 0.16s ease;
+  white-space: nowrap;
+}
+
+.focus-chip:hover {
+  border-color: var(--c-brand, #1f4e79);
+  color: var(--c-brand, #1f4e79);
+  background: var(--c-brand-soft, #e8f0f8);
+  transform: translateY(-1px);
+}
+
+.focus-chip.active {
+  border-color: var(--c-brand, #1f4e79);
+  background: var(--c-brand, #1f4e79);
+  color: #fff;
+  box-shadow: 0 2px 8px rgba(31, 78, 121, 0.25);
 }
 
 /* 点评结果 */

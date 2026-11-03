@@ -280,3 +280,268 @@
 .el-tag + .el-tag {
   margin-left: 4px;
 }
+
+/* ============================================================================
+ * 现代化视觉增强（蓝白简洁）
+ * 目标：输入框更舒展、按钮更精致、卡片更轻、焦点态更明确。
+ * 全部基于 Element Plus 的组件类名，不改结构、不影响功能。
+ * ==========================================================================*/
+
+/* ---- 输入 / 下拉：更大圆角、更舒展的内边距 ---- */
+.el-input__wrapper,
+.el-select__wrapper,
+.el-textarea__inner {
+  border-radius: 10px;
+  background: #fff;
+  box-shadow: 0 0 0 1px var(--c-line, #dde3ea) inset;
+  transition: box-shadow 0.18s ease, background 0.18s ease;
+}
+
+.el-input__wrapper {
+  padding: 1px 12px;
+}
+
+.el-input__wrapper:hover,
+.el-select__wrapper:hover,
+.el-textarea__inner:hover {
+  box-shadow: 0 0 0 1px var(--c-brand-line, #cfe0f2) inset;
+}
+
+/* 焦点态：蓝边 + 柔和外光晕，一眼看出正在输入 */
+.el-input__wrapper.is-focus,
+.el-select__wrapper.is-focused,
+.el-textarea__inner:focus {
+  box-shadow: 0 0 0 1px var(--c-brand, #1f4e79) inset, 0 0 0 3px rgba(31, 78, 121, 0.12);
+}
+
+.el-textarea__inner {
+  padding: 8px 12px;
+  line-height: 1.7;
+}
+
+.el-input__inner::placeholder,
+.el-textarea__inner::placeholder {
+  color: var(--c-ink-faint, #8b96a3);
+}
+
+.el-input__count,
+.el-textarea .el-input__count {
+  color: var(--c-ink-faint, #8b96a3);
+  background: transparent;
+  font-size: 11.5px;
+}
+
+/* ---- 下拉浮层：更圆、更轻的阴影、选项更松 ---- */
+.el-popper.is-light,
+.el-select__popper,
+.el-dropdown__popper {
+  border-radius: 12px !important;
+  border: 1px solid var(--c-line-soft, #e8edf2) !important;
+  box-shadow: 0 8px 28px rgba(16, 32, 48, 0.12) !important;
+}
+
+.el-select-dropdown__item {
+  height: 34px;
+  line-height: 34px;
+  margin: 2px 6px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.el-select-dropdown__item.is-hovering {
+  background: var(--c-brand-soft, #e8f0f8);
+}
+
+.el-select-dropdown__item.is-selected {
+  color: var(--c-brand, #1f4e79);
+  font-weight: 600;
+  background: var(--c-brand-soft, #e8f0f8);
+}
+
+/* ---- 按钮：圆角更大、hover 微升起、主按钮带渐变 ---- */
+.el-button {
+  border-radius: 10px;
+  font-weight: 500;
+  transition: transform 0.14s ease, box-shadow 0.14s ease, background 0.14s ease, border-color 0.14s ease;
+}
+
+.el-button:not(.is-text):not(.is-link):hover {
+  transform: translateY(-1px);
+}
+
+.el-button:not(.is-text):not(.is-link):active {
+  transform: translateY(0);
+}
+
+.el-button--primary:not(.is-plain) {
+  background: linear-gradient(135deg, #245c8f 0%, #1f4e79 100%);
+  border-color: transparent;
+  box-shadow: 0 2px 8px rgba(31, 78, 121, 0.22);
+}
+
+.el-button--primary:not(.is-plain):hover {
+  background: linear-gradient(135deg, #2a67a0 0%, #245c8f 100%);
+  box-shadow: 0 4px 14px rgba(31, 78, 121, 0.3);
+}
+
+.el-button--large {
+  border-radius: 12px;
+  height: 42px;
+  padding: 0 22px;
+  font-weight: 600;
+}
+
+.el-button--small {
+  border-radius: 8px;
+}
+
+.el-button.is-text,
+.el-button.is-link {
+  border-radius: 8px;
+}
+
+/* ---- 卡片：更轻的边框、hover 轻抬 ---- */
+.el-card {
+  border-radius: 14px;
+  border-color: var(--c-line-soft, #e8edf2);
+  box-shadow: 0 1px 2px rgba(16, 32, 48, 0.04);
+  transition: box-shadow 0.18s ease, border-color 0.18s ease;
+}
+
+.el-card:hover {
+  border-color: var(--c-brand-line, #cfe0f2);
+}
+
+.el-card__header {
+  padding: 13px 18px;
+  border-bottom: 1px solid var(--c-line-soft, #e8edf2);
+  font-weight: 650;
+  font-size: 14px;
+  background: linear-gradient(180deg, #fbfcfe 0%, #ffffff 100%);
+  border-radius: 14px 14px 0 0;
+}
+
+.el-card__body {
+  padding: 16px 18px;
+}
+
+/* ---- 分段器（el-segmented）：药丸容器 + 白底滑块 ---- */
+.el-segmented {
+  --el-segmented-bg-color: var(--c-surface-3, #f2f5f8);
+  --el-segmented-item-selected-bg-color: #fff;
+  --el-segmented-item-selected-color: var(--c-brand, #1f4e79);
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--c-surface-3, #f2f5f8);
+}
+
+.el-segmented__item {
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  transition: color 0.16s ease;
+}
+
+.el-segmented__item-selected {
+  border-radius: 8px;
+  box-shadow: 0 1px 4px rgba(16, 32, 48, 0.12);
+  font-weight: 600;
+}
+
+.el-segmented__item:not(.is-selected):hover {
+  color: var(--c-brand, #1f4e79);
+}
+
+/* ---- 复选框 / 单选框 ---- */
+.el-checkbox__inner,
+.el-radio__inner {
+  border-radius: 5px;
+  border-color: var(--c-line, #dde3ea);
+}
+
+.el-radio__inner {
+  border-radius: 50%;
+}
+
+.el-checkbox__input.is-checked .el-checkbox__inner {
+  background: var(--c-brand, #1f4e79);
+  border-color: var(--c-brand, #1f4e79);
+}
+
+.el-checkbox__label,
+.el-radio__label {
+  font-size: 13px;
+  color: var(--c-ink-2, #3d4a58);
+}
+
+/* ---- 标签 ---- */
+.el-tag {
+  border-radius: 7px;
+  font-weight: 500;
+  padding: 0 9px;
+}
+
+.el-tag--small {
+  border-radius: 6px;
+  padding: 0 7px;
+}
+
+/* ---- 分隔线更淡 ---- */
+.el-divider--horizontal {
+  border-top-color: var(--c-line-soft, #e8edf2);
+  margin: 18px 0;
+}
+
+/* ---- 空状态文字弱化 ---- */
+.el-empty__description p {
+  color: var(--c-ink-faint, #8b96a3);
+  font-size: 13px;
+}
+
+/* ---- 表格：表头更轻、行高更舒展 ---- */
+.el-table th.el-table__cell {
+  background: var(--c-surface-2, #fafbfd);
+  font-weight: 600;
+  color: var(--c-ink-soft, #5b6875);
+  font-size: 12.5px;
+  height: 40px;
+}
+
+.el-table td.el-table__cell {
+  padding: 9px 0;
+}
+
+/* ---- 滚动条：细、圆、低对比 ---- */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #c8d2dd transparent;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #c8d2dd;
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #a9b6c4;
+  background-clip: content-box;
+}
+
+/* ---- 页面标题：更克制的字重与字距 ---- */
+.spa-page-title {
+  font-size: 21px;
+  font-weight: 700;
+  letter-spacing: -0.2px;
+  color: var(--c-ink, #16202b);
+}
