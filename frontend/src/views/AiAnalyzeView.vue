@@ -3,14 +3,16 @@
 // 与「要点诊断」的区别：这里以招聘官视角输出可读报告——
 // 总评 / 优势 / 差距 / 优先行动 / 面试预判；LLM 优先，没配 Key 时用规则版兜底。
 import { computed, onMounted, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 
-import { Aim, Refresh, Search, Upload } from '@element-plus/icons-vue'
+import { Aim, Refresh, Search, Setting, Upload } from '@element-plus/icons-vue'
 
 import { api } from '../api'
 import { toast } from '../stores/tasks'
 
 const route = useRoute()
+const router = useRouter()
+const llmConfigured = ref(true)
 
 const resumes = ref([])
 const jobs = ref([])
@@ -34,10 +36,20 @@ const selectedJob = computed(() => jobs.value.find((j) => String(j.id) === jobId
 const scoreClass = (v) => (v >= 75 ? 'ok' : v >= 50 ? 'mid' : 'bad')
 
 async function loadOptions() {
-  const [r, j] = await Promise.all([api('/api/resumes?limit=200'), api('/api/jobs?limit=200')])
+  const [r, j, s] = await Promise.all([
+    api('/api/resumes?limit=200'),
+    api('/api/jobs?limit=200'),
+    api('/api/llm/status'),
+  ])
   if (r.ok) resumes.value = Array.isArray(r.data) ? r.data : []
   else loadError.value = r.error || '简历列表加载失败'
   if (j.ok) jobs.value = Array.isArray(j.data) ? j.data : []
+  // 未配置 LLM 时页面顶部给出配置引导（LLM 版报告比规则版深入得多）
+  if (s.ok && s.data) llmConfigured.value = !!s.data.configured
+}
+
+function goSettings() {
+  router.push('/settings')
 }
 
 async function loadVersions() {
@@ -176,6 +188,19 @@ onMounted(async () => {
 
       <!-- 右：结果区 -->
       <el-col :xs="24" :md="15">
+        <el-alert
+          v-if="!llmConfigured"
+          type="info"
+          show-icon
+          :closable="false"
+          class="mb-2"
+          title="尚未接入大模型，当前使用规则引擎分析"
+        >
+          <div class="llm-guide">
+            <span class="small">接入后报告会由 LLM 生成，更深入、更贴合岗位语境（设置页支持一键填入常见厂商）。</span>
+            <el-button size="small" type="primary" :icon="Setting" @click="goSettings">去接入大模型</el-button>
+          </div>
+        </el-alert>
         <el-alert v-if="loadError" :title="loadError" type="error" show-icon :closable="false" class="mb-2" />
 
         <el-card v-if="!result" class="block-card" shadow="never">
@@ -435,5 +460,13 @@ onMounted(async () => {
 
 .dot.brand {
   background: var(--c-brand, #1f4e79);
+}
+
+.llm-guide {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 4px;
 }
 </style>

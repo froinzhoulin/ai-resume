@@ -32,18 +32,23 @@ const backupResult = ref('')
 const llmState = ref('')
 const testing = ref(false)
 
+// LLM 快速接入预设（GET /api/llm/presets）：选厂商自动填 Base URL / 模型名
+const presets = ref([])
+const presetId = ref('')
+
 const llmForm = reactive({ base_url: '', model: '', api_key: '', temperature: 0.3, timeout: 60 })
 const ocrForm = reactive({ enabled: false, lang: 'chi_sim+eng', tesseract_cmd: '' })
 const renderForm = reactive({ default_template: 'cn_pro', page_size: 'A4', daily_limit: 10 })
 
 async function loadAll() {
-  const [cfg, llm, hl, tpl, bk, ex] = await Promise.all([
+  const [cfg, llm, hl, tpl, bk, ex, ps] = await Promise.all([
     api('/api/config'),
     api('/api/llm/status'),
     api('/api/health'),
     api('/api/templates'),
     api('/api/backup'),
     api('/api/exports'),
+    api('/api/llm/presets'),
   ])
   if (cfg.ok && cfg.data) {
     config.value = cfg.data
@@ -73,6 +78,13 @@ async function loadAll() {
   if (tpl.ok) templates.value = (tpl.data && tpl.data.templates) || []
   if (bk.ok) backups.value = Array.isArray(bk.data) ? bk.data : []
   if (ex.ok) exports.value = Array.isArray(ex.data) ? ex.data : []
+  if (ps.ok && Array.isArray(ps.data)) {
+    presets.value = ps.data
+    // 根据当前 base_url 猜一个选中项（方便看出现在用的是哪家）
+    const cur = (llmForm.base_url || '').replace(/\/+$/, '')
+    const hit = ps.data.find((p) => p.base_url && cur && p.base_url.replace(/\/+$/, '') === cur)
+    if (hit) presetId.value = hit.id
+  }
 }
 
 // 只发白名单配置键：llm / ocr / render / delivery 四个子对象，绝不整包回传
@@ -84,6 +96,17 @@ async function putConfig(patch, label) {
   }
   toast((label || '设置') + '已保存', 'ok')
   return true
+}
+
+// 快速接入：选厂商后填充 Base URL / 模型名，用户只需补 API Key
+const activePreset = computed(() => presets.value.find((p) => p.id === presetId.value) || null)
+
+function applyPreset() {
+  const p = activePreset.value
+  if (!p) return
+  if (p.base_url) llmForm.base_url = p.base_url
+  if (p.model) llmForm.model = p.model
+  if (p.hint) toast(p.hint, 'info')
 }
 
 async function saveLlm() {
@@ -270,6 +293,37 @@ onMounted(loadAll)
             :closable="false"
             :title="llmState"
           />
+
+          <!-- 快速接入：选厂商自动填 Base URL / 模型名 -->
+          <div class="quick-connect">
+            <div class="section-title">快速接入</div>
+            <div class="quick-row">
+              <el-select
+                v-model="presetId"
+                placeholder="选择大模型服务（自动填 Base URL 与模型名）"
+                class="quick-select"
+                @change="applyPreset"
+              >
+                <el-option v-for="p in presets" :key="p.id" :label="p.label" :value="p.id">
+                  <span>{{ p.label }}</span>
+                  <span class="small muted quick-opt-hint">{{ p.model || '自定义' }}</span>
+                </el-option>
+              </el-select>
+              <a
+                v-if="activePreset && activePreset.key_url"
+                :href="activePreset.key_url"
+                target="_blank"
+                rel="noopener"
+                class="key-link"
+              >
+                去申请 Key
+              </a>
+            </div>
+            <div v-if="activePreset" class="small muted quick-hint">
+              {{ activePreset.hint }}
+              <span v-if="activePreset.model"> · 默认模型 {{ activePreset.model }}</span>
+            </div>
+          </div>
 
           <el-form label-position="top" class="mt-3" @submit.prevent="saveLlm">
             <el-row :gutter="16">
@@ -734,6 +788,48 @@ onMounted(loadAll)
   font-weight: 650;
   color: var(--el-text-color-regular, #3d4a58);
   margin-bottom: 8px;
+}
+
+/* 快速接入：厂商预设 */
+.quick-connect {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: 1px dashed var(--c-line, #dde3ea);
+  border-radius: 10px;
+  background: var(--c-surface-2, #fafbfd);
+}
+
+.quick-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.quick-select {
+  flex: 1;
+  min-width: 0;
+}
+
+.quick-opt-hint {
+  float: right;
+  margin-left: 8px;
+}
+
+.quick-hint {
+  margin-top: 6px;
+  line-height: 1.6;
+}
+
+.key-link {
+  flex: none;
+  font-size: 12.5px;
+  color: var(--c-brand, #1f4e79);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.key-link:hover {
+  text-decoration: underline;
 }
 
 /* 导出文件里的类型标签 */

@@ -1150,6 +1150,82 @@ def get_task(task_id: str) -> Any:
 # ---------------------------------------------------------------- 5.3 设置
 
 
+# LLM 接入预设：常见 OpenAI 兼容服务的「一键填入」模板。
+# 只作为填表起点，用户可任意改（自建 vLLM / Ollama / 中转站都行）。
+LLM_PRESETS = [
+    {
+        "id": "deepseek",
+        "label": "DeepSeek（官方）",
+        "base_url": "https://api.deepseek.com/v1",
+        "model": "deepseek-chat",
+        "hint": "国内直连、价格低，适合日常简历分析",
+        "key_url": "https://platform.deepseek.com/api_keys",
+    },
+    {
+        "id": "openai",
+        "label": "OpenAI",
+        "base_url": "https://api.openai.com/v1",
+        "model": "gpt-4o-mini",
+        "hint": "需要有效 Key 与外网访问",
+        "key_url": "https://platform.openai.com/api-keys",
+    },
+    {
+        "id": "qwen",
+        "label": "通义千问（阿里云 DashScope）",
+        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "model": "qwen-plus",
+        "hint": "国内直连，使用 OpenAI 兼容模式",
+        "key_url": "https://bailian.console.aliyun.com/",
+    },
+    {
+        "id": "zhipu",
+        "label": "智谱 GLM",
+        "base_url": "https://open.bigmodel.cn/api/paas/v4",
+        "model": "glm-4-flash",
+        "hint": "国内直连，glm-4-flash 有免费额度",
+        "key_url": "https://open.bigmodel.cn/usercenter/apikeys",
+    },
+    {
+        "id": "moonshot",
+        "label": "Moonshot（Kimi）",
+        "base_url": "https://api.moonshot.cn/v1",
+        "model": "moonshot-v1-8k",
+        "hint": "国内直连",
+        "key_url": "https://platform.moonshot.cn/console/api-keys",
+    },
+    {
+        "id": "siliconflow",
+        "label": "硅基流动（SiliconFlow）",
+        "base_url": "https://api.siliconflow.cn/v1",
+        "model": "Qwen/Qwen2.5-7B-Instruct",
+        "hint": "聚合多家开源模型，按量计费",
+        "key_url": "https://cloud.siliconflow.cn/account/ak",
+    },
+    {
+        "id": "ollama",
+        "label": "本地 Ollama",
+        "base_url": "http://127.0.0.1:11434/v1",
+        "model": "qwen2.5:7b",
+        "hint": "本机免费，需先执行 ollama pull 对应模型",
+        "key_url": "",
+    },
+    {
+        "id": "custom",
+        "label": "自定义 / 其他兼容端点",
+        "base_url": "",
+        "model": "",
+        "hint": "任意 OpenAI 兼容服务（自建 vLLM、中转站等），手动填写",
+        "key_url": "",
+    },
+]
+
+
+@api.get("/llm/presets")
+def llm_presets() -> dict[str, Any]:
+    """LLM 接入预设：前端用来一键填充 Base URL / 模型名，减少手工配置门槛。"""
+    return ok(LLM_PRESETS)
+
+
 @api.get("/llm/status")
 def llm_status() -> dict[str, Any]:
     """LLM 配置状态与最近调用记录（旧版由 Jinja 注入，SPA 需要自己取）。"""
