@@ -2,7 +2,7 @@
 // 侧边导航：Element Plus el-menu + 图标，深色渐变侧栏。
 // 分组与旧版一致（总览/简历生成/优化分析/简历管理/岗位匹配/系统），
 // 当前分组自动展开，折叠状态记忆在 localStorage；快捷键 [ 折叠/展开。
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 
 import {
@@ -87,8 +87,25 @@ function onKey(e) {
   if (e.key === '[') toggleCollapse()
 }
 
+// 折叠状态：优先 ?nav=collapsed|expanded（便于分享与调试），否则读 localStorage。
+// 注意：初始导航完成前 route.query 还是空对象，所以用 watch + immediate 而不是只在 onMounted 里读。
+function applyNavQuery() {
+  const forced = String(route.query.nav || '')
+  if (forced === 'collapsed') collapsed.value = true
+  else if (forced === 'expanded') collapsed.value = false
+  return forced !== ''
+}
+
+watch(
+  () => route.query.nav,
+  () => {
+    if (applyNavQuery()) return
+    collapsed.value = localStorage.getItem('spa-nav-collapsed') === '1'
+  },
+  { immediate: true },
+)
+
 onMounted(() => {
-  collapsed.value = localStorage.getItem('spa-nav-collapsed') === '1'
   window.addEventListener('keydown', onKey)
 })
 

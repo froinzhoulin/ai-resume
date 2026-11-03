@@ -184,9 +184,39 @@
 
 /* 折叠态：图标居中 */
 .side.is-collapsed .side-menu .el-menu-item {
-  margin: 2px 6px;
+  margin: 3px 8px;
   padding: 0 !important;
   justify-content: center;
+  height: 44px;
+}
+
+/* 关键修复：el-menu-item-group 在 collapse 模式下不会自动隐藏标题
+ * （Element Plus 只对 el-sub-menu 自动处理），会竖排挤在 64px 宽度里。
+ * 折叠时必须把分组标题藏掉，否则整个菜单被撑破。 */
+.side.is-collapsed .side-menu .el-menu-item-group__title {
+  display: none !important;
+}
+
+/* 折叠态：分组之间留出呼吸感（用间距替代标题） */
+.side.is-collapsed .side-menu .el-menu-item-group + .el-menu-item-group {
+  margin-top: 10px;
+}
+
+/* 折叠态：品牌区与底部按钮居中 */
+.side.is-collapsed .side-brand {
+  justify-content: center;
+  padding: 16px 0 14px;
+}
+
+.side.is-collapsed .side-foot {
+  padding: 8px 0;
+}
+
+.side.is-collapsed .side-collapse {
+  justify-content: center;
+  margin: 0 8px;
+  width: calc(100% - 16px);
+  padding: 7px 0;
 }
 
 /* ---- 全局表单细节 ---- */

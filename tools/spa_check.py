@@ -118,6 +118,9 @@ def main() -> int:
             ("圆角令牌生效", "--el-border-radius-base: 8px"),
             ("侧栏深色渐变", "linear-gradient(180deg,#1e4a72"),
             ("菜单激活态样式", "el-menu-item.is-active"),
+            # 回归：折叠态必须隐藏 el-menu-item-group 标题，
+            # 否则 64px 宽度里会竖排挤满「简历生成/优化分析…」，把菜单撑破（真实 bug）
+            ("折叠态隐藏分组标题", "is-collapsed .side-menu .el-menu-item-group__title"),
         ):
             check(name, needle in css_blob)
 
