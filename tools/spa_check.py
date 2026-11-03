@@ -13,6 +13,7 @@ import re
 import sys
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8767"
 
@@ -94,6 +95,31 @@ def main() -> int:
     for path in ("/", "/resumes", "/analyze", "/board", "/settings"):
         st, body = fetch(path)
         check(f"GET {path} 仍可用", st == 200 and len(body) > 500, f"HTTP {st} / {len(body)} bytes")
+
+    section("Element Plus 组件库产物校验")
+    # 从构建产物里取 JS/CSS（直接读 dist，不依赖浏览器）
+    dist = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+    assets = dist / "assets"
+    if not assets.is_dir():
+        check("frontend/dist 存在（先 npm run build）", False, str(dist))
+    else:
+        js_blob = "".join(p.read_text(encoding="utf-8", errors="replace") for p in assets.glob("*.js"))
+        css_blob = "".join(p.read_text(encoding="utf-8", errors="replace") for p in assets.glob("*.css"))
+        for name, needle in (
+            ("Element Plus 运行时已打包", "element-plus"),
+            ("el-menu 组件已打包", "ElMenu"),
+            ("el-drawer 组件已打包", "ElDrawer"),
+            ("ElMessage 提示已打包", "ElMessage"),
+            ("侧栏图标已打包", "DArrowRight"),
+        ):
+            check(name, needle in js_blob)
+        for name, needle in (
+            ("品牌主题色生效", "--el-color-primary: #1f4e79"),
+            ("圆角令牌生效", "--el-border-radius-base: 8px"),
+            ("侧栏深色渐变", "linear-gradient(180deg,#1e4a72"),
+            ("菜单激活态样式", "el-menu-item.is-active"),
+        ):
+            check(name, needle in css_blob)
 
     print(f"\n{'=' * 56}")
     print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项")
