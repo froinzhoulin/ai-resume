@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import uuid
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
 
-from .. import config, db, llm, tasks
+from .. import config, db, llm, security, tasks
 from ..analysis import (
     analyze_all,
     ats_check_pdf,
@@ -198,7 +199,7 @@ class RewriteRequest(_LooseModel):
     resume_id: int | None = None
     paths: list[str] | None = None
     lang: str | None = None
-    limit: int = Field(default=12, ge=0)
+    limit: int = Field(default=12, ge=1, le=50)
 
 
 class ApplyRewriteRequest(_LooseModel):
@@ -255,7 +256,7 @@ class RankJobsRequest(_LooseModel):
     version_id: int | None = None
     resume_id: int | None = None
     jd_text: str = ""
-    limit: int = Field(default=20, ge=0)
+    limit: int = Field(default=20, ge=1, le=100)
     keyword: str = ""
     city: str = ""
     min_score: float = Field(default=0, ge=0, le=100)
@@ -339,6 +340,9 @@ async def _save_upload(file: UploadFile, suffix: str) -> Path:
 
     三处上传端点共用：先按 Content-Length 粗筛（若可得），再流式读取并计数，
     超限立即中止，绝不把整个文件读进内存。
+
+    注意：这里只负责落盘，**调用方解析完必须删除**（简历 PDF 是隐私内容，
+    长期留在 data/uploads/ 无意义且会无限增长）。统一用 _cleanup_upload()。
     """
     upload_dir = config.UPLOAD_DIR / now_iso()[:10]
     upload_dir.mkdir(parents=True, exist_ok=True)
@@ -366,6 +370,28 @@ async def _save_upload(file: UploadFile, suffix: str) -> Path:
     return target
 
 
+def _cleanup_upload(path: Path | None) -> None:
+    """删除临时上传文件（用后即删，失败不抛异常）。"""
+    if path is None:
+        return
+    try:
+        Path(path).unlink(missing_ok=True)
+        parent = Path(path).parent
+        # 日期目录空了就一并删掉，避免留一堆空文件夹
+        if parent.is_dir() and not any(parent.iterdir()):
+            parent.rmdir()
+    except OSError:
+        pass
+
+
+def _parse_upload_sync(target: Path) -> dict[str, Any]:
+    """解析上传的 PDF，解析完立刻删除原件（简历属隐私内容，不长期留存）。"""
+    try:
+        return _parse_upload_sync(target)
+    finally:
+        _cleanup_upload(target)
+
+
 # ---------------------------------------------------------------- meta
 
 
@@ -374,7 +400,8 @@ def health() -> dict[str, Any]:
     return ok(
         {
             "time": now_iso(),
-            "db": str(config.DB_PATH),
+            # 安全：不回绝对路径（会泄漏用户名/目录结构，也给攻击者指路）
+            "db": "ok",
             "fts5": db.has_fts(),
             "fonts": fonts.font_info(),
             "llm": llm.status()["configured"],
@@ -404,7 +431,7 @@ def stats() -> dict[str, Any]:
 
 @api.get("/resumes")
 def list_resumes(
-    q: str = "", include_archived: bool = False, limit: int = 100, offset: int = 0
+    q: str = "", include_archived: bool = False, limit: int = Query(100, ge=1, le=1000), offset: int = Query(0, ge=0)
 ) -> dict[str, Any]:
     return ok(repository.list_resumes(include_archived=include_archived, query=q, limit=limit, offset=offset))
 
@@ -658,7 +685,7 @@ async def import_resume(
             return fail("目前仅支持 PDF 文件；其他格式请复制文本后使用「粘贴文本解析」")
         target = await _save_upload(file, suffix)
         try:
-            extracted = await asyncio.to_thread(pdf_import.extract_pdf, target)
+            extracted = await asyncio.to_thread(_parse_upload_sync, target)
         except Exception as exc:  # noqa: BLE001
             return fail(f"PDF 解析失败：{exc}", status=500)
         raw_text = extracted["text"]
@@ -719,7 +746,7 @@ async def import_resume_async(
 
     def work(progress):
         progress(10, "提取 PDF 文本")
-        extracted = pdf_import.extract_pdf(target)
+        extracted = _parse_upload_sync(target)
         progress(55, "结构化解析")
         parsed = pdf_import.parse_resume_text(extracted["text"])
         item = None
@@ -864,7 +891,7 @@ async def create_ai_session(req: AiSessionCreateRequest) -> Any:
 
 
 @api.get("/ai/sessions")
-def list_ai_sessions(limit: int = 20) -> dict[str, Any]:
+def list_ai_sessions(limit: int = Query(20, ge=1, le=100)) -> dict[str, Any]:
     return ok(ai_chat.list_sessions(limit=min(max(limit, 1), 100)))
 
 
@@ -1006,7 +1033,7 @@ def apply_rewrite(resume_id: int, req: ApplyRewriteRequest) -> Any:
 
 
 @api.get("/jobs")
-def list_jobs(q: str = "", limit: int = 100, offset: int = 0) -> dict[str, Any]:
+def list_jobs(q: str = "", limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)) -> dict[str, Any]:
     return ok(matching.list_jobs(limit=limit, offset=offset, query=q))
 
 
@@ -1095,7 +1122,7 @@ async def extract_text(
             return fail("目前仅支持 PDF 文件")
         target = await _save_upload(file, suffix)
         try:
-            extracted = await asyncio.to_thread(pdf_import.extract_pdf, target)
+            extracted = await asyncio.to_thread(_parse_upload_sync, target)
         except Exception as exc:  # noqa: BLE001
             return fail(f"提取失败：{exc}", status=500)
         extracted["ats"] = ats_check_pdf(extracted["features"], extracted["text"])
@@ -1117,7 +1144,7 @@ async def extract_text(
 
 
 @api.get("/applications")
-def list_applications(status: str = "", q: str = "", limit: int = 200, offset: int = 0) -> dict[str, Any]:
+def list_applications(status: str = "", q: str = "", limit: int = Query(200, ge=1, le=1000), offset: int = Query(0, ge=0)) -> dict[str, Any]:
     return ok(repository.list_applications(status=status, query=q, limit=limit, offset=offset))
 
 
@@ -1189,7 +1216,7 @@ def delete_application(app_id: int) -> Any:
 
 
 @api.get("/applications/{app_id}/timeline")
-def application_timeline(app_id: int, limit: int = 200) -> dict[str, Any]:
+def application_timeline(app_id: int, limit: int = Query(200, ge=1, le=1000)) -> dict[str, Any]:
     try:
         app = repository.get_application(app_id)
     except KeyError as exc:
@@ -1216,12 +1243,12 @@ def add_application_event(app_id: int, req: AddApplicationEventRequest) -> Any:
 
 
 @api.get("/timeline")
-def timeline(resume_id: int | None = None, limit: int = 100) -> dict[str, Any]:
+def timeline(resume_id: int | None = None, limit: int = Query(100, ge=1, le=1000)) -> dict[str, Any]:
     return ok(repository.timeline(resume_id=resume_id, limit=limit))
 
 
 @api.get("/search")
-def search(q: str = Query("", description="全文检索关键词"), limit: int = 40, entity: str = "") -> dict[str, Any]:
+def search(q: str = Query("", description="全文检索关键词"), limit: int = Query(40, ge=1, le=200), entity: str = "") -> dict[str, Any]:
     return ok(repository.search(q, limit=limit, entity=entity))
 
 
@@ -1240,7 +1267,7 @@ def reindex() -> dict[str, Any]:
 
 
 @api.get("/tasks")
-def list_tasks(limit: int = 30) -> dict[str, Any]:
+def list_tasks(limit: int = Query(30, ge=1, le=200)) -> dict[str, Any]:
     return ok(tasks.list_tasks(limit))
 
 
@@ -1329,6 +1356,45 @@ LLM_PRESETS = [
 def llm_presets() -> dict[str, Any]:
     """LLM 接入预设：前端用来一键填充 Base URL / 模型名，减少手工配置门槛。"""
     return ok(LLM_PRESETS)
+
+
+# ---------------------------------------------------------------- 访问口令
+
+
+class LoginRequest(_LooseModel):
+    token: str = ""
+
+
+@api.get("/auth/status")
+def auth_status(request: Request) -> dict[str, Any]:
+    """前端启动时查询：要不要弹登录框。"""
+    enabled = bool(security.current_token())
+    authed = True
+    if enabled:
+        expected = security.current_token()
+        provided = request.headers.get("x-access-token", "") or request.cookies.get("ai_resume_token", "")
+        authed = bool(provided) and hmac.compare_digest(provided, expected)
+    return ok({"enabled": enabled, "authed": authed})
+
+
+@api.post("/auth/login")
+def auth_login(req: LoginRequest) -> Any:
+    """校验口令并写入 cookie（HttpOnly，仅本机有效场景够用）。"""
+    expected = security.current_token()
+    if not expected:
+        return ok({"enabled": False, "authed": True})
+    token = str(req.data().get("token") or "")
+    if not token or not hmac.compare_digest(token, expected):
+        return fail("口令不正确", status=403)
+    response = JSONResponse(ok({"enabled": True, "authed": True}))
+    response.set_cookie(
+        "ai_resume_token",
+        token,
+        httponly=True,
+        samesite="lax",
+        max_age=60 * 60 * 24 * 30,
+    )
+    return response
 
 
 @api.get("/llm/status")

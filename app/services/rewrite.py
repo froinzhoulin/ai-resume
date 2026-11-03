@@ -108,7 +108,8 @@ def _mechanical_rewrite(text: str, sig: dict[str, Any]) -> str:
     for word in list(lexicon.CLICHES["空洞形容词"]) + list(lexicon.CLICHES["自我评价套话"]):
         out = out.replace(word, "")
     out = norm_space(out)
-    if not sig["quantified"]:
+    # sig 可能来自外部调用者（或缺字段），用 .get 兜底而不是直接下标
+    if not sig.get("quantified", False):
         out = out.rstrip("。.;；") + "，【请补量化结果：规模 / 幅度 / 效率】。"
     return out
 

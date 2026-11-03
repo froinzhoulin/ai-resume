@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 from typing import Any
 
@@ -26,6 +27,21 @@ MAX_MESSAGE_CHARS = 4000
 
 # 单轮对话内最多连续执行的工具次数（防止模型无限调用）
 MAX_TOOL_ROUNDS = 4
+
+# 会话级串行锁：同一会话同一时刻只允许一轮对话在跑。
+# 否则两个标签页同时发消息会读到同一份历史、把对方的消息挤掉，
+# 甚至两轮工具调用同时改同一条要点。
+_session_locks: dict[str, threading.Lock] = {}
+_locks_guard = threading.Lock()
+
+
+def _session_lock(session_id: str) -> threading.Lock:
+    with _locks_guard:
+        lock = _session_locks.get(session_id)
+        if lock is None:
+            lock = threading.Lock()
+            _session_locks[session_id] = lock
+        return lock
 
 AGENT_SYSTEM = (
     "你是候选人的专属求职教练（智能体），熟悉这份简历和目标岗位的全部细节，会与候选人持续对话。"
@@ -149,12 +165,24 @@ def chat(session_id: str, user_message: str, *, use_llm: bool = True) -> dict[st
 
     支持工具调用：模型请求修改简历时，智能体执行 update_bullet / add_bullet 等工具，
     把执行结果回传给模型继续对话，直到模型给出最终文字回复。
+    同一会话内串行执行（会话级锁），避免并发消息串上下文。
     """
     if not use_llm or not llm.is_configured():
         raise llm.LLMError("对话式分析需要配置大模型（设置页「快速接入」可一键填入常见厂商）")
     message = (user_message or "").strip()
     if not message:
         raise ChatError("消息不能为空")
+    lock = _session_lock(session_id)
+    # 不无限等待：拿不到锁说明该会话已有一轮在跑，直接告诉用户稍后重试
+    if not lock.acquire(timeout=90):
+        raise ChatError("这个会话正在处理上一条消息，请稍候再发")
+    try:
+        return _chat_locked(session_id, message)
+    finally:
+        lock.release()
+
+
+def _chat_locked(session_id: str, message: str) -> dict[str, Any]:
     session = get_session(session_id)
     append_message(session_id, "user", message)
 

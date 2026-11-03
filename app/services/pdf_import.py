@@ -71,6 +71,11 @@ def _has_date(text: str) -> bool:
 # ------------------------------------------------------------------ 2.1 提取
 
 
+# 单份 PDF 的页数上限：超过就拒绝，避免几千页文档把内存和 CPU 打满
+# （任务队列是串行的，一个大 PDF 会阻塞后面所有任务）
+MAX_PDF_PAGES = 300
+
+
 def extract_pdf(path: str | Path) -> dict[str, Any]:
     """提取文本层 + 版面特征；文本过少时按配置尝试 OCR。"""
     import pymupdf
@@ -79,9 +84,11 @@ def extract_pdf(path: str | Path) -> dict[str, Any]:
     with pymupdf.open(str(path)) as doc:
         from ..analysis import pdf_layout_features
 
+        page_count = doc.page_count
+        if page_count > MAX_PDF_PAGES:
+            raise ValueError(f"PDF 页数过多（{page_count} 页，上限 {MAX_PDF_PAGES} 页），请拆分后再导入")
         features = pdf_layout_features(doc)
         pages_text = [(page.get_text("text") or "") for page in doc]
-        page_count = doc.page_count
         raw_text = "\n".join(pages_text)
         scanned = features["char_count"] < 80
 

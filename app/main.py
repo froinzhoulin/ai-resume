@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
-from . import config, db, tasks
+from . import config, db, security, tasks
 from .routers import api, pages
 from .seed import ensure_seed
 
@@ -37,7 +37,13 @@ def create_app() -> FastAPI:
         ),
         version="1.0.0",
         lifespan=lifespan,
+        # 单机工具不需要对外暴露 API 文档；开了等于把 64 个端点的参数全交代出去
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
     )
+    # 访问口令：未设置时是空操作（本机默认体验不变）
+    app.add_middleware(security.AccessTokenMiddleware)
     app.include_router(api.api)
     app.include_router(pages.pages)
     static_dir = config.BASE_DIR / "app" / "static"

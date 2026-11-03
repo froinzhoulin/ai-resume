@@ -37,11 +37,15 @@ def set_loop(loop: asyncio.AbstractEventLoop) -> None:
     _loop = loop
 
 
+# 队列上限：满了直接拒绝新任务，避免无界堆积把内存和 data/exports 塞满
+MAX_QUEUE_SIZE = 50
+
+
 async def start() -> None:
     global _queue, _worker
     set_loop(asyncio.get_running_loop())
     if _worker is None or _worker.done():
-        _queue = asyncio.Queue()
+        _queue = asyncio.Queue(maxsize=MAX_QUEUE_SIZE)
         _worker = asyncio.create_task(_consume(), name="task-queue")
 
 
@@ -208,7 +212,17 @@ async def run_task(
         # 队列未就绪（极端时序/单测直调）：退化为立即执行
         _spawn(task_id, kind, fn)
     else:
-        _queue.put_nowait((task_id, kind, fn))
+        try:
+            _queue.put_nowait((task_id, kind, fn))
+        except asyncio.QueueFull:
+            # 队列满：标记失败并返回，避免无界堆积（导出文件会塞满磁盘）
+            update_task(
+                task_id,
+                status="failed",
+                progress=100,
+                message=f"任务队列已满（上限 {MAX_QUEUE_SIZE} 个），请等前面的任务完成后再试",
+            )
+            emit({"type": "task.done", "task": get_task(task_id)})
     return task_id
 
 

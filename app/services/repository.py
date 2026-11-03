@@ -141,9 +141,12 @@ def update_resume(resume_id: int, patch: dict[str, Any]) -> dict[str, Any]:
         prof = normalize_profile(patch["profile"])
         data["profile"] = jdumps(prof)
         data["owner_name"] = prof["basics"].get("name") or current["owner_name"]
-    db.update("resumes", resume_id, data)
-    item = get_resume(resume_id)
-    reindex_resume(resume_id)
+    # 更新主表 → 读回 → 重建索引，必须同生共死：
+    # 中途失败会留下"数据改了但索引还是旧文本"的漂移（搜索命中旧内容）。
+    with db.tx():
+        db.update("resumes", resume_id, data)
+        item = get_resume(resume_id)
+        reindex_resume(resume_id)
     return item
 
 
@@ -295,14 +298,16 @@ def update_version(version_id: int, patch: dict[str, Any]) -> dict[str, Any]:
                 db.execute("UPDATE versions SET is_default = 0 WHERE resume_id = ?", (row["resume_id"],))
             data["is_default"] = 1
         db.update("versions", version_id, data)
-    version = get_version(version_id)
-    reindex_version(version_id)
+        version = get_version(version_id)
+        reindex_version(version_id)
     return version
 
 
 def delete_version(version_id: int) -> None:
-    db.fts_delete("version", version_id)
-    db.execute("DELETE FROM versions WHERE id = ?", (version_id,))
+    # 索引清理 → 删行，必须同生共死：只删索引没删行会留下"搜不到的版本"
+    with db.tx():
+        db.fts_delete("version", version_id)
+        db.execute("DELETE FROM versions WHERE id = ?", (version_id,))
 
 
 def latest_version(resume_id: int) -> dict[str, Any] | None:
@@ -526,18 +531,21 @@ def update_application(app_id: int, patch: dict[str, Any]) -> dict[str, Any]:
         data["status"] = patch["status"] if patch["status"] in STATUS_ORDER else current["status"]
         if data["status"] != "todo" and not current["applied_at"]:
             data["applied_at"] = now_iso()[:10]
-    db.update("applications", app_id, data)
-    item = get_application(app_id)
-    if status_changed:
-        log_event(
-            application_id=app_id,
-            resume_id=item["resume_id"],
-            version_id=item["version_id"],
-            kind="status",
-            from_status=current["status"],
-            to_status=item["status"],
-            message=f"状态：{STATUS_LABELS.get(current['status'], current['status'])} → {STATUS_LABELS.get(item['status'], item['status'])}",
-        )
+    # 更新投递 → 读回 → 记状态变更日志，必须同生共死：
+    # 否则可能出现"卡片状态变了但时间线没有记录"的断档。
+    with db.tx():
+        db.update("applications", app_id, data)
+        item = get_application(app_id)
+        if status_changed:
+            log_event(
+                application_id=app_id,
+                resume_id=item["resume_id"],
+                version_id=item["version_id"],
+                kind="status",
+                from_status=current["status"],
+                to_status=item["status"],
+                message=f"状态：{STATUS_LABELS.get(current['status'], current['status'])} → {STATUS_LABELS.get(item['status'], item['status'])}",
+            )
     return item
 
 
