@@ -29,7 +29,7 @@ from ..analysis import (
 from ..render import fonts
 from ..render import pdf as pdf_render
 from ..schemas import LANG_CHOICES, TEMPLATES, normalize_profile, profile_stats, profile_to_text
-from ..services import exporting, matching, pdf_import, repository, rewrite
+from ..services import ai_analysis, exporting, matching, pdf_import, repository, rewrite
 from ..utils import now_iso
 
 
@@ -205,6 +205,18 @@ class ApplyRewriteRequest(_LooseModel):
     profile: dict[str, Any] | None = None
     path: str = ""
     text: str = ""
+
+
+class AiAnalyzeRequest(_LooseModel):
+    """AI 简历分析：针对岗位的深度诊断（LLM 优先 + 规则兜底）。"""
+
+    resume_id: int | None = None
+    version_id: int | None = None
+    profile: dict[str, Any] | None = None
+    jd_text: str = ""
+    job_id: int | None = None
+    job_title: str = ""
+    use_llm: bool = True
 
 
 class CreateJobRequest(_LooseModel):
@@ -755,6 +767,40 @@ async def match(req: MatchRequest) -> Any:
             }
         )
         result["job"] = {k: job[k] for k in ("id", "company", "title", "city", "salary", "url")}
+    return ok(result)
+
+
+@api.post("/ai/analyze")
+async def ai_analyze(req: AiAnalyzeRequest) -> Any:
+    """AI 简历分析（新增）：以招聘官视角针对岗位分析简历，LLM 优先、规则兜底。
+
+    与 /analyze（纯规则诊断）、/match（确定性打分）互补：
+    这里输出的是可读的「总评 / 优势 / 差距 / 优先行动 / 面试预判」报告。
+    """
+    data = req.data()
+    jd_text = str(data.get("jd_text") or "")
+    job_title = str(data.get("job_title") or "")
+    if data.get("job_id"):
+        try:
+            job = matching.get_job(int(data["job_id"]))
+        except (KeyError, ValueError):
+            return fail("岗位不存在", status=404)
+        jd_text = jd_text or str(job.get("raw_text") or "")
+        if not job_title:
+            job_title = str(job.get("title") or "")
+    if not jd_text.strip():
+        return fail("请提供 jd_text（岗位描述文本）或 job_id")
+    try:
+        profile = _profile_for(data)
+    except HTTPException as exc:
+        return fail(str(exc.detail), status=exc.status_code)
+    result = await asyncio.to_thread(
+        ai_analysis.analyze_for_job,
+        profile,
+        jd_text,
+        use_llm=bool(data.get("use_llm", True)),
+        job_title=job_title,
+    )
     return ok(result)
 
 

@@ -16,6 +16,7 @@ import {
   Expand,
   FolderOpened,
   HomeFilled,
+  MagicStick,
   Setting,
   Suitcase,
   Upload,
@@ -44,7 +45,10 @@ const GROUPS = [
     key: 'optimize',
     label: '优化分析',
     icon: Aim,
-    items: [{ to: '/analyze', label: '要点诊断', icon: DataAnalysis }],
+    items: [
+      { to: '/analyze', label: '要点诊断', icon: DataAnalysis },
+      { to: '/ai-analyze', label: 'AI 简历分析', icon: MagicStick },
+    ],
   },
   {
     key: 'manage',
