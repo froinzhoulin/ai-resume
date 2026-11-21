@@ -8,6 +8,8 @@ import { useRouter } from 'vue-router'
 import { ElMessageBox } from 'element-plus'
 import {
   Briefcase,
+  CollectionTag,
+  CopyDocument,
   Delete,
   MagicStick,
   Plus,
@@ -88,6 +90,31 @@ async function doImport() {
   importResult.value = res.data
   toast(`导入完成：新增 ${res.data.created} 条，去重更新 ${res.data.updated} 条`, 'ok')
   loadJobs()
+}
+
+// ---- 浏览器一键抓取 (Bookmarklet) ----
+const clipperOpen = ref(false)
+const copied = ref(false)
+
+const bookmarkletCode = computed(() => {
+  return `javascript:(function(){try{var s=window.getSelection().toString().trim(),h=window.location.hostname,t='',c='',sa='',ci='',r='';if(h.indexOf('zhipin.com')!==-1){t=(document.querySelector('.name h1')||document.querySelector('.job-name')||document.querySelector('.name')||{}).innerText||'';c=(document.querySelector('.company-info a')||document.querySelector('.company-name')||{}).innerText||'';sa=(document.querySelector('.salary')||{}).innerText||'';ci=(document.querySelector('.text-desc')||document.querySelector('.job-city')||{}).innerText||'';r=(document.querySelector('.job-sec-text')||document.querySelector('.job-detail-section')||{}).innerText||'';}else if(h.indexOf('liepin.com')!==-1){t=(document.querySelector('.name-box .name')||document.querySelector('.job-title')||{}).innerText||'';c=(document.querySelector('.company-info-box .name')||document.querySelector('.company-name')||{}).innerText||'';sa=(document.querySelector('.salary')||{}).innerText||'';ci=(document.querySelector('.city')||{}).innerText||'';r=(document.querySelector('.job-intro-container')||document.querySelector('.paragraph')||{}).innerText||'';}else if(h.indexOf('lagou.com')!==-1){t=(document.querySelector('.job-name .name')||{}).innerText||'';c=(document.querySelector('.company-name')||{}).innerText||'';sa=(document.querySelector('.salary')||{}).innerText||'';ci=(document.querySelector('.job-address')||{}).innerText||'';r=(document.querySelector('.job-detail')||{}).innerText||'';}else if(h.indexOf('zhaopin.com')!==-1){t=(document.querySelector('.summary-plane__title')||{}).innerText||'';c=(document.querySelector('.company__title')||{}).innerText||'';sa=(document.querySelector('.summary-plane__salary')||{}).innerText||'';ci=(document.querySelector('.summary-plane__city')||{}).innerText||'';r=(document.querySelector('.describtion__detail-content')||{}).innerText||'';}if(!t){var h1=document.querySelector('h1');t=h1?h1.innerText.trim():document.title.split(/[-_|]/)[0].trim();}if(s&&s.length>20){r=s;}else if(!r){var m=document.querySelector('article')||document.querySelector('main')||document.body;r=m?m.innerText.slice(0,4000):'';}t=t.replace(/\\s+/g,' ').trim().slice(0,100);c=c.replace(/\\s+/g,' ').trim().slice(0,100);sa=sa.replace(/\\s+/g,' ').trim().slice(0,50);ci=ci.replace(/\\s+/g,' ').trim().slice(0,50);var box=document.createElement('div');box.style.cssText='position:fixed;top:24px;right:24px;z-index:999999;background:#1e293b;color:#f8fafc;padding:16px 20px;border-radius:12px;box-shadow:0 10px 25px -5px rgba(0,0,0,0.3);font-family:system-ui,-apple-system,sans-serif;font-size:14px;max-width:360px;line-height:1.5;transition:opacity 0.3s;border:1px solid rgba(255,255,255,0.1);';box.innerHTML='<div style=\"font-weight:600;margin-bottom:6px;\">🚀 正在抓取至 AI 工作台...</div>';document.body.appendChild(box);fetch('http://127.0.0.1:8765/api/jobs/clip',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:t||'未命名职位',company:c||'未知公司',salary:sa,city:ci,url:window.location.href,raw_text:r,adapter:'bookmarklet'})}).then(function(res){return res.json();}).then(function(data){if(data&&data.ok){var j=data.data||{};var sc=j.match_score!==undefined?'<div style=\"margin-top:8px;padding-top:8px;border-top:1px solid rgba(255,255,255,0.15);color:#38bdf8;\">🎯 简历匹配度：<strong>'+j.match_score+' 分</strong></div>':'';box.innerHTML='<div style=\"color:#4ade80;font-weight:600;\">✅ 岗位已抓取！</div><div style=\"font-size:13px;color:#e2e8f0;margin-top:4px;\">'+(j.company||'')+' · '+(j.title||'')+'</div>'+sc;setTimeout(function(){box.style.opacity='0';setTimeout(function(){box.remove();},300);},4500);}else{box.innerHTML='<div style=\"color:#f87171;font-weight:600;\">❌ 抓取失败：'+((data&&data.error)||'未知错误')+'</div>';setTimeout(function(){box.remove();},4000);}}).catch(function(){box.innerHTML='<div style=\"color:#f87171;font-weight:600;\">❌ 无法连接 AI 求职工作台</div><div style=\"font-size:12px;color:#cbd5e1;margin-top:4px;\">请确保本地后端服务运行中 (http://127.0.0.1:8765)</div>';setTimeout(function(){box.remove();},5000);});}catch(e){alert('小书签错误: '+e.message);}})();`
+})
+
+function copyBookmarklet() {
+  if (navigator && navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(bookmarkletCode.value)
+    copied.value = true
+    toast('已复制小书签代码到剪贴板', 'ok')
+    setTimeout(() => {
+      copied.value = false
+    }, 3000)
+  } else {
+    toast('浏览器不支持自动复制，请手动复制输入框内容', 'warn')
+  }
+}
+
+function showDragTip() {
+  toast('请直接拖拽此按钮至浏览器书签栏（或点击右侧复制脚本手动添加）', 'info')
 }
 
 // ---- 按简历排序 ----
@@ -303,6 +330,9 @@ onMounted(() => {
       <div class="head-actions">
         <el-button @click="loadJobs">
           <el-icon><Refresh /></el-icon>刷新
+        </el-button>
+        <el-button @click="clipperOpen = true">
+          <el-icon><CollectionTag /></el-icon>浏览器抓取 (Bookmarklet)
         </el-button>
         <el-button type="primary" @click="importOpen = true">
           <el-icon><Upload /></el-icon>批量导入 JSON
@@ -661,6 +691,65 @@ onMounted(() => {
         </el-button>
       </template>
     </el-dialog>
+
+    <!-- 浏览器一键抓取 Bookmarklet 对话框 -->
+    <el-dialog
+      v-model="clipperOpen"
+      title="📌 浏览器一键抓取 JD（书签小工具）"
+      width="680px"
+      :close-on-click-modal="false"
+      append-to-body
+    >
+      <div class="clipper-intro">
+        无需安装任何浏览器扩展，只需将下方按钮拖入浏览器书签栏，即可在浏览 BOSS直聘、猎聘、智联等网站时一键将岗位与 JD 录入工作台，并实时查看简历匹配分！
+      </div>
+
+      <div class="clipper-drag-area">
+        <div class="drag-title">步骤 1：拖拽下方按钮到书签栏</div>
+        <div class="drag-action-row">
+          <a
+            :href="bookmarkletCode"
+            class="bookmarklet-btn"
+            @click.prevent="showDragTip"
+            title="把此按钮拖拽到浏览器书签栏"
+          >
+            📌 抓取到 AI 工作台
+          </a>
+          <el-button @click="copyBookmarklet">
+            <el-icon><CopyDocument /></el-icon>{{ copied ? '已复制！' : '复制小书签代码' }}
+          </el-button>
+        </div>
+        <div class="drag-hint muted small">
+          💡 如果书签栏未显示，可在 Chrome / Edge 中按 <kbd>Ctrl+Shift+B</kbd>（Mac: <kbd>Cmd+Shift+B</kbd>）显示书签栏。
+        </div>
+      </div>
+
+      <div class="clipper-steps">
+        <div class="drag-title">步骤 2：在任意招聘网站使用</div>
+        <div class="feature-grid">
+          <div class="feature-box">
+            <div class="fb-title">🟢 BOSS直聘 / 猎聘 / 智联 / 拉勾</div>
+            <div class="fb-desc">在任意职位详情页点击书签，秒级自动解析公司、职位名称、薪资、城市与 JD 描述。</div>
+          </div>
+          <div class="feature-box">
+            <div class="fb-title">🌐 任意网页 / 公众号文章</div>
+            <div class="fb-desc">遇到非标准招聘页面，先用鼠标选中职位描述文本，再点击书签，选中文本将直接作为 JD 录入。</div>
+          </div>
+          <div class="feature-box">
+            <div class="fb-title">🎯 实时简历匹配反馈</div>
+            <div class="fb-desc">抓取成功后，网页右上角将弹出精美悬浮卡片，即时反馈与当前默认简历的匹配得分与技能重合度。</div>
+          </div>
+          <div class="feature-box">
+            <div class="fb-title">🛡️ 本地安全与自动去重</div>
+            <div class="fb-desc">数据仅保存在您本机的 SQLite 数据库中；重复抓取相同公司与岗位会自动更新去重，不产生垃圾数据。</div>
+          </div>
+        </div>
+      </div>
+
+      <template #footer>
+        <el-button type="primary" @click="clipperOpen = false">我知道了</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -833,5 +922,99 @@ pre.raw {
 
 .import-errors {
   margin: 6px 0 0 16px;
+}
+
+/* 浏览器抓取小书签 */
+.clipper-intro {
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--el-text-color-regular, #3d4a58);
+  margin-bottom: 16px;
+}
+
+.clipper-drag-area {
+  background: var(--el-fill-color-light, #f8fafc);
+  border: 1px dashed var(--el-border-color, #cbd5e1);
+  border-radius: 12px;
+  padding: 16px 20px;
+  text-align: center;
+  margin-bottom: 18px;
+}
+
+.drag-title {
+  font-weight: 600;
+  font-size: 14px;
+  color: var(--el-text-color-primary, #16202b);
+  margin-bottom: 12px;
+}
+
+.drag-action-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  margin-bottom: 12px;
+}
+
+.bookmarklet-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 18px;
+  background: linear-gradient(135deg, #2563eb, #1d4ed8);
+  color: #fff;
+  border-radius: 8px;
+  font-weight: 600;
+  font-size: 14px;
+  text-decoration: none;
+  box-shadow: 0 4px 12px rgba(37, 99, 235, 0.25);
+  cursor: grab;
+  user-select: none;
+  transition: transform 0.15s, box-shadow 0.15s;
+}
+
+.bookmarklet-btn:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 6px 16px rgba(37, 99, 235, 0.35);
+  color: #fff;
+}
+
+.bookmarklet-btn:active {
+  cursor: grabbing;
+}
+
+.drag-hint kbd {
+  background: var(--el-fill-color, #e2e8f0);
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-family: monospace;
+  font-size: 11px;
+}
+
+.feature-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin-top: 8px;
+}
+
+.feature-box {
+  background: var(--el-fill-color-lighter, #fafafa);
+  border: 1px solid var(--el-border-color-lighter, #f1f5f9);
+  border-radius: 8px;
+  padding: 12px;
+}
+
+.fb-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--el-text-color-primary, #1e293b);
+  margin-bottom: 4px;
+}
+
+.fb-desc {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--el-text-color-secondary, #64748b);
 }
 </style>

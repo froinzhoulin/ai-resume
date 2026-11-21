@@ -35,7 +35,7 @@ PUBLIC_PREFIXES = (
     "/static/",
     "/favicon.ico",
 )
-PUBLIC_PATHS = {"/api/health", "/api/auth/status", "/api/auth/login"}
+PUBLIC_PATHS = {"/api/health", "/api/auth/status", "/api/auth/login", "/api/jobs/clip"}
 
 COOKIE_NAME = "ai_resume_token"
 HEADER_NAME = "x-access-token"

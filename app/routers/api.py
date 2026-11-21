@@ -75,6 +75,8 @@ class OriginGuardRoute(APIRoute):
         original = super().get_route_handler()
 
         async def guarded(request: Request) -> Response:
+            if request.url.path == "/api/jobs/clip":
+                return await original(request)
             if request.method in ("POST", "PUT", "DELETE"):
                 origin = request.headers.get("origin")
                 if origin:
@@ -1414,6 +1416,49 @@ def create_job(req: CreateJobRequest) -> Any:
     except ValueError as exc:
         return fail(str(exc))
     return ok(job)
+
+
+@api.options("/jobs/clip")
+def options_clip_job() -> Response:
+    return Response(
+        status_code=204,
+        headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "POST, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, X-Access-Token",
+            "Access-Control-Max-Age": "86400",
+        },
+    )
+
+
+@api.post("/jobs/clip")
+def clip_job(req: CreateJobRequest) -> Response:
+    """浏览器小书签 (Bookmarklet) / 插件一键抓取 JD 专用端点（支持跨域 CORS）。"""
+    data = req.data()
+    adapter = str(data.get("adapter") or "bookmarklet")
+    try:
+        job = matching.upsert_job(data, adapter=adapter)
+    except ValueError as exc:
+        res = fail(str(exc), status=400)
+    else:
+        try:
+            default_profile = repository.get_default_profile()
+            match_info = matching.match_resume_to_jd(default_profile, job.get("raw_text") or "")
+            job["match_score"] = match_info.get("score")
+            job["matched_skills"] = match_info.get("matched_skills", [])[:5]
+            job["missing_skills"] = match_info.get("missing_skills", [])[:5]
+        except Exception:  # noqa: BLE001
+            pass
+        res = ok(job)
+
+    if isinstance(res, JSONResponse):
+        resp = res
+    else:
+        resp = JSONResponse(content=res, status_code=200)
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
+    resp.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Access-Token"
+    return resp
 
 
 @api.post("/jobs/import")
