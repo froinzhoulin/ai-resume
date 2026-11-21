@@ -146,6 +146,16 @@ class ExportRequest(_LooseModel):
     filename: str | None = None
     save_version: bool = False
     version_name: str | None = None
+
+
+class AutoFitRequest(_LooseModel):
+    profile: dict[str, Any] | None = None
+    version_id: int | None = None
+    resume_id: int | None = None
+    target_pages: int = Field(1, ge=1, le=5)
+    custom_style: dict[str, Any] | None = None
+    lang: str | None = None
+    page_size: str | None = None
     jd_id: int | None = None
 
 
@@ -758,6 +768,34 @@ async def export_async(kind: str, req: ExportRequest) -> Any:
 
     task_id = await tasks.run_task(f"export_{kind}", work, message="导出排队中")
     return ok({"task_id": task_id})
+
+
+@api.post("/export/auto-fit")
+async def auto_fit_export(req: AutoFitRequest) -> Any:
+    """计算能将简历排入指定页数（默认 1 页）的最佳 custom_style 排版参数。"""
+    data = req.data()
+    try:
+        profile = _profile_for(data)
+    except (KeyError, ValueError) as exc:
+        return fail(f"获取简历内容失败：{exc}", status=400)
+
+    target_pages = int(data.get("target_pages") or 1)
+    base_style = data.get("custom_style")
+    page_size = str(data.get("page_size") or "A4")
+    lang = data.get("lang")
+
+    try:
+        result = await asyncio.to_thread(
+            exporting.auto_fit_custom_style,
+            profile,
+            target_pages=target_pages,
+            base_style=base_style,
+            lang=lang,
+            page_size=page_size,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return fail(f"自动排版计算失败：{exc}", status=500)
+    return ok(result)
 
 
 @api.get("/exports")

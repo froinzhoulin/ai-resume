@@ -15,6 +15,7 @@ from urllib.parse import quote
 
 from .. import config
 from ..render import base as render_base
+from ..render import custom as custom_render
 from ..render import docx as docx_render
 from ..render import pdf as pdf_render
 from ..schemas import normalize_profile
@@ -195,3 +196,124 @@ def suggest_version_name(profile: dict[str, Any], template: str, jd_title: str =
         "custom": "自定义模板",
     }.get(template, template)
     return " · ".join(x for x in (date, tail or label, "") if x).strip(" ·")
+
+
+def auto_fit_custom_style(
+    profile: dict[str, Any],
+    *,
+    target_pages: int = 1,
+    base_style: dict[str, Any] | None = None,
+    lang: str | None = None,
+    page_size: str = "A4",
+) -> dict[str, Any]:
+    """计算能将简历恰好排入 target_pages 页的最优自定义排版参数。"""
+    prof = normalize_profile(profile)
+    lang = render_base.pick_lang(prof, lang, "custom")
+    style = custom_render.normalize_custom_style(base_style)
+    tmp_path = config.EXPORT_DIR / f".probe-{uuid.uuid4().hex[:10]}.pdf"
+
+    def _probe_pages(test_style: dict[str, Any]) -> int:
+        try:
+            res = pdf_render.build_pdf(
+                prof,
+                tmp_path,
+                template="custom",
+                lang=lang,
+                page_size=page_size,
+                custom_style=test_style,
+            )
+            return int(res.get("pages") or 1)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+
+    orig_pages = _probe_pages(style)
+    if orig_pages == target_pages:
+        best_style = dict(style)
+        for scale in (style["font_scale"] + 5, style["font_scale"] + 10):
+            if scale <= 120:
+                cand = dict(style, font_scale=scale)
+                if _probe_pages(cand) == target_pages:
+                    best_style = cand
+        return {
+            "fitted": True,
+            "target_pages": target_pages,
+            "original_pages": orig_pages,
+            "actual_pages": target_pages,
+            "custom_style": best_style,
+            "changes": [f"字号比例优化为 {best_style['font_scale']}%"] if best_style != style else ["已完美符合目标页数"],
+        }
+
+    if orig_pages < target_pages:
+        for scale in (105, 110, 115, 120):
+            cand = dict(style, font_scale=scale, density="spacious", margin_mm=max(style["margin_mm"], 18))
+            p = _probe_pages(cand)
+            if p == target_pages:
+                return {
+                    "fitted": True,
+                    "target_pages": target_pages,
+                    "original_pages": orig_pages,
+                    "actual_pages": p,
+                    "custom_style": cand,
+                    "changes": ["字号放大至较宽松排版以契合目标页数"],
+                }
+        return {
+            "fitted": False,
+            "target_pages": target_pages,
+            "original_pages": orig_pages,
+            "actual_pages": orig_pages,
+            "custom_style": style,
+            "changes": ["内容量较少，无需强行填充至更多页数"],
+        }
+
+    candidates = [
+        dict(style, density="compact"),
+        dict(style, density="compact", margin_mm=14),
+        dict(style, density="compact", margin_mm=13),
+    ]
+    for scale in (95, 90, 88, 85):
+        candidates.append(dict(style, density="compact", margin_mm=14, font_scale=scale))
+        candidates.append(dict(style, density="compact", margin_mm=13, font_scale=scale))
+        candidates.append(dict(style, density="compact", margin_mm=12, font_scale=scale))
+
+    best_match = None
+    min_pages_achieved = orig_pages
+    best_loss_cand = candidates[-1]
+
+    for cand in candidates:
+        p = _probe_pages(cand)
+        if p < min_pages_achieved:
+            min_pages_achieved = p
+            best_loss_cand = cand
+        if p <= target_pages:
+            best_match = cand
+            break
+
+    if best_match:
+        changes = []
+        if best_match["density"] != style["density"]:
+            changes.append(f"内容密度：{style['density']} → {best_match['density']}")
+        if best_match["margin_mm"] != style["margin_mm"]:
+            changes.append(f"页边距：{style['margin_mm']}mm → {best_match['margin_mm']}mm")
+        if best_match["font_scale"] != style["font_scale"]:
+            changes.append(f"字号：{style['font_scale']}% → {best_match['font_scale']}%")
+        return {
+            "fitted": True,
+            "target_pages": target_pages,
+            "original_pages": orig_pages,
+            "actual_pages": target_pages,
+            "custom_style": best_match,
+            "changes": changes or ["微调样式适配目标页数"],
+        }
+
+    return {
+        "fitted": False,
+        "target_pages": target_pages,
+        "original_pages": orig_pages,
+        "actual_pages": min_pages_achieved,
+        "custom_style": best_loss_cand,
+        "changes": [f"内容量过多，极限压缩后仍需 {min_pages_achieved} 页，建议适当精简要点"],
+    }

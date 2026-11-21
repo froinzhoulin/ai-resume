@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Document, Download, FolderAdd, Refresh, View } from '@element-plus/icons-vue'
+import { Document, Download, FolderAdd, MagicStick, Refresh, View } from '@element-plus/icons-vue'
 
 import { api } from '../api'
 import { toast } from '../stores/tasks'
@@ -211,6 +211,43 @@ async function saveAsVersion() {
   toast(`已保存版本「${res.data.name}」，可在编辑页版本管理里导出`, 'ok')
 }
 
+const autoFitting = ref(false)
+async function autoFit(targetPages = 1) {
+  if (!selectedResume.value || autoFitting.value) return
+  autoFitting.value = true
+  const res = await api('/api/export/auto-fit', {
+    method: 'POST',
+    body: {
+      resume_id: Number(selectedResume.value),
+      target_pages: targetPages,
+      custom_style: customStyle.value,
+      lang: selectedLang.value,
+    },
+  })
+  autoFitting.value = false
+  if (!res.ok) {
+    toast(res.error || '自动排版计算失败', 'err')
+    return
+  }
+  const data = res.data
+  if (data?.custom_style) {
+    customFontScale.value = data.custom_style.font_scale
+    customDensity.value = data.custom_style.density
+    customMargin.value = data.custom_style.margin_mm
+  }
+  if (data?.fitted) {
+    toast(`已自动适配为 ${targetPages} 页：${(data.changes || []).join('，')}`, 'ok')
+    if (selectedTemplate.value === 'custom') {
+      generate('pdf')
+    }
+  } else {
+    toast(data?.changes?.[0] || '内容量过多，已缩至最紧凑参数', 'warn')
+    if (selectedTemplate.value === 'custom') {
+      generate('pdf')
+    }
+  }
+}
+
 onMounted(() => { loadCustomStyle(); loadData() })
 </script>
 
@@ -296,7 +333,10 @@ onMounted(() => { loadCustomStyle(); loadData() })
         <div v-if="selectedTemplate === 'custom'" class="custom-editor" aria-label="自定义模板设置">
           <div class="custom-editor-head">
             <div><strong>设计你的简历</strong><span>组合布局、字体、颜色与排版细节</span></div>
-            <el-button text @click="applyPalette(palettePresets[0]); customFont = 'sans'; customFontScale = 100; customLayout = 'single'; customDensity = 'balanced'; customAlign = 'left'; customSectionStyle = 'line'; customMargin = 16">恢复默认</el-button>
+            <div class="custom-head-actions">
+              <el-button type="primary" plain size="small" :loading="autoFitting" :icon="MagicStick" @click="autoFit(1)">一键自适应一页</el-button>
+              <el-button text size="small" @click="applyPalette(palettePresets[0]); customFont = 'sans'; customFontScale = 100; customLayout = 'single'; customDensity = 'balanced'; customAlign = 'left'; customSectionStyle = 'line'; customMargin = 16">恢复默认</el-button>
+            </div>
           </div>
 
           <div class="custom-group">
@@ -498,7 +538,8 @@ onMounted(() => { loadCustomStyle(); loadData() })
 .panel-heading { margin: 0 0 18px; }
 .custom-editor { margin: 0 0 22px; padding: 20px; border: 1px solid #d7e3ec; border-radius: 12px; background: #f7fafc; }
 .custom-editor-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
-.custom-editor-head div { display: flex; flex-direction: column; gap: 4px; }
+.custom-editor-head div:first-child { display: flex; flex-direction: column; gap: 4px; }
+.custom-head-actions { display: flex; flex-direction: row; align-items: center; gap: 8px; }
 .custom-editor-head strong { color: var(--c-ink); font-size: 15px; }
 .custom-editor-head span, .custom-hint { color: var(--c-ink-faint); font-size: 11px; }
 .custom-group { padding: 17px 0; border-bottom: 1px solid #e3eaf0; }
