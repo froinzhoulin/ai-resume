@@ -16,7 +16,7 @@ import {
   UploadFilled,
 } from '@element-plus/icons-vue'
 
-import { api } from '../api'
+import { api, streamApi } from '../api'
 import AiUndoBar from '../components/AiUndoBar.vue'
 import { toast } from '../stores/tasks'
 
@@ -184,26 +184,43 @@ async function sendChat() {
     return
   }
   sending.value = true
+  chatError.value = ''
   messages.value.push({ id: 'local-' + Date.now(), role: 'user', content: text })
   chatInput.value = ''
   scrollChatToBottom()
-  const res = await api('/api/ai/sessions/' + sessionId.value + '/messages', {
-    method: 'POST',
-    // 一轮对话后端最多连续 5 次 LLM 调用（工具循环），180s 会把长回合误判为失败
-    timeout: 300000,
+
+  // 占位 assistant 消息，实时接收流式 token
+  const assistantMsg = { id: 'stream-' + Date.now(), role: 'assistant', content: '', loading: true }
+  messages.value.push(assistantMsg)
+
+  const res = await streamApi('/api/ai/sessions/' + sessionId.value + '/messages/stream', {
     body: { content: text },
+  }, (event, data) => {
+    if (event === 'chunk' && data && data.delta) {
+      assistantMsg.content += data.delta
+      scrollChatToBottom()
+    } else if (event === 'tool' && data && data.tool) {
+      toolCalls.value.push(data.tool)
+      scrollChatToBottom()
+    } else if (event === 'done' && data) {
+      assistantMsg.id = data.message?.id || assistantMsg.id
+      assistantMsg.content = data.reply || assistantMsg.content
+      lastSnapshot.value = data.snapshot_version_id || null
+      scrollChatToBottom()
+    } else if (event === 'error' && data && data.error) {
+      chatError.value = data.error
+    }
   })
+
+  assistantMsg.loading = false
   sending.value = false
   if (!res.ok) {
     chatError.value = res.error || '发送失败'
-    return
+    if (!assistantMsg.content) {
+      const idx = messages.value.indexOf(assistantMsg)
+      if (idx !== -1) messages.value.splice(idx, 1)
+    }
   }
-  chatError.value = ''
-  messages.value.push(res.data.message)
-  if (Array.isArray(res.data.tools) && res.data.tools.length) {
-    toolCalls.value.push(...res.data.tools)
-  }
-  lastSnapshot.value = res.data.snapshot_version_id || null
   scrollChatToBottom()
 }
 

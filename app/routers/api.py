@@ -8,13 +8,14 @@ from __future__ import annotations
 import asyncio
 import difflib
 import hmac
+import json
 import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -1215,6 +1216,48 @@ async def ai_session_chat(session_id: str, req: AiChatMessageRequest) -> Any:
     except llm.LLMError as exc:
         return fail(str(exc), status=400)
     return ok(result)
+
+
+@api.post("/ai/sessions/{session_id}/messages/stream")
+async def ai_session_chat_stream(session_id: str, req: AiChatMessageRequest) -> Any:
+    """流式发送消息，通过 SSE (text/event-stream) 逐 chunk 返回实时打字机响应。"""
+    data = req.data()
+    content = str(data.get("content") or "")
+    use_llm = bool(data.get("use_llm", True))
+
+    async def event_generator():
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+        def producer() -> None:
+            try:
+                for item in ai_chat.stream_chat(session_id, content, use_llm=use_llm):
+                    loop.call_soon_threadsafe(queue.put_nowait, item)
+            except Exception as e:  # noqa: BLE001
+                loop.call_soon_threadsafe(queue.put_nowait, {"event": "error", "error": str(e)})
+            finally:
+                loop.call_soon_threadsafe(queue.put_nowait, None)
+
+        task = asyncio.to_thread(producer)
+        asyncio.create_task(task)
+
+        while True:
+            item = await queue.get()
+            if item is None:
+                break
+            event_name = item.get("event") or "message"
+            payload = json.dumps(item, ensure_ascii=False)
+            yield f"event: {event_name}\ndata: {payload}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @api.post("/resumes/{resume_id}/tailor")

@@ -47,6 +47,76 @@ export async function api(path, options = {}) {
   return data
 }
 
+export async function streamApi(path, options = {}, onEvent) {
+  const { timeout = 300000, body, ...rest } = options
+  const opts = {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    ...rest,
+    body: typeof body === 'object' ? JSON.stringify(body) : body,
+  }
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), timeout)
+  let resp
+  try {
+    resp = await fetch(path, { ...opts, signal: ctrl.signal })
+  } catch (e) {
+    clearTimeout(timer)
+    if (e && e.name === 'AbortError') {
+      return { ok: false, error: `请求超时（${Math.round(timeout / 1000)} 秒）` }
+    }
+    return { ok: false, error: '网络错误：' + (e && e.message ? e.message : String(e)) }
+  }
+
+  if (!resp.ok) {
+    clearTimeout(timer)
+    const errText = await resp.text().catch(() => '')
+    return { ok: false, error: errText || `HTTP ${resp.status}` }
+  }
+
+  const reader = resp.body.getReader()
+  const decoder = new TextDecoder('utf-8')
+  let buffer = ''
+  let finalResult = null
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const lines = buffer.split('\n\n')
+      buffer = lines.pop()
+      for (const block of lines) {
+        if (!block.trim()) continue
+        const eventMatch = block.match(/^event:\s*(.+)$/m)
+        const dataMatch = block.match(/^data:\s*(.+)$/m)
+        const eventName = eventMatch ? eventMatch[1].trim() : 'message'
+        let payload = null
+        if (dataMatch) {
+          try {
+            payload = JSON.parse(dataMatch[1].trim())
+          } catch {
+            payload = dataMatch[1].trim()
+          }
+        }
+        if (eventName === 'done') {
+          finalResult = payload
+        }
+        if (onEvent) {
+          onEvent(eventName, payload)
+        }
+      }
+    }
+  } catch (e) {
+    clearTimeout(timer)
+    return { ok: false, error: '读取流失败：' + (e && e.message ? e.message : String(e)) }
+  } finally {
+    clearTimeout(timer)
+  }
+
+  return { ok: true, data: finalResult }
+}
+
 /* 仅在把后端片段以 v-html 渲染时使用（如搜索高亮摘要——后端 _snippet 已整体转义）。 */
 export function esc(s) {
   return String(s === undefined || s === null ? '' : s)

@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Iterator
 from typing import Any
 
 from . import config, db
@@ -67,6 +68,68 @@ def chat(
     return chat_with_tools(
         messages, scene=scene, json_mode=json_mode, max_tokens=max_tokens, timeout=timeout
     )["content"]
+
+
+def stream_chat(
+    messages: list[dict[str, Any]],
+    *,
+    scene: str = "generic",
+    max_tokens: int = 1200,
+    timeout: float | None = None,
+) -> Iterator[str]:
+    """流式调用 OpenAI 兼容接口，逐 chunk 产生文本。"""
+    cfg = llm_settings()
+    if not is_configured():
+        raise LLMError("未配置 LLM（设置页填写 Base URL / Model 即可启用）")
+    payload: dict[str, Any] = {
+        "model": cfg.get("model"),
+        "messages": messages,
+        "temperature": float(cfg["temperature"]) if cfg.get("temperature") is not None else 0.3,
+        "max_tokens": max_tokens,
+        "stream": True,
+    }
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if cfg.get("api_key"):
+        headers["Authorization"] = f"Bearer {cfg['api_key']}"
+    request = urllib.request.Request(_endpoint(cfg.get("base_url") or ""), data=data, headers=headers, method="POST")
+
+    started = time.perf_counter()
+    effective_timeout = float(timeout) if timeout is not None else float(cfg.get("timeout") or 60)
+    try:
+        resp = urllib.request.urlopen(request, timeout=effective_timeout)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:300]
+        _audit(scene, str(cfg.get("model")), False, int((time.perf_counter() - started) * 1000), f"HTTP {exc.code}: {detail}")
+        raise LLMError(f"LLM 返回 HTTP {exc.code}：{detail}") from exc
+    except Exception as exc:
+        _audit(scene, str(cfg.get("model")), False, int((time.perf_counter() - started) * 1000), str(exc))
+        raise LLMError(f"LLM 调用失败：{exc}") from exc
+
+    full_chunks: list[str] = []
+    with resp:
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", "replace").strip()
+            if not line:
+                continue
+            if line.startswith("data:"):
+                payload_str = line[5:].strip()
+                if payload_str == "[DONE]":
+                    break
+                try:
+                    chunk_data = json.loads(payload_str)
+                    choices = chunk_data.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta", {})
+                    content_piece = delta.get("content") or ""
+                    if content_piece:
+                        full_chunks.append(content_piece)
+                        yield content_piece
+                except (json.JSONDecodeError, KeyError, IndexError, TypeError):
+                    continue
+
+    _audit(scene, str(cfg.get("model")), True, int((time.perf_counter() - started) * 1000))
 
 
 def chat_with_tools(

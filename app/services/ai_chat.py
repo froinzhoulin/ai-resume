@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import threading
 import uuid
+from collections.abc import Iterator
 from typing import Any
 
 from .. import analysis, db, llm
@@ -237,6 +238,133 @@ def _chat_locked(session_id: str, message: str) -> dict[str, Any]:
         # 本轮有写操作时非空：前端据此显示「查看改动 / 撤销本轮修改」
         "snapshot_version_id": snapshot_version_id,
     }
+
+
+def stream_chat(
+    session_id: str,
+    user_message: str,
+    *,
+    use_llm: bool = True,
+) -> Iterator[dict[str, Any]]:
+    """流式会话问答：获取锁、持久化用户消息、执行工具循环，最后流式输出回复文本并落库。"""
+    if not use_llm or not llm.is_configured():
+        raise llm.LLMError("对话式分析需要配置大模型（设置页「快速接入」可一键填入常见厂商）")
+    message = (user_message or "").strip()[:MAX_MESSAGE_CHARS]
+    if not message:
+        raise ChatError("消息不能为空")
+    lock = _session_lock(session_id)
+    if not lock.acquire(timeout=90):
+        raise ChatError("这个会话正在处理上一条消息，请稍候再发")
+    try:
+        yield from _stream_chat_locked(session_id, message)
+    finally:
+        lock.release()
+
+
+def _stream_chat_locked(session_id: str, message: str) -> Iterator[dict[str, Any]]:
+    session = get_session(session_id)
+    user_msg = append_message(session_id, "user", message)
+    history = _history_messages(session, message)
+    resume_id = session.get("resume_id")
+    tools = ai_tools.tool_schemas(int(resume_id)) if resume_id else None
+
+    tool_log: list[dict[str, Any]] = []
+    convo: list[dict[str, Any]] = [{"role": "system", "content": _system_prompt(session)}, *history]
+
+    pre_profile = None
+    if resume_id:
+        from . import repository
+
+        try:
+            pre_profile = repository.get_resume(int(resume_id))["profile"]
+        except KeyError:
+            pre_profile = None
+
+    yield {"event": "start", "session_id": session_id, "user_message_id": user_msg["id"]}
+
+    snapshot_version_id: int | None = None
+    try:
+        edited_resume = False
+        for _ in range(MAX_TOOL_ROUNDS):
+            if not tools:
+                break
+            resp = llm.chat_with_tools(convo, scene="ai_chat", max_tokens=1200, tools=tools)
+            calls = resp.get("tool_calls") or []
+            if not calls:
+                break
+            convo.append(
+                {
+                    "role": "assistant",
+                    "content": resp.get("content") or "",
+                    "tool_calls": [
+                        {
+                            "id": c.get("id") or "",
+                            "type": "function",
+                            "function": {
+                                "name": c.get("name") or "",
+                                "arguments": json.dumps(c.get("arguments") or {}, ensure_ascii=False),
+                            },
+                        }
+                        for c in calls
+                    ],
+                }
+            )
+            for call in calls:
+                name = call.get("name") or ""
+                args = call.get("arguments") or {}
+                result = (
+                    ai_tools.run_tool(int(resume_id), name, args)
+                    if resume_id
+                    else {"ok": False, "error": "当前会话未绑定简历，无法执行工具"}
+                )
+                if (
+                    result.get("ok")
+                    and name in ai_tools.WRITE_TOOLS
+                    and snapshot_version_id is None
+                    and pre_profile is not None
+                ):
+                    snapshot_version_id = _snapshot_before_ai_edit(int(resume_id), pre_profile)
+                if result.get("ok") and name != "get_resume_snapshot":
+                    edited_resume = True
+                item = {"name": name, "label": ai_tools.tool_label(name), "arguments": args, "result": result}
+                tool_log.append(item)
+                yield {"event": "tool", "tool": item}
+                convo.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call.get("id") or "",
+                        "content": json.dumps(result, ensure_ascii=False),
+                    }
+                )
+            if edited_resume:
+                convo[0] = {"role": "system", "content": _system_prompt(session)}
+
+        full_reply_parts = []
+        for chunk in llm.stream_chat(convo, scene="ai_chat", max_tokens=1500):
+            full_reply_parts.append(chunk)
+            yield {"event": "chunk", "delta": chunk}
+
+        reply_text = "".join(full_reply_parts).strip() or "（无回复内容）"
+        ai_message = append_message(session_id, "assistant", reply_text)
+        yield {
+            "event": "done",
+            "session_id": session_id,
+            "message": ai_message,
+            "reply": ai_message["content"],
+            "tools": tool_log,
+            "snapshot_version_id": snapshot_version_id,
+        }
+    except llm.LLMError as exc:
+        if not tool_log:
+            _delete_message(session_id, user_msg["id"])
+        else:
+            append_message(
+                session_id,
+                "assistant",
+                f"（处理这条消息时模型调用中断，但此前的 {len(tool_log)} 次工具操作已执行，可在时间线核对。）",
+            )
+        yield {"event": "error", "error": str(exc)}
+        raise
 
 
 def _run_tool_loop(
