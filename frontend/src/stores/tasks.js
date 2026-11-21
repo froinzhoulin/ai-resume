@@ -13,9 +13,20 @@ const state = reactive({
 
 let socket = null
 let toastHandler = null
+let resumeUpdatedHandler = null
 
 export function setToastHandler(fn) {
   toastHandler = fn
+}
+
+export function setResumeUpdatedHandler(fn) {
+  resumeUpdatedHandler = fn
+}
+
+// 只清理自己注册的处理器：组件卸载时调用，避免全局槽位持有已卸载组件的闭包，
+// 也不会误清掉后挂载组件刚注册的新处理器。
+export function clearResumeUpdatedHandler(fn) {
+  if (resumeUpdatedHandler === fn) resumeUpdatedHandler = null
 }
 
 export function toast(message, kind = '') {
@@ -53,6 +64,9 @@ function connect() {
     }
     if (msg.type === 'snapshot' && Array.isArray(msg.tasks)) {
       for (const t of msg.tasks) state.tasks[t.id] = t
+    } else if (msg.type === 'resume_updated') {
+      // AI 智能体改写了简历：编辑页若开着同一份，提示用户刷新避免覆盖
+      if (resumeUpdatedHandler) resumeUpdatedHandler(msg)
     } else if (msg.task) {
       state.tasks[msg.task.id] = msg.task
       if (msg.type === 'task.done') toast('任务完成：' + (msg.task.message || msg.task.kind), 'ok')

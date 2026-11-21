@@ -5,7 +5,39 @@
 """
 from __future__ import annotations
 
+from pathlib import Path
+
+from app.routers import api as api_router
 from app.services import pdf_import
+
+
+def test_uploaded_pdf_uses_extractor_and_cleans_up(monkeypatch):
+    target = Path("uploaded.pdf")
+    extracted = {"text": "resume", "source": "pdf", "features": {}}
+    calls = []
+    monkeypatch.setattr(api_router.pdf_import, "extract_pdf", lambda path: calls.append(("extract", path)) or extracted)
+    monkeypatch.setattr(api_router, "_cleanup_upload", lambda path: calls.append(("cleanup", path)))
+
+    assert api_router._parse_upload_sync(target) == extracted
+    assert calls == [("extract", target), ("cleanup", target)]
+
+
+def test_uploaded_pdf_cleans_up_after_failure(monkeypatch):
+    target = Path("broken.pdf")
+    cleaned = []
+
+    def fail(_path):
+        raise ValueError("invalid PDF")
+
+    monkeypatch.setattr(api_router.pdf_import, "extract_pdf", fail)
+    monkeypatch.setattr(api_router, "_cleanup_upload", cleaned.append)
+    try:
+        api_router._parse_upload_sync(target)
+    except ValueError:
+        pass
+    else:
+        assert False, "extract_pdf should have raised"
+    assert cleaned == [target]
 
 SAMPLE = """张伟
 高级后端工程师 | 13800001111 | zhangwei@example.com | 杭州

@@ -214,6 +214,15 @@ async function removeJob(job) {
 // ---- 适配器 ----
 const adapterInfo = ref(null)
 
+async function loadAdapters() {
+  try {
+    const res = await api('/api/jobs/adapters')
+    adapterInfo.value = res?.data || res
+  } catch {
+    adapterInfo.value = null
+  }
+}
+
 // 适配器表：已实现 / 待做 / 不做 三类，文案与改版前逐条一致
 const adapterRows = computed(() => {
   const rows = []

@@ -12,7 +12,8 @@ from __future__ import annotations
 from typing import Any
 
 from .. import analysis, llm
-from ..schemas import normalize_profile, profile_to_text
+from ..schemas import normalize_profile
+from .resume_text import fit_resume_text
 
 ANALYSIS_SYSTEM = (
     "你是资深技术招聘官，熟悉互联网岗位的简历筛选标准。"
@@ -21,7 +22,7 @@ ANALYSIS_SYSTEM = (
     "只基于简历与 JD 的实际内容分析，禁止编造候选人没有的经历；每条结论都要能落到具体文字上。"
 )
 
-# LLM 单次分析的输入上限（超出截断，避免超长简历把 token 打爆）
+# LLM 单次分析的输入上限（按章节优先级裁剪，见 resume_text.fit_resume_text）
 MAX_RESUME_CHARS = 3000
 MAX_JD_CHARS = 2500
 
@@ -224,7 +225,7 @@ def _call_llm(
     baseline: dict[str, Any],
     job_title: str,
 ) -> dict[str, Any]:
-    resume_text = profile_to_text(prof)[:MAX_RESUME_CHARS]
+    resume_text = fit_resume_text(prof, MAX_RESUME_CHARS)
     user = (
         f"目标岗位：{job_title or '（未命名）'}\n"
         f"岗位 JD：\n{jd[:MAX_JD_CHARS]}\n\n"

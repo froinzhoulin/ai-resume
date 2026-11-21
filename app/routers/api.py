@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import hmac
 import uuid
 from pathlib import Path
@@ -29,6 +30,7 @@ from ..analysis import (
 )
 from ..render import fonts
 from ..render import pdf as pdf_render
+from ..render.custom import normalize_custom_style
 from ..schemas import LANG_CHOICES, TEMPLATES, normalize_profile, profile_stats, profile_to_text
 from ..services import (
     agent_review,
@@ -136,6 +138,7 @@ class ExportRequest(_LooseModel):
     version_id: int | None = None
     resume_id: int | None = None
     template: str | None = None
+    custom_style: dict[str, Any] | None = None
     lang: str | None = None
     page_size: str | None = None
     footer: str | None = None
@@ -153,6 +156,7 @@ class CreateVersionRequest(_LooseModel):
     note: str = ""
     jd_id: int | None = None
     is_default: bool = False
+    custom_style: dict[str, Any] | None = None
 
 
 class UpdateVersionRequest(_LooseModel):
@@ -163,6 +167,7 @@ class UpdateVersionRequest(_LooseModel):
     jd_id: int | None = None
     profile: dict[str, Any] | None = None
     is_default: bool | None = None
+    custom_style: dict[str, Any] | None = None
 
 
 class AnalyzeRequest(_LooseModel):
@@ -397,7 +402,7 @@ def _cleanup_upload(path: Path | None) -> None:
 def _parse_upload_sync(target: Path) -> dict[str, Any]:
     """解析上传的 PDF，解析完立刻删除原件（简历属隐私内容，不长期留存）。"""
     try:
-        return _parse_upload_sync(target)
+        return pdf_import.extract_pdf(target)
     finally:
         _cleanup_upload(target)
 
@@ -466,6 +471,8 @@ class AgentReviewRequest(_LooseModel):
     title: str = ""
     use_llm: bool = True
     open_session: bool = True
+    # text 来源且未绑定简历时，是否把解析结果存成一份简历（开会话才有工具可调）
+    save: bool = True
     # 用户关注点提示词（可选）：有就按它倾斜，没有按通用标准
     focus: str = ""
 
@@ -488,18 +495,28 @@ async def agent_review_resume(req: AgentReviewRequest) -> Any:
             profile = repository.get_version(int(version_id))["profile"]
         except KeyError:
             return fail("版本不存在", status=404)
+    parsed_text = False
     if not profile and str(data.get("text") or "").strip():
         parsed = await asyncio.to_thread(pdf_import.parse_resume_text, str(data["text"]))
         profile = parsed["profile"]
+        parsed_text = True
     if not profile:
         return fail("请提供 resume_id / version_id / profile / text 之一")
 
     prof = normalize_profile(profile)
     focus = str(data.get("focus") or "")
+    # 文本来源 + 未绑定简历 + open_session：把解析结果落库成简历，
+    # 否则开会话拿不到 resume_id，智能体没有工具可调（只能空谈建议）。
+    if parsed_text and not resume_id and not version_id and data.get("open_session", True) and data.get("save", True):
+        title = str(data.get("title") or "").strip() or f"{prof['basics'].get('name') or '导入'}的简历"
+        created = await asyncio.to_thread(repository.create_resume, title, prof)
+        resume_id = created["id"]
     if not data.get("open_session", True):
         result = await asyncio.to_thread(
             agent_review.review, prof, use_llm=bool(data.get("use_llm", True)), focus=focus
         )
+        result["resume_id"] = int(resume_id) if resume_id else None
+        result["version_id"] = int(version_id) if version_id else None
         return ok(result)
 
     result = await asyncio.to_thread(
@@ -507,6 +524,7 @@ async def agent_review_resume(req: AgentReviewRequest) -> Any:
         prof,
         use_llm=bool(data.get("use_llm", True)),
         resume_id=int(resume_id) if resume_id else None,
+        version_id=int(version_id) if version_id else None,
         title=str(data.get("title") or ""),
         focus=focus,
     )
@@ -664,12 +682,27 @@ def _profile_for(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _do_export(payload: dict[str, Any], kind: str) -> dict[str, Any]:
     profile = _profile_for(payload)
-    template = str(payload.get("template") or "cn_pro")
+    template = str(payload.get("template") or "")
     lang = payload.get("lang")
+    custom_style = payload.get("custom_style")
+    # 按版本导出且未显式指定外观时，沿用版本保存时的模板/语言/自定义参数，
+    # 保证「存成什么样，导出来就是什么样」（custom_style 随版本落库）。
+    if payload.get("version_id") and (not template or lang is None or custom_style is None):
+        try:
+            version = repository.get_version(int(payload["version_id"]), with_profile=False)
+        except (KeyError, TypeError, ValueError):
+            version = None
+        if version:
+            template = template or version["template"]
+            if lang is None:
+                lang = version["lang"]
+            if custom_style is None:
+                custom_style = version.get("custom_style")
+    template = template or "cn_pro"
     if kind == "both":
-        return exporting.export_both(profile, template=template, lang=lang)
+        return exporting.export_both(profile, template=template, lang=lang, custom_style=custom_style)
     if kind == "docx":
-        return exporting.export_docx(profile, template=template, lang=lang, filename=payload.get("filename"))
+        return exporting.export_docx(profile, template=template, lang=lang, filename=payload.get("filename"), custom_style=custom_style)
     return exporting.export_pdf(
         profile,
         template=template,
@@ -677,6 +710,7 @@ def _do_export(payload: dict[str, Any], kind: str) -> dict[str, Any]:
         page_size=payload.get("page_size"),
         footer=str(payload.get("footer") or ""),
         filename=payload.get("filename"),
+        custom_style=custom_style,
     )
 
 
@@ -691,6 +725,8 @@ async def export_now(kind: str, req: ExportRequest) -> Any:
         result = await asyncio.to_thread(_do_export, data, kind)
     except HTTPException as exc:
         return fail(str(exc.detail))
+    except (TypeError, ValueError) as exc:
+        return fail(str(exc), status=400)
     except Exception as exc:  # noqa: BLE001
         return fail(f"导出失败：{exc}", status=500)
     if data.get("save_version"):
@@ -733,6 +769,25 @@ def delete_export(filename: str) -> Any:
     return ok({"deleted": exporting.delete_export(filename)})
 
 
+@api.get("/exports/{filename}/preview")
+def preview_export(filename: str, page: int = Query(1, ge=1, le=100)) -> Any:
+    """Render one page of an exported PDF as a browser-friendly PNG."""
+    path = exporting.resolve_export(filename)
+    if not path or path.suffix.lower() != ".pdf":
+        return fail("PDF 文件不存在", status=404)
+    import pymupdf
+
+    try:
+        with pymupdf.open(str(path)) as document:
+            if page > document.page_count:
+                return fail("页码超出范围", status=404)
+            pixmap = document[page - 1].get_pixmap(matrix=pymupdf.Matrix(1.5, 1.5), alpha=False)
+            image = pixmap.tobytes("png")
+    except (OSError, RuntimeError, ValueError) as exc:
+        return fail(f"PDF 预览失败：{exc}", status=500)
+    return Response(content=image, media_type="image/png", headers={"Cache-Control": "private, no-store"})
+
+
 @api.get("/versions/{version_id}/export")
 async def export_version(
     version_id: int,
@@ -749,6 +804,7 @@ async def export_version(
         "profile": version["profile"],
         "template": template or version["template"],
         "lang": lang or version["lang"],
+        "custom_style": version.get("custom_style"),
         "filename": None,
     }
     try:
@@ -769,6 +825,76 @@ async def export_version(
     return FileResponse(path, media_type=media, filename=first.get("display_name") or path.name)
 
 
+# ---------------------------------------------------------------- AI 编辑安全网
+
+
+class UndoAiEditRequest(_LooseModel):
+    version_id: int | None = None
+
+
+@api.post("/resumes/{resume_id}/undo-ai-edit")
+async def undo_ai_edit(resume_id: int, req: UndoAiEditRequest) -> Any:
+    """把简历恢复到指定快照版本——「撤销本轮 AI 修改」的落点。"""
+    raw = req.data().get("version_id")
+    if not raw:
+        return fail("需要 version_id（AI 修改前快照）", status=400)
+    try:
+        version = await asyncio.to_thread(repository.get_version, int(raw))
+    except KeyError:
+        return fail("快照版本不存在", status=404)
+    except (TypeError, ValueError):
+        return fail("version_id 不合法", status=400)
+    if int(version["resume_id"]) != resume_id:
+        return fail("该快照不属于这份简历", status=400)
+
+    def work() -> dict[str, Any]:
+        updated = repository.update_resume(resume_id, {"profile": version["profile"]})
+        repository.log_event(
+            resume_id=resume_id,
+            version_id=int(version["id"]),
+            kind="ai_undo",
+            message=f"撤销 AI 修改，恢复到「{version['name']}」",
+        )
+        # 与 ai_edit 同一广播通道：开着的编辑页要提示内容已变化
+        tasks.emit(
+            {
+                "type": "resume_updated",
+                "resume_id": resume_id,
+                "source": "ai_undo",
+                "message": f"已恢复到「{version['name']}」",
+            }
+        )
+        return updated
+
+    try:
+        updated = await asyncio.to_thread(work)
+    except KeyError:
+        return fail("简历不存在", status=404)
+    return ok(updated)
+
+
+@api.get("/resumes/{resume_id}/ai-edit-diff")
+def ai_edit_diff(resume_id: int, version_id: int = Query(..., ge=1)) -> Any:
+    """快照版本与当前简历内容的文本 diff，供撤销确认框展示改了什么。"""
+    try:
+        version = repository.get_version(version_id)
+        resume = repository.get_resume(resume_id)
+    except KeyError as exc:
+        return fail(str(exc), status=404)
+    if int(version["resume_id"]) != resume_id:
+        return fail("该快照不属于这份简历", status=400)
+    before = profile_to_text(version["profile"]).splitlines()
+    after = profile_to_text(resume["profile"]).splitlines()
+    lines = list(
+        difflib.unified_diff(
+            before, after,
+            fromfile=f"快照 · {version['name']}", tofile="当前内容",
+            lineterm="", n=1,
+        )
+    )
+    return ok({"changed": bool(lines), "diff": lines[:240], "truncated": len(lines) > 240})
+
+
 # ---------------------------------------------------------------- 3.1 版本
 
 
@@ -781,6 +907,7 @@ def list_versions(resume_id: int) -> dict[str, Any]:
 def create_version(resume_id: int, req: CreateVersionRequest) -> Any:
     data = req.model_dump()
     try:
+        style = normalize_custom_style(data["custom_style"]) if data.get("custom_style") is not None else None
         version = repository.create_version(
             resume_id,
             name=str(data.get("name") or f"版本 {now_iso()}"),
@@ -790,9 +917,12 @@ def create_version(resume_id: int, req: CreateVersionRequest) -> Any:
             note=str(data.get("note") or ""),
             jd_id=data.get("jd_id"),
             is_default=bool(data.get("is_default")),
+            custom_style=style,
         )
     except KeyError as exc:
         return fail(str(exc), status=404)
+    except (TypeError, ValueError) as exc:
+        return fail(str(exc), status=400)
     return ok(version)
 
 
@@ -806,10 +936,15 @@ def get_version(version_id: int) -> Any:
 
 @api.put("/versions/{version_id}")
 def update_version(version_id: int, req: UpdateVersionRequest) -> Any:
+    data = req.data()
     try:
-        return ok(repository.update_version(version_id, req.data()))
+        if data.get("custom_style") is not None:
+            data["custom_style"] = normalize_custom_style(data["custom_style"])
+        return ok(repository.update_version(version_id, data))
     except KeyError as exc:
         return fail(str(exc), status=404)
+    except (TypeError, ValueError) as exc:
+        return fail(str(exc), status=400)
 
 
 @api.delete("/versions/{version_id}")
@@ -1546,10 +1681,13 @@ class LoginRequest(_LooseModel):
 @api.get("/auth/status")
 def auth_status(request: Request) -> dict[str, Any]:
     """前端启动时查询：要不要弹登录框。"""
-    enabled = bool(security.current_token())
+    try:
+        expected = security.current_token()
+    except security.AccessConfigError:
+        return fail("访问控制配置无法读取", status=503)
+    enabled = bool(expected)
     authed = True
     if enabled:
-        expected = security.current_token()
         provided = request.headers.get("x-access-token", "") or request.cookies.get("ai_resume_token", "")
         authed = bool(provided) and hmac.compare_digest(provided, expected)
     return ok({"enabled": enabled, "authed": authed})
@@ -1558,7 +1696,10 @@ def auth_status(request: Request) -> dict[str, Any]:
 @api.post("/auth/login")
 def auth_login(req: LoginRequest) -> Any:
     """校验口令并写入 cookie（HttpOnly，仅本机有效场景够用）。"""
-    expected = security.current_token()
+    try:
+        expected = security.current_token()
+    except security.AccessConfigError:
+        return fail("访问控制配置无法读取", status=503)
     if not expected:
         return ok({"enabled": False, "authed": True})
     token = str(req.data().get("token") or "")

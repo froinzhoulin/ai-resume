@@ -92,6 +92,7 @@ def export_pdf(
     page_size: str | None = None,
     footer: str = "",
     filename: str | None = None,
+    custom_style: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     prof = normalize_profile(profile)
     lang = render_base.pick_lang(prof, lang, template)
@@ -100,7 +101,7 @@ def export_pdf(
     name = safe_filename(filename) if filename else pdf_render.default_filename(prof, template, lang)
     path = _out_path(name)
     with _atomic_output(path) as part:
-        result = pdf_render.build_pdf(prof, part, template=template, lang=lang, page_size=page_size, footer=footer)
+        result = pdf_render.build_pdf(prof, part, template=template, lang=lang, page_size=page_size, footer=footer, custom_style=custom_style)
     result["kind"] = "pdf"
     result["display_name"] = name
     result["path"] = str(path)
@@ -115,13 +116,14 @@ def export_docx(
     template: str = "cn_pro",
     lang: str | None = None,
     filename: str | None = None,
+    custom_style: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     prof = normalize_profile(profile)
     lang = render_base.pick_lang(prof, lang, template)
     name = safe_filename(filename) if filename else docx_render.default_filename(prof, template, lang)
     path = _out_path(name)
     with _atomic_output(path) as part:
-        result = docx_render.build_docx(prof, part, template=template, lang=lang)
+        result = docx_render.build_docx(prof, part, template=template, lang=lang, custom_style=custom_style)
     result["kind"] = "docx"
     result["display_name"] = name
     result["path"] = str(path)
@@ -130,10 +132,10 @@ def export_docx(
     return result
 
 
-def export_both(profile: dict[str, Any], *, template: str = "cn_pro", lang: str | None = None) -> dict[str, Any]:
+def export_both(profile: dict[str, Any], *, template: str = "cn_pro", lang: str | None = None, custom_style: dict[str, Any] | None = None) -> dict[str, Any]:
     return {
-        "pdf": export_pdf(profile, template=template, lang=lang),
-        "docx": export_docx(profile, template=template, lang=lang),
+        "pdf": export_pdf(profile, template=template, lang=lang, custom_style=custom_style),
+        "docx": export_docx(profile, template=template, lang=lang, custom_style=custom_style),
     }
 
 
@@ -186,5 +188,10 @@ def delete_export(filename: str) -> bool:
 def suggest_version_name(profile: dict[str, Any], template: str, jd_title: str = "") -> str:
     date = now_iso()[:10]
     tail = norm_space(jd_title)[:20]
-    label = {"cn_pro": "中文专业版", "en_min": "English Minimal"}.get(template, template)
+    label = {
+        "cn_pro": "中文专业版", "cn_modern": "现代蓝绿",
+        "cn_compact": "紧凑商务", "cn_warm": "暖色典雅",
+        "en_min": "English Minimal",
+        "custom": "自定义模板",
+    }.get(template, template)
     return " · ".join(x for x in (date, tail or label, "") if x).strip(" ·")

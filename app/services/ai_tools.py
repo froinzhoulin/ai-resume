@@ -14,13 +14,20 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+from .. import tasks
 from ..schemas import normalize_profile
 from . import repository
 
 MAX_TEXT_LEN = 600
 
-# 允许 AI 修改的 basics 字段（白名单，避免 AI 乱改姓名/照片）
-BASICS_FIELDS = ("headline", "city", "email", "phone", "summary_note")
+# 会改动简历内容的工具（save_version 只存版本不改本体，get_resume_snapshot 只读）。
+# ai_chat 据此在每轮首次写操作前自动存快照，供「一键撤销」回退。
+WRITE_TOOLS = frozenset({"update_bullet", "add_bullet", "remove_bullet", "update_basics"})
+
+# 允许 AI 修改的 basics 字段（白名单，避免 AI 乱改姓名/照片）。
+# 注意：必须是 schemas.normalize_profile 会保留的真实字段；
+# summary 之类的章节字段不在 basics 里，不能用这个工具改。
+BASICS_FIELDS = ("headline", "city", "email", "phone")
 
 
 class ToolError(RuntimeError):
@@ -173,6 +180,16 @@ def _load_profile(resume_id: int) -> dict[str, Any]:
 def _save_profile(resume_id: int, profile: dict[str, Any], message: str) -> dict[str, Any]:
     updated = repository.update_resume(resume_id, {"profile": profile})
     repository.log_event(resume_id=resume_id, kind="ai_edit", message=message)
+    # 广播给所有打开的页面：编辑页若正开着这份简历，提示用户刷新，
+    # 避免用户随后点「保存」用编辑器里的旧内容覆盖掉 AI 刚写入的修改。
+    tasks.emit(
+        {
+            "type": "resume_updated",
+            "resume_id": resume_id,
+            "source": "ai_edit",
+            "message": message[:120],
+        }
+    )
     return updated
 
 

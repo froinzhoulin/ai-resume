@@ -19,11 +19,12 @@ from __future__ import annotations
 from typing import Any
 
 from .. import analysis, llm
-from ..schemas import normalize_profile, profile_stats, profile_to_text
+from ..schemas import normalize_profile, profile_stats
 from ..utils import now_iso
 from . import ai_chat
+from .resume_text import fit_resume_text
 
-# 输入上限：避免超长简历把 token 打爆
+# 输入上限：避免超长简历把 token 打爆（裁剪逻辑见 resume_text.fit_resume_text）
 MAX_RESUME_CHARS = 3200
 
 REVIEW_SYSTEM = (
@@ -57,6 +58,11 @@ REVIEW_PROMPT = """请点评这份简历，输出 JSON（不要 markdown 代码�
 
 class ReviewError(RuntimeError):
     """点评相关的可预期错误。"""
+
+
+def _fit_resume_text(profile: dict[str, Any], limit: int = MAX_RESUME_CHARS) -> str:
+    """按章节优先级裁剪简历文本（实现见 resume_text.fit_resume_text）。"""
+    return fit_resume_text(profile, limit)
 
 
 # ------------------------------------------------------------------ 规则版点评
@@ -154,7 +160,7 @@ def _build_extra(focus: str) -> str:
 
 
 def _call_llm(profile: dict[str, Any], meta: dict[str, Any], focus: str = "") -> dict[str, Any]:
-    resume_text = profile_to_text(profile)[:MAX_RESUME_CHARS]
+    resume_text = _fit_resume_text(profile)
     # 点评要产出 3-6 条「问题+为什么+怎么改」，输出量远大于普通对话。
     # 默认 60s 超时不够（实测正好在 60s 被掐断），这里显式放宽到 180s。
     data = llm.chat_json(
@@ -229,7 +235,12 @@ def open_session(
     job_title: str = "",
     job_id: int | None = None,
 ) -> dict[str, Any]:
-    """开一个可续聊的智能体会话（绑定这份简历），用于后续对话改简历。"""
+    """开一个可续聊的智能体会话（绑定这份简历），用于后续对话改简历。
+
+    resume_id / version_id 必须至少绑定一个，否则会话内没有工具可调
+    （ai_chat 只给绑定了简历的会话下发 tool_schemas）。title 仅作展示，
+    会话本身以「简历 + JD」为上下文，不落库。
+    """
     session = ai_chat.create_session(
         resume_id=resume_id,
         version_id=version_id,
@@ -246,16 +257,21 @@ def quick_start(
     *,
     use_llm: bool = True,
     resume_id: int | None = None,
+    version_id: int | None = None,
     title: str = "",
     focus: str = "",
 ) -> dict[str, Any]:
-    """一次调用完成：点评 + 开会话。给「上传即分析」用。"""
+    """一次调用完成：点评 + 开会话。给「上传即分析」用。
+
+    会话沿用点评时选定的 resume_id / version_id，保证点评完右侧
+    对话框里的智能体真的能调用工具改这份简历（而不是只能给建议）。
+    """
     meta = {
         "resume_id": resume_id,
         "title": title or (profile.get("basics") or {}).get("name") or "未命名简历",
         "reviewed_at": now_iso(),
     }
     result = review(profile, use_llm=use_llm, meta=meta, focus=focus)
-    session = open_session(profile, resume_id=resume_id, version_id=None, title=title)
+    session = open_session(profile, resume_id=resume_id, version_id=version_id, title=title)
     result["session_id"] = session["id"]
     return result

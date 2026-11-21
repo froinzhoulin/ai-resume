@@ -5,6 +5,7 @@ import { createRouter, createWebHistory } from 'vue-router'
 const routes = [
   { path: '/', name: 'dashboard', component: () => import('./views/DashboardView.vue') },
   { path: '/resumes', name: 'resumes', component: () => import('./views/ResumesView.vue') },
+  { path: '/templates', name: 'templates', component: () => import('./views/TemplatesView.vue') },
   { path: '/resumes/new', name: 'resume-new', component: () => import('./views/EditorView.vue') },
   { path: '/resumes/:id', name: 'resume-edit', component: () => import('./views/EditorView.vue') },
   { path: '/analyze', name: 'analyze', component: () => import('./views/AnalyzeView.vue') },

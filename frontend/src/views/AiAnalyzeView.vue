@@ -21,6 +21,7 @@ import {
 } from '@element-plus/icons-vue'
 
 import { api } from '../api'
+import AiUndoBar from '../components/AiUndoBar.vue'
 import { toast } from '../stores/tasks'
 
 const route = useRoute()
@@ -50,6 +51,8 @@ const chatError = ref('')
 const chatScrollRef = ref(null)
 // 工具调用记录：{name, arguments, result, ok} —— 展示 AI 动手改了什么
 const toolCalls = ref([])
+// 最近一轮 AI 写操作的「修改前快照」版本 id：有值就显示撤销横幅
+const lastSnapshot = ref(null)
 // 抽屉对话框开关
 const chatOpen = ref(false)
 
@@ -175,6 +178,7 @@ async function ensureChatSession() {
   chatSessionId.value = ''
   chatMessages.value = []
   chatError.value = ''
+  lastSnapshot.value = null
   const body = { jd_text: jdText.value.trim() }
   if (jobId.value) body.job_id = Number(jobId.value)
   if (versionId.value) body.version_id = Number(versionId.value)
@@ -214,6 +218,8 @@ async function sendChat() {
   chatInput.value = ''
   const res = await api('/api/ai/sessions/' + chatSessionId.value + '/messages', {
     method: 'POST',
+    // 一轮对话后端最多连续 5 次 LLM 调用（工具循环），默认 120s 会把长回合误判为失败
+    timeout: 300000,
     body: { content: text },
   })
   sending.value = false
@@ -226,6 +232,7 @@ async function sendChat() {
   if (Array.isArray(res.data.tools) && res.data.tools.length) {
     toolCalls.value.push(...res.data.tools)
   }
+  lastSnapshot.value = res.data.snapshot_version_id || null
   scrollChatToBottom()
 }
 
@@ -572,6 +579,13 @@ onMounted(async () => {
       </div>
 
       <div class="drawer-foot">
+        <AiUndoBar
+          v-if="lastSnapshot && resumeId"
+          :resume-id="resumeId"
+          :version-id="lastSnapshot"
+          class="mb-2"
+          @undone="lastSnapshot = null"
+        />
         <el-input
           v-model="chatInput"
           type="textarea"
@@ -582,7 +596,7 @@ onMounted(async () => {
           @keydown.ctrl.enter="sendChat"
         />
         <div class="foot-actions">
-          <span class="small muted">AI 会直接写入简历，改动都可在时间线查看</span>
+          <span class="small muted">AI 改动前会自动存快照，可整轮撤销；记录可在时间线查看</span>
           <el-button
             type="primary"
             :loading="sending"

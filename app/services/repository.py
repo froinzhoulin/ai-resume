@@ -176,6 +176,8 @@ def _version_row(row: sqlite3.Row, *, with_profile: bool = True) -> dict[str, An
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
         "source_hash": row["source_hash"] if "source_hash" in row.keys() else "",  # noqa: SIM118 -- sqlite3.Row 直接 in 查的是值
+        # custom 模板的外观参数随版本落库，导出时原样复现（空串 → None）
+        "custom_style": jloads(row["custom_style"], None) if "custom_style" in row.keys() and row["custom_style"] else None,  # noqa: SIM118
     }
     if with_profile:
         profile = normalize_profile(jloads(row["profile"], {}))
@@ -219,6 +221,7 @@ def create_version(
     note: str = "",
     jd_id: int | None = None,
     is_default: bool = False,
+    custom_style: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     base = get_resume(resume_id)
     prof = normalize_profile(profile if profile is not None else base["profile"])
@@ -239,6 +242,7 @@ def create_version(
         "jd_id": jd_id,
         "is_default": 1 if is_default else 0,
         "source_hash": source_hash,
+        "custom_style": jdumps(custom_style) if custom_style else "",
         "updated_at": ts,
     }
     # 取消默认 → 写入版本 → 补默认 → 重建索引，这几步必须同生共死：
@@ -285,6 +289,8 @@ def update_version(version_id: int, patch: dict[str, Any]) -> dict[str, Any]:
         data["note"] = norm_space(str(patch["note"]))
     if "jd_id" in patch:
         data["jd_id"] = patch["jd_id"]
+    if "custom_style" in patch:
+        data["custom_style"] = jdumps(patch["custom_style"]) if patch["custom_style"] else ""
     if patch.get("profile") is not None:
         prof = normalize_profile(patch["profile"])
         data["profile"] = jdumps(prof)
@@ -584,7 +590,7 @@ def log_event(
 
 
 def timeline(
-    *, application_id: int | None = None, resume_id: int | None = None, limit: int = 200
+    *, application_id: int | None = None, resume_id: int | None = None, limit: int = 200, offset: int = 0
 ) -> list[dict[str, Any]]:
     sql = "SELECT * FROM timeline_events WHERE 1=1"
     params: list[Any] = []
@@ -594,8 +600,8 @@ def timeline(
     if resume_id:
         sql += " AND resume_id = ?"
         params.append(resume_id)
-    sql += " ORDER BY id DESC LIMIT ?"
-    params.append(limit)
+    sql += " ORDER BY id DESC LIMIT ? OFFSET ?"
+    params.extend((limit, offset))
     rows = db.query(sql, params)
     out = []
     for row in rows:
@@ -823,25 +829,35 @@ def export_all() -> dict[str, Any]:
     """导出全部业务数据为单个 JSON（便于迁移，不含二进制导出文件）。"""
     import json
 
-    payload = {
-        "exported_at": now_iso(),
-        "resumes": list_resumes(include_archived=True, limit=1000),
-        "jobs": [
-            {
-                "id": r["id"],
-                "company": r["company"],
-                "title": r["title"],
-                "city": r["city"],
-                "salary": r["salary"],
-                "url": r["url"],
-                "raw_text": r["raw_text"],
-                "source": r["source"],
-            }
-            for r in db.query("SELECT * FROM job_descriptions")
-        ],
-        "applications": list_applications(limit=2000),
-        "timeline": timeline(limit=2000),
-    }
+    def every_page(fetch, *, batch_size: int = 500) -> list[dict[str, Any]]:
+        records: list[dict[str, Any]] = []
+        while True:
+            page = fetch(limit=batch_size, offset=len(records))
+            records.extend(page)
+            if len(page) < batch_size:
+                return records
+
+    with db.read_snapshot():
+        payload = {
+            "exported_at": now_iso(),
+            "resumes": every_page(lambda **page: list_resumes(include_archived=True, **page)),
+            "versions": [_version_row(row) for row in db.query("SELECT * FROM versions ORDER BY id")],
+            "jobs": [
+                {
+                    "id": r["id"],
+                    "company": r["company"],
+                    "title": r["title"],
+                    "city": r["city"],
+                    "salary": r["salary"],
+                    "url": r["url"],
+                    "raw_text": r["raw_text"],
+                    "source": r["source"],
+                }
+                for r in db.query("SELECT * FROM job_descriptions")
+            ],
+            "applications": every_page(list_applications),
+            "timeline": every_page(timeline),
+        }
     name = f"ai-resume-data-{now_iso().replace(':', '').replace('-', '')}.json"
     target = config.BACKUP_DIR / name
     target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")

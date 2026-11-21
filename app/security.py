@@ -21,9 +21,10 @@ from __future__ import annotations
 import hmac
 import os
 from typing import Any
+from urllib.parse import urlsplit
 
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.requests import Request
+from starlette.requests import HTTPConnection, Request
 from starlette.responses import JSONResponse, Response
 
 from . import config
@@ -40,6 +41,10 @@ COOKIE_NAME = "ai_resume_token"
 HEADER_NAME = "x-access-token"
 
 
+class AccessConfigError(RuntimeError):
+    """Access control configuration is unavailable; deny protected access."""
+
+
 def current_token() -> str:
     """取当前生效的访问口令（环境变量优先，其次配置文件，空字符串表示未启用）。"""
     env = os.environ.get("AI_RESUME_ACCESS_TOKEN", "").strip()
@@ -47,8 +52,8 @@ def current_token() -> str:
         return env
     try:
         cfg = config.load_config()
-    except Exception:  # noqa: BLE001 - 配置坏了不能把服务卡死
-        return ""
+    except Exception as exc:
+        raise AccessConfigError("访问控制配置无法读取") from exc
     return str(cfg.get("access_token") or "").strip()
 
 
@@ -58,15 +63,51 @@ def _is_public(path: str) -> bool:
     return any(path.startswith(p) for p in PUBLIC_PREFIXES)
 
 
-def _provided_token(request: Request) -> str:
+def _provided_token(request: HTTPConnection) -> str:
     return request.headers.get(HEADER_NAME, "") or request.cookies.get(COOKIE_NAME, "")
+
+
+def is_authorized(connection: HTTPConnection) -> bool:
+    """Apply the optional access token to HTTP and WebSocket connections."""
+    expected = current_token()
+    if not expected:
+        return True
+    provided = _provided_token(connection)
+    return bool(provided) and hmac.compare_digest(provided, expected)
+
+
+def is_same_origin(connection: HTTPConnection) -> bool:
+    """Reject browser WebSocket handshakes from a different origin."""
+    origin = connection.headers.get("origin")
+    if not origin:
+        return True  # non-browser clients may omit Origin
+    try:
+        parsed = urlsplit(origin)
+        request_host = urlsplit("//" + connection.headers.get("host", ""))
+        expected_scheme = "https" if connection.scope.get("scheme") in ("https", "wss") else "http"
+        if (
+            parsed.scheme != expected_scheme
+            or not parsed.hostname
+            or parsed.username
+            or parsed.password
+            or parsed.hostname.lower() != (request_host.hostname or "").lower()
+        ):
+            return False
+        return (parsed.port or (443 if parsed.scheme == "https" else 80)) == (
+            request_host.port or (443 if expected_scheme == "https" else 80)
+        )
+    except ValueError:
+        return False
 
 
 class AccessTokenMiddleware(BaseHTTPMiddleware):
     """口令中间件：未启用口令时直接放行（本机默认情形）。"""
 
     async def dispatch(self, request: Request, call_next: Any) -> Response:
-        expected = current_token()
+        try:
+            expected = current_token()
+        except AccessConfigError:
+            return JSONResponse({"ok": False, "error": "访问控制配置无法读取"}, status_code=503)
         if not expected:
             return await call_next(request)
         if _is_public(request.url.path):

@@ -42,6 +42,7 @@ _BOLD_CANDIDATES: list[tuple[str, int]] = [
 
 _lock = threading.RLock()
 _state: dict[str, object] = {"resolved": False}
+_custom_families: dict[str, tuple[str, str]] = {}
 
 
 def _font_dirs() -> list[Path]:
@@ -114,6 +115,27 @@ def font_names(style: str = "regular") -> tuple[str, str]:
     if style == "sans_en":
         return "Helvetica", "Helvetica-Bold"
     return str(info["regular"]), str(info["bold"])
+
+
+def custom_font_names(family: str) -> tuple[str, str]:
+    """Register optional CJK families once; fall back to the installed default."""
+    if family == "sans":
+        return font_names()
+    with _lock:
+        if family in _custom_families:
+            return _custom_families[family]
+        candidates = {
+            "serif": [("simsun.ttc", 0), ("NotoSerifCJK-Regular.ttc", 0), ("SourceHanSerifSC-Regular.otf", 0)],
+            "bold": [("simhei.ttf", 0), ("msyhbd.ttc", 0), ("NotoSansCJK-Bold.ttc", 0)],
+        }.get(family, [])
+        result = font_names()
+        for filename, index in candidates:
+            path = _find(filename)
+            if path and _register(f"CJK-Custom-{family}", path, index):
+                result = (f"CJK-Custom-{family}", f"CJK-Custom-{family}")
+                break
+        _custom_families[family] = result
+        return result
 
 
 def font_info() -> dict[str, object]:

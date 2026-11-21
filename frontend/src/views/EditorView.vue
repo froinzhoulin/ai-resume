@@ -6,7 +6,7 @@
  * 本轮改造：视图层整体换成 Element Plus 组件（el-form / el-tabs / el-card /
  * el-table / el-collapse / el-progress / el-descriptions / el-popconfirm …），
  * 脚本逻辑、字段名与所有加固分支一字未改——含「应用 JSON」的类型守卫。 */
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessageBox } from 'element-plus'
 import {
@@ -29,13 +29,14 @@ import {
 } from '@element-plus/icons-vue'
 
 import { api } from '../api'
-import { toast } from '../stores/tasks'
+import { clearResumeUpdatedHandler, setResumeUpdatedHandler, toast } from '../stores/tasks'
 
 const route = useRoute()
 const router = useRouter()
 
 const loading = ref(false)
 const saving = ref(false)
+const aiStaleVisible = ref(false)
 const currentId = ref(null)
 const resumeMeta = ref({})
 
@@ -513,12 +514,34 @@ watch(
   },
 )
 
+// AI 智能体改写简历时后端会广播 resume_updated；编辑页若开着同一份简历，
+// 提示用户刷新，避免随后点「保存」用编辑器里的旧内容覆盖 AI 的修改。
+const onAiResumeUpdated = (msg) => {
+  if (String(msg.resume_id) !== String(currentId.value)) return
+  // ai_edit：智能体改写；ai_undo：一键撤销恢复——两者都让编辑器内容过期
+  if (msg.source === 'ai_edit' || msg.source === 'ai_undo') aiStaleVisible.value = true
+}
 onMounted(() => {
+  setResumeUpdatedHandler(onAiResumeUpdated)
   loadTemplates()
   const id = route.params.id
   if (id) loadResume(id)
   else resetToNew()
 })
+// 卸载时注销处理器，不让全局槽位持有已卸载组件的闭包。
+// 回到编辑页时 onMounted 会重新载入最新内容（已含 AI 修改），无需补发过期提示。
+onUnmounted(() => clearResumeUpdatedHandler(onAiResumeUpdated))
+
+async function reloadAfterAiEdit() {
+  aiStaleVisible.value = false
+  if (!currentId.value) return
+  await loadResume(currentId.value)
+  toast('已载入 AI 修改后的最新内容', 'ok')
+}
+
+function ignoreAiEdit() {
+  aiStaleVisible.value = false
+}
 
 /* ---------------- 版本 ---------------- */
 
@@ -733,6 +756,14 @@ const completenessColor = computed(() => {
     </div>
 
     <el-alert v-if="loading" class="mb-3" type="info" :closable="false" show-icon title="正在加载简历…" />
+
+    <el-alert v-if="aiStaleVisible" class="mb-3" type="warning" show-icon :closable="false">
+      <template #title>
+        AI 智能体刚刚修改了这份简历（改写或撤销）。继续编辑会以当前内容为准并覆盖 AI 的修改。
+        <el-button link type="primary" @click="reloadAfterAiEdit">载入最新内容</el-button>
+        <el-button link @click="ignoreAiEdit">继续用我的版本</el-button>
+      </template>
+    </el-alert>
 
     <el-row :gutter="16">
       <!-- 左：内容编辑 -->

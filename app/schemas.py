@@ -10,7 +10,7 @@ from typing import Any
 from .utils import dedupe, norm_space, truncate
 
 LANG_CHOICES = ("zh", "en")
-TEMPLATES = ("cn_pro", "en_min")
+TEMPLATES = ("cn_pro", "cn_modern", "cn_compact", "cn_warm", "en_min", "custom")
 
 PHOTO_KEYS = ("photo",)
 

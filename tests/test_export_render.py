@@ -5,12 +5,18 @@ import base64
 import copy
 import io
 
+import pymupdf
 import pytest
+from docx import Document
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.shared import RGBColor
 from PIL import Image
 
 from app import config
 from app.render import pdf as pdf_render
 from app.render import photo as photo_mod
+from app.render.custom import normalize_custom_style
+from app.routers import api as api_router
 from app.seed import BACKEND_RESUME
 from app.services import exporting
 
@@ -32,11 +38,89 @@ def test_export_pdf_success():
     assert result["pages"] >= 1
 
 
+def test_exported_pdf_preview_is_png():
+    result = exporting.export_pdf(BACKEND_RESUME, template="cn_pro", lang="zh")
+    response = api_router.preview_export(result["filename"], page=1)
+    assert response.status_code == 200
+    assert response.media_type == "image/png"
+    assert response.body.startswith(b"\x89PNG\r\n\x1a\n")
+    assert response.headers["cache-control"] == "private, no-store"
+    assert api_router.preview_export(result["filename"], page=result["pages"] + 1).status_code == 404
+    assert api_router.preview_export("missing.pdf", page=1).status_code == 404
+
+
 def test_export_docx_success():
     result = exporting.export_docx(BACKEND_RESUME, template="cn_pro", lang="zh")
     assert result["filename"].endswith(".docx")
     path = config.EXPORT_DIR / result["filename"]
     assert path.exists() and path.stat().st_size > 3000
+
+
+@pytest.mark.parametrize("template", ["cn_modern", "cn_compact", "cn_warm"])
+def test_additional_templates_render_pdf_and_word(template):
+    assert template in [item["id"] for item in api_router.templates()["data"]["templates"]]
+    pdf_result = exporting.export_pdf(BACKEND_RESUME, template=template, lang="zh")
+    word_result = exporting.export_docx(BACKEND_RESUME, template=template, lang="zh")
+    assert pdf_result["template"] == template
+    assert pdf_result["pages"] >= 1
+    assert pdf_result["size"] > 2000
+    assert word_result["template"] == template
+    document = Document(config.EXPORT_DIR / word_result["filename"])
+    assert document.paragraphs[0].text == BACKEND_RESUME["basics"]["name"]
+    assert document.paragraphs[0].runs[0].font.color.rgb is not None
+
+
+def test_custom_template_settings_reach_pdf_and_word():
+    style = {"accent": "#b44b4b", "density": "spacious", "align": "center", "margin_mm": 20}
+    assert "custom" in [item["id"] for item in api_router.templates()["data"]["templates"]]
+    result = api_router._do_export({"profile": BACKEND_RESUME, "template": "custom", "custom_style": style}, "both")
+    assert result["pdf"]["custom_style"] == normalize_custom_style(style)
+    assert result["pdf"]["pages"] >= 1
+    with pymupdf.open(config.EXPORT_DIR / result["pdf"]["filename"]) as pdf:
+        colors = [span["color"] for block in pdf[0].get_text("dict")["blocks"]
+                  for line in block.get("lines", []) for span in line["spans"]]
+        assert 0xB44B4B in colors
+    assert result["docx"]["custom_style"] == normalize_custom_style(style)
+    document = Document(config.EXPORT_DIR / result["docx"]["filename"])
+    assert document.paragraphs[0].alignment == WD_ALIGN_PARAGRAPH.CENTER
+    assert document.paragraphs[0].runs[0].font.color.rgb == RGBColor(0xB4, 0x4B, 0x4B)
+    assert document.sections[0].left_margin.cm == pytest.approx(2.0, abs=0.01)
+
+
+@pytest.mark.parametrize("layout", ["single", "banner", "columns"])
+def test_custom_layouts_and_font_choices_render(layout):
+    style = {
+        "layout": layout, "font_family": "serif", "font_scale": 110,
+        "section_style": "block", "text_color": "#333333", "muted_color": "#707070",
+    }
+    pdf_result = exporting.export_pdf(BACKEND_RESUME, template="custom", lang="zh", custom_style=style)
+    word_result = exporting.export_docx(BACKEND_RESUME, template="custom", lang="zh", custom_style=style)
+    assert pdf_result["pages"] >= 1
+    assert pdf_result["size"] > 2000
+    document = Document(config.EXPORT_DIR / word_result["filename"])
+    assert document.paragraphs[0].runs[0].font.name == "宋体"
+    assert document.styles["Normal"].font.color.rgb == RGBColor(0x33, 0x33, 0x33)
+    if layout == "columns":
+        assert document.sections[-1]._sectPr.xpath("./w:cols")[0].get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}num") == "2"
+
+
+def test_custom_columns_continue_across_pages():
+    profile = copy.deepcopy(BACKEND_RESUME)
+    profile["experiences"] *= 4
+    result = exporting.export_pdf(profile, template="custom", lang="zh", custom_style={"layout": "columns"})
+    with pymupdf.open(config.EXPORT_DIR / result["filename"]) as pdf:
+        assert pdf.page_count >= 2
+        assert pdf[1].get_text().strip()
+
+
+@pytest.mark.parametrize("style", [
+    {"accent": "red"}, {"text_color": "white"}, {"density": "tiny"},
+    {"align": "right"}, {"font_family": "script"}, {"layout": "grid"},
+    {"section_style": "giant"}, {"font_scale": 300}, {"margin_mm": 5},
+])
+def test_custom_template_rejects_invalid_options(style):
+    with pytest.raises(ValueError, match="custom_style"):
+        api_router._do_export({"profile": BACKEND_RESUME, "template": "custom", "custom_style": style}, "pdf")
 
 
 def test_build_pdf_resolves_cn_font():

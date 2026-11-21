@@ -5,9 +5,15 @@
 """
 from __future__ import annotations
 
+import asyncio
 import hmac
 
-from app import security
+import pytest
+from starlette.requests import Request
+from starlette.websockets import WebSocket
+
+from app import config, security
+from app.routers import pages
 
 
 def test_no_token_means_disabled(monkeypatch):
@@ -28,15 +34,31 @@ def test_token_from_config(monkeypatch):
     assert security.current_token() == "from-cfg"
 
 
-def test_broken_config_does_not_crash(monkeypatch):
-    """配置文件损坏不能把服务卡死。"""
+def test_broken_config_denies_access(monkeypatch):
+    """配置文件损坏时拒绝受保护的请求。"""
     monkeypatch.delenv("AI_RESUME_ACCESS_TOKEN", raising=False)
 
     def boom():
         raise RuntimeError("配置损坏")
 
     monkeypatch.setattr(security.config, "load_config", boom)
-    assert security.current_token() == ""
+    with pytest.raises(security.AccessConfigError):
+        security.current_token()
+
+    request = Request({"type": "http", "method": "GET", "path": "/api/resumes", "headers": []})
+
+    async def call_next(_request):
+        raise AssertionError("protected route must not run")
+
+    response = asyncio.run(security.AccessTokenMiddleware(None).dispatch(request, call_next))
+    assert response.status_code == 503
+
+
+def test_malformed_config_is_not_silently_replaced(monkeypatch):
+    monkeypatch.setattr(config, "CONFIG_PATH", config.DATA_DIR / "invalid-config-test.json")
+    config.CONFIG_PATH.write_text("{invalid", encoding="utf-8")
+    with pytest.raises(config.ConfigError):
+        config.load_config()
 
 
 def test_public_paths():
@@ -57,3 +79,71 @@ def test_compare_digest_semantics():
     assert hmac.compare_digest("s3cret", expected)
     assert not hmac.compare_digest("wrong", expected)
     assert not hmac.compare_digest("", expected)
+
+
+def test_websocket_rejects_missing_access_token(monkeypatch):
+    monkeypatch.setenv("AI_RESUME_ACCESS_TOKEN", "s3cret")
+    sent = []
+
+    async def receive():
+        raise AssertionError("unauthorized connection should not read messages")
+
+    async def send(message):
+        sent.append(message)
+
+    websocket = WebSocket({"type": "websocket", "headers": []}, receive, send)
+    asyncio.run(pages.websocket_endpoint(websocket))
+    assert sent == [{"type": "websocket.close", "code": 1008, "reason": ""}]
+
+
+def test_websocket_accepts_cookie_token(monkeypatch):
+    monkeypatch.setenv("AI_RESUME_ACCESS_TOKEN", "s3cret")
+    websocket = WebSocket(
+        {"type": "websocket", "headers": [(b"cookie", b"ai_resume_token=s3cret")]},
+        lambda: None,
+        lambda message: None,
+    )
+    assert security.is_authorized(websocket)
+
+
+def test_websocket_rejects_cross_origin_cookie(monkeypatch):
+    monkeypatch.setenv("AI_RESUME_ACCESS_TOKEN", "s3cret")
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    websocket = WebSocket(
+        {
+            "type": "websocket",
+            "scheme": "ws",
+            "headers": [
+                (b"host", b"127.0.0.1:8765"),
+                (b"origin", b"http://127.0.0.1:9999"),
+                (b"cookie", b"ai_resume_token=s3cret"),
+            ],
+        },
+        lambda: None,
+        send,
+    )
+    asyncio.run(pages.websocket_endpoint(websocket))
+    assert sent[0]["type"] == "websocket.close"
+    assert sent[0]["code"] == 1008
+
+
+def test_websocket_allows_same_origin(monkeypatch):
+    monkeypatch.setenv("AI_RESUME_ACCESS_TOKEN", "s3cret")
+    websocket = WebSocket(
+        {
+            "type": "websocket",
+            "scheme": "ws",
+            "headers": [
+                (b"host", b"127.0.0.1:8765"),
+                (b"origin", b"http://127.0.0.1:8765"),
+                (b"cookie", b"ai_resume_token=s3cret"),
+            ],
+        },
+        lambda: None,
+        lambda message: None,
+    )
+    assert security.is_authorized(websocket) and security.is_same_origin(websocket)

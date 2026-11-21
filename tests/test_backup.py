@@ -30,5 +30,40 @@ def test_backup_list_and_export_all():
     payload = repository.export_all()
     assert payload["size"] > 500
     data = json.loads((config.BACKUP_DIR / payload["filename"]).read_text(encoding="utf-8"))
-    assert {"resumes", "jobs", "applications", "timeline"} <= set(data)
+    assert {"resumes", "versions", "jobs", "applications", "timeline"} <= set(data)
     assert any(r["title"].startswith("pytest-") for r in data["resumes"])
+    assert data["versions"] and data["versions"][0]["profile"]
+
+
+def test_export_all_does_not_truncate_at_page_boundary(monkeypatch):
+    resumes = [{"id": i} for i in range(1001)]
+    applications = [{"id": i} for i in range(2001)]
+    events = [{"id": i} for i in range(2001)]
+
+    def page(items):
+        return lambda *, limit, offset, **kwargs: items[offset : offset + limit]
+
+    monkeypatch.setattr(repository, "list_resumes", page(resumes))
+    monkeypatch.setattr(repository, "list_applications", page(applications))
+    monkeypatch.setattr(repository, "timeline", page(events))
+    monkeypatch.setattr(repository.db, "query", lambda *_args: [])
+
+    result = repository.export_all()
+    data = json.loads((config.BACKUP_DIR / result["filename"]).read_text(encoding="utf-8"))
+    assert len(data["resumes"]) == 1001
+    assert len(data["applications"]) == 2001
+    assert len(data["timeline"]) == 2001
+
+
+def test_export_all_reads_inside_one_snapshot(monkeypatch):
+    original_query = repository.db.query
+    observed = []
+
+    def query(sql, params=()):
+        observed.append(repository.db.get_conn().in_transaction)
+        return original_query(sql, params)
+
+    monkeypatch.setattr(repository.db, "query", query)
+    repository.export_all()
+    assert observed and all(observed)
+    assert not repository.db.get_conn().in_transaction

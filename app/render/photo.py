@@ -34,6 +34,10 @@ class PhotoError(RuntimeError):
     pass
 
 
+# 常见代理/TUN 模式（如 Clash/Mihomo）分配的 Fake-IP 段 (RFC 2544)，用于代理外网域名
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
 def _is_public_host(host: str) -> bool:
     """判定主机是否可安全外联（SSRF 防护）。
 
@@ -58,6 +62,8 @@ def _is_public_host(host: str) -> bool:
             ip = ipaddress.ip_address(addr.split("%")[0])  # 去掉 IPv6 scope id
         except ValueError:
             return False
+        if ip.version == 4 and ip in _FAKE_IP_NET:
+            continue
         if (
             ip.is_private
             or ip.is_loopback

@@ -344,6 +344,14 @@ onMounted(() => {
         <div class="card-head">
           <el-icon class="card-head-icon"><Download /></el-icon>
           <span>导出为 PDF / Word</span>
+          <el-button
+            link
+            type="primary"
+            class="template-library-link"
+            @click="router.push({ path: '/templates', query: expResumeId ? { resume_id: String(expResumeId) } : {} })"
+          >
+            浏览简历模板
+          </el-button>
         </div>
       </template>
 
@@ -473,6 +481,10 @@ onMounted(() => {
 .card-head-icon {
   color: var(--el-color-primary, #1f4e79);
   font-size: 15px;
+}
+
+.template-library-link {
+  margin-left: auto;
 }
 
 /* 错误条：文案与重试按钮同排 */

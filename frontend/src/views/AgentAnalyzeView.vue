@@ -17,6 +17,7 @@ import {
 } from '@element-plus/icons-vue'
 
 import { api } from '../api'
+import AiUndoBar from '../components/AiUndoBar.vue'
 import { toast } from '../stores/tasks'
 
 const router = useRouter()
@@ -51,6 +52,8 @@ const chatInput = ref('')
 const sending = ref(false)
 const chatError = ref('')
 const chatScrollRef = ref(null)
+// 最近一轮 AI 写操作的「修改前快照」版本 id：有值就显示撤销横幅
+const lastSnapshot = ref(null)
 
 // 关注点提示词（可选）：让点评更有倾向性
 const focusInput = ref('')
@@ -139,6 +142,8 @@ async function startReview() {
         title: titleInput.value.trim(),
         use_llm: llmConfigured.value,
         open_session: true,
+        // 与 PDF 模式语义一致：解析出的结构是否存为简历（存了智能体才有工具可调）
+        save: saveAsResume.value,
         focus,
       },
     })
@@ -184,7 +189,8 @@ async function sendChat() {
   scrollChatToBottom()
   const res = await api('/api/ai/sessions/' + sessionId.value + '/messages', {
     method: 'POST',
-    timeout: 180000,
+    // 一轮对话后端最多连续 5 次 LLM 调用（工具循环），180s 会把长回合误判为失败
+    timeout: 300000,
     body: { content: text },
   })
   sending.value = false
@@ -197,6 +203,7 @@ async function sendChat() {
   if (Array.isArray(res.data.tools) && res.data.tools.length) {
     toolCalls.value.push(...res.data.tools)
   }
+  lastSnapshot.value = res.data.snapshot_version_id || null
   scrollChatToBottom()
 }
 
@@ -209,6 +216,7 @@ function resetAll() {
   sessionId.value = ''
   messages.value = []
   toolCalls.value = []
+  lastSnapshot.value = null
   chatInput.value = ''
   error.value = ''
   titleInput.value = ''
@@ -491,7 +499,7 @@ onMounted(async () => {
                 <el-icon class="brand-icon"><MagicStick /></el-icon>
                 <span>让智能体帮你改</span>
               </div>
-              <el-button size="small" text :icon="RefreshRight" :disabled="sending" @click="messages = []; toolCalls = []">
+              <el-button size="small" text :icon="RefreshRight" :disabled="sending" @click="messages = []; toolCalls = []; lastSnapshot = null">
                 清空对话
               </el-button>
             </div>
@@ -554,6 +562,14 @@ onMounted(async () => {
               <div class="bubble typing">思考中<span class="dots"><i></i><i></i><i></i></span></div>
             </div>
           </div>
+
+          <AiUndoBar
+            v-if="lastSnapshot && review && review.resume_id"
+            :resume-id="review.resume_id"
+            :version-id="lastSnapshot"
+            class="mb-2"
+            @undone="lastSnapshot = null"
+          />
 
           <div class="chat-input">
             <el-input

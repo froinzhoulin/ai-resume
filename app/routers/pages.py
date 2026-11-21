@@ -10,7 +10,7 @@ from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
-from .. import config, db, tasks
+from .. import config, db, security, tasks
 from ..render import fonts
 from ..render import pdf as pdf_render
 from ..schemas import LANG_CHOICES, TEMPLATES, empty_profile
@@ -270,6 +270,14 @@ def serve_backup(filename: str):
 @pages.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket) -> None:
     """任务进度推送：连上先推全量快照，之后增量推送。"""
+    try:
+        authorized = security.is_authorized(websocket)
+    except security.AccessConfigError:
+        await websocket.close(code=1011)
+        return
+    if not authorized or not security.is_same_origin(websocket):
+        await websocket.close(code=1008)
+        return
     await websocket.accept()
     queue = tasks.subscribe()
     try:

@@ -1,14 +1,17 @@
 """渲染工具：Platypus 基础样式与可复用 flowable。"""
 from __future__ import annotations
 
+from typing import Any
+
 from reportlab.lib import colors
-from reportlab.lib.enums import TA_JUSTIFY, TA_LEFT
+from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.platypus import HRFlowable, KeepTogether, Paragraph, Spacer, Table, TableStyle
 
 from ..utils import norm_space
 from . import fonts, photo
+from .custom import pale_color
 
 ACCENT = colors.HexColor("#1F4E79")
 ACCENT_LIGHT = colors.HexColor("#6E8FB5")
@@ -200,13 +203,86 @@ def en_fonts() -> tuple[str, str]:
     return _EN_FONTS
 
 
-def make_styles(template: str, lang: str = "") -> StyleSet:
+def make_styles(template: str, lang: str = "", custom_style: dict[str, Any] | None = None) -> StyleSet:
     """字体按「内容语言」选择，而不是按模板名。
 
     en_min 只是排版风格（极简黑白）；内容是中文时同样使用中文字体，
     否则汉字会渲染成豆腐块。
     """
     regular, bold = fonts.font_names("regular") if lang == "zh" else en_fonts()
+    if template == "custom":
+        from .custom import DEFAULT_STYLE
+
+        options = custom_style or DEFAULT_STYLE
+        regular, bold = fonts.custom_font_names(options["font_family"])
+        density = options["density"]
+        base_size, leading_ratio = {
+            "compact": (8.8, 1.34),
+            "balanced": (9.7, 1.52),
+            "spacious": (10.2, 1.65),
+        }[density]
+        scale = options["font_scale"] / 100
+        accent = colors.HexColor(options["accent"])
+        text_color = colors.HexColor(options["text_color"])
+        muted_color = colors.HexColor(options["muted_color"])
+        styles = StyleSet(
+            font_regular=regular, font_bold=bold, base_size=base_size * scale,
+            name_size=(19 if density == "compact" else 22) * scale,
+            section_size=(10.3 if density == "compact" else 11.6) * scale,
+            leading_ratio=leading_ratio,
+            accent=accent, rule_color=accent,
+            section_rule=options["section_style"] == "line",
+        )
+        for item in (styles.body, styles.summary, styles.entry_title, styles.skill_group, styles.title, styles.mono):
+            item.textColor = text_color
+        for item in (styles.headline, styles.contact, styles.entry_meta, styles.entry_note, styles.tag, styles.small):
+            item.textColor = muted_color
+        if options["section_style"] == "block":
+            styles.section.backColor = colors.HexColor(pale_color(options["accent"]))
+            styles.section.borderPadding = 3
+        styles.section_gap = 5 if density == "compact" else 10 if density == "spacious" else 7.5
+        styles.section_rule_after = 2 if density == "compact" else 6 if density == "spacious" else 4.2
+        if options["align"] == "center":
+            styles.name.alignment = TA_CENTER
+            styles.headline.alignment = TA_CENTER
+            styles.contact.alignment = TA_CENTER
+        if density == "compact":
+            styles.bullet.spaceAfter = 0.5
+            styles.skill_group.spaceAfter = 0
+        elif density == "spacious":
+            styles.bullet.spaceAfter = 3
+            styles.skill_group.spaceAfter = 3
+        return styles
+    if template == "cn_modern":
+        styles = StyleSet(
+            font_regular=regular, font_bold=bold, base_size=9.6,
+            name_size=23, section_size=11.2, leading_ratio=1.5,
+            accent=colors.HexColor("#087E80"),
+            rule_color=colors.HexColor("#9DD1CF"),
+        )
+        styles.name.spaceAfter = 5
+        return styles
+    if template == "cn_compact":
+        styles = StyleSet(
+            font_regular=regular, font_bold=bold, base_size=8.8,
+            name_size=19, section_size=10.2, leading_ratio=1.34,
+            accent=colors.HexColor("#263746"),
+            rule_color=colors.HexColor("#B5BEC5"), section_rule=False,
+        )
+        styles.bullet.spaceAfter = 0.5
+        styles.skill_group.spaceAfter = 0
+        return styles
+    if template == "cn_warm":
+        styles = StyleSet(
+            font_regular=regular, font_bold=bold, base_size=9.8,
+            name_size=22, section_size=11.5, leading_ratio=1.56,
+            accent=colors.HexColor("#9A6148"),
+            rule_color=colors.HexColor("#D7B8A5"),
+        )
+        styles.name.alignment = TA_CENTER
+        styles.headline.alignment = TA_CENTER
+        styles.contact.alignment = TA_CENTER
+        return styles
     if template == "en_min":
         # 极简黑白：无彩色分隔线，用小字号全大写标题 + 细灰线
         return StyleSet(
@@ -249,16 +325,17 @@ def section_heading(text: str, styles: StyleSet, *, rule: bool | None = None, up
     use_rule = styles.section_rule if rule is None else rule
     label = text.upper() if use_upper else text
     title = Paragraph(esc(label), styles.section)
+    gap = getattr(styles, "section_gap", 7.5)
     if not use_rule:
-        return [KeepTogether([Spacer(1, 7.5), title])]
+        return [KeepTogether([Spacer(1, gap), title])]
     rule_flow = HRFlowable(
         width="100%",
         thickness=0.8,
         color=styles.rule_color,
         spaceBefore=1.6,
-        spaceAfter=4.2,
+        spaceAfter=getattr(styles, "section_rule_after", 4.2),
     )
-    return [KeepTogether([Spacer(1, 7.5), title, rule_flow])]
+    return [KeepTogether([Spacer(1, gap), title, rule_flow])]
 
 
 def bullet(text: str, styles: StyleSet, marker: str = "•") -> Paragraph:

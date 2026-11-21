@@ -12,6 +12,7 @@ import {
   ChatDotRound,
   DataAnalysis,
   Document,
+  DocumentCopy,
   Files,
   Fold,
   Expand,
@@ -38,6 +39,7 @@ const GROUPS = [
     icon: Document,
     items: [
       { to: '/resumes', label: '我的简历', icon: Files },
+      { to: '/templates', label: '简历模板', icon: DocumentCopy },
       { to: '/resumes/new', label: '新建简历', icon: Document },
       { to: '/import', label: '导入 PDF', icon: Upload },
     ],

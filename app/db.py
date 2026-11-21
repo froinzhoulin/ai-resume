@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS versions (
     jd_id       INTEGER REFERENCES job_descriptions(id) ON DELETE SET NULL,
     is_default  INTEGER NOT NULL DEFAULT 0,
     source_hash TEXT    NOT NULL DEFAULT '',
+    custom_style TEXT   NOT NULL DEFAULT '',
     created_at  TEXT    NOT NULL,
     updated_at  TEXT    NOT NULL
 );
@@ -212,6 +213,23 @@ def tx() -> Iterator[sqlite3.Connection]:
             conn.execute("COMMIT")
 
 
+@contextmanager
+def read_snapshot() -> Iterator[sqlite3.Connection]:
+    """Keep related reads on one SQLite snapshot without locking out writers in WAL mode."""
+    conn = get_conn()
+    if conn.in_transaction:
+        yield conn
+        return
+    conn.execute("BEGIN")
+    try:
+        yield conn
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    else:
+        conn.execute("COMMIT")
+
+
 def query(sql: str, params: Iterable[Any] = ()) -> list[sqlite3.Row]:
     return list(get_conn().execute(sql, tuple(params)).fetchall())
 
@@ -286,7 +304,14 @@ def init_db() -> None:
             "jd_snapshot": "TEXT NOT NULL DEFAULT ''",
         },
     )
-    _ensure_columns("versions", {"source_hash": "TEXT NOT NULL DEFAULT ''"})
+    _ensure_columns(
+        "versions",
+        {
+            "source_hash": "TEXT NOT NULL DEFAULT ''",
+            # custom 模板外观参数随版本保存，换浏览器/换机器导出也能复现
+            "custom_style": "TEXT NOT NULL DEFAULT ''",
+        },
+    )
     if fts_migrated:
         _reindex_all()
 

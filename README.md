@@ -1,216 +1,272 @@
 # AI 求职工作台
 
-按初始 MVP 边界实现（原始需求文档已随需求演进移除，现行设计见本文与 `docs/交付说明.md`）：**模块 1 简历生成 + 模块 2 优化分析 + 模块 3 简历管理 + 模块 4 仅做岗位匹配打分（不做投递）+ 模块 5 基础设施**。
+一个本地优先的单用户求职工具。它把简历编辑、PDF/Word 导出、岗位匹配、简历分析、版本管理和投递记录放在同一处。数据默认保存在本机 SQLite；LLM 是可选增强，未配置时仍可使用规则分析、匹配和导出等核心功能。
 
-- **本地优先**：所有数据存在 `data/` 目录的 SQLite，不上云；LLM 为可选增强，未配置时全部走内置规则引擎。
-- **半自动边界**：按需求文档，平台抓取适配器与自动投递列入「待做/不做」，当前用手动投递 + 系统记录跑通闭环。
+> 本文以当前代码为准。项目尚未实现招聘网站抓取、自动投递、多端同步或多用户管理。`/api` 的交互文档端点（`/docs`、`/redoc`、`/openapi.json`）目前关闭；下文列出可用接口。
 
-## 界面
+## 需求与范围
 
-- **可展开导航列**：6 个分组（总览 / 简历生成 / 优化分析 / 简历管理 / 岗位匹配 / 系统）各带图标与模块序号，子项用连接线体现层级；当前页所在分组自动展开，展开状态记忆在 `localStorage`。
-- **整栏收起为图标列**：点侧边栏顶部箭头或按快捷键 `[` 收起，只留组图标；`/` 聚焦搜索框。窄屏（≤1080px）自动切换为抽屉式导航 + 汉堡按钮，Esc 关闭。
-- **设计令牌层**：颜色 / 间距 / 字号 / 阴影集中在 `app.css` 顶部的 52 个 CSS 变量，字号收敛到 7 档（11/12/13/14/17/22/40）。
-- **键盘与无障碍**：`:focus-visible` 焦点环、跳转到主内容的 skip-link、抽屉 `aria-expanded`、`prefers-reduced-motion` 与打印样式。
+| 需求 | 当前实现 | 边界 |
+|---|---|---|
+| 录入、修改并管理结构化简历 | 已实现；经历、项目、教育、技能等字段统一存储 | PDF 反向解析后仍需人工校对 |
+| 生成适合投递的文件 | PDF 与 DOCX；五款固定模板及一款可配置的 `custom` 模板 | DOCX 不包含照片 |
+| 按岗位分析和优化简历 | 关键词覆盖、相似度、ATS 启发式检查、改写建议、JD 裁剪 | 分数是辅助判断，不代表招聘方或真实 ATS 的结果 |
+| 使用 AI 辅助分析与对话 | 可选 OpenAI 兼容接口；支持 AI 分析、简历审阅和会话 | 外部模型服务需要用户自行配置；部分能力在失败时回退到规则结果 |
+| 保存投递过程 | 简历版本、岗位、投递看板、状态与时间线 | 投递动作由用户手动完成 |
+| 本地数据与备份 | SQLite、ZIP 备份、JSON 业务数据导出 | 不提供自动云同步或多用户隔离 |
+| 岗位抓取及自动投递 | 未实现 | `JobAdapter` 仅为后续扩展预留；无人值守投递不在当前范围 |
 
-## 启动
+典型流程：**创建或导入简历 → 录入岗位 JD → 分析与裁剪 → 保存版本并导出 → 手动投递 → 在看板记录结果**。
+
+## 快速开始
+
+要求：Python 3.11+；如需构建 Vue 前端，另需 Node.js 与 npm。以下命令以 Windows PowerShell 为例，在项目根目录执行。
 
 ```powershell
-# 首次：准备依赖（已创建好的 .venv 可跳过）
+python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-
-# 启动
-.\.venv\Scripts\python.exe run.py
-# 浏览器打开 http://127.0.0.1:8765/
-```
-
-首次启动自动初始化 SQLite（含 FTS5 索引）并注入示例数据：2 份简历、3 个岗位、3 条投递记录、默认版本。
-
-> 受限环境下 `pip` 可能因系统临时目录不可写而失败，此时用仓库自带引导脚本（它把临时目录指到 `.work/tmp`）：
-> ```powershell
-> .\.venv\Scripts\python.exe tools\pip_bootstrap.py install -r requirements.txt
-> ```
-
-常用参数：`--port 8766`、`--host 0.0.0.0`、`--reload`、`--open`、`--no-seed`。
-
-## 两套前端：Vue SPA（/app）与旧版（Jinja）
-
-| | Vue 3 SPA | 旧版 Jinja |
-|---|---|---|
-| 入口 | http://127.0.0.1:8765/app/ | http://127.0.0.1:8765/ |
-| 技术 | Vue 3 + Vite + vue-router + Element Plus | 服务端渲染模板 + 原生 JS |
-| 状态 | 两版并存，互不影响 | 同左 |
-
-Vue 版是迁移中的新界面，**旧版保留为回退路径**——`/resumes`、`/analyze` 等原路由不受影响。
-
-**UI 组件库**：Element Plus（按需自动引入，主题色对齐项目设计令牌 `--c-brand #1f4e79`）。
-主题定制在 `frontend/src/styles/element-theme.css`；侧栏、任务抽屉、顶栏在 `frontend/src/components/`。
-
-前端改动后需要重新构建（产物在 `frontend/dist`，已被 .gitignore 忽略）：
-
-```powershell
 cd frontend
-npm install          # 首次
-npm run build        # 产出 frontend/dist
+npm install
+npm run build
 cd ..
+.\.venv\Scripts\python.exe run.py
 ```
 
-开发模式（热更新，代理 /api 与 /ws 到本地服务）：
+打开 <http://127.0.0.1:8765/app/>。`/` 会跳转到该 Vue 页面；旧版服务端页面仍可从 `/legacy`、`/resumes`、`/analyze` 等路径访问。如果 `frontend/dist` 尚不存在，`/app/` 会提示先构建前端。首次启动会建库并按需注入演示数据；使用 `--no-seed` 可跳过注入。
 
-```powershell
-cd frontend
-npm run dev          # http://127.0.0.1:5173/app/
+常用启动参数：`--port 8766`、`--host 0.0.0.0`、`--reload`、`--open`、`--no-seed`。默认仅监听 `127.0.0.1:8765`。如依赖安装遇到临时目录写入问题，可用 `.\.venv\Scripts\python.exe tools\pip_bootstrap.py install -r requirements.txt`。
+
+前端开发模式另开终端运行 `cd frontend; npm run dev`，访问 <http://127.0.0.1:5173/app/>。Vite 会把 `/api`、`/ws` 和 `/static` 代理到 `127.0.0.1:8767`，因此后端开发服务需用 `--port 8767` 启动。修改 Vue 代码后，正式入口 `/app/` 需要重新运行 `npm run build`。
+
+## 功能说明
+
+### 简历与版本
+
+- 编辑结构化资料，支持摘要、工作经历、项目、教育、证书、技能、奖项、语言及自定义章节。简历可复制、归档和全文检索。
+- 从文字型 PDF 提取文本并尝试还原结构；扫描件可选择安装 OCR 依赖。导入结果提供置信度、警告和待人工核对内容。
+- 每份简历可保存多个命名版本，并设置默认版本。投递记录可关联具体版本，方便回看当时使用的内容。
+- “简历模板”模块位于 `/app/templates`：可浏览五款固定版式及一款自定义模板，选择一份简历生成真实 PDF 预览，再下载 PDF 或 Word。自定义模板提供三种布局（单栏、色块页眉、双栏）、三种字族、字号、三种颜色、章节标题样式、内容密度、标题对齐和页边距。设置自动保存在当前浏览器；点「存为版本」可把外观参数随版本落库，换设备导出也能复现。卡片缩略图仅为示意，最终效果以 PDF 为准。
+- 导出 PDF、DOCX 或两者。PDF 照片为可选项；外链照片无法读取时会跳过照片。生成文件存放在 `data/exports/`。
+
+### 分析、AI 与岗位
+
+- 基础分析包括关键词覆盖、量化表达、空泛措辞、要点诊断和 ATS 版面启发式检查。匹配与排序使用本地可复现的词汇及统计方法。
+- 可按 JD 裁剪简历要点，生成改写建议或 HR 可能追问；可选 LLM 连接增强结果。
+- AI 岗位分析、简历审阅和对话会话依赖配置的模型服务；对应页面会显示来源及错误或回退信息。
+- 智能体对话中每次真正改动简历前，会自动保存「AI 修改前快照」版本（整轮对话共用一个）；对话界面提供「查看改动 / 撤销本轮修改」，撤销即恢复到快照内容。快照也保留在版本列表里，可手动导出或删除。
+- 岗位通过手动录入或 JSON 批量导入，按公司、职位、城市等信息去重；不自动抓取招聘网站。
+
+### 投递、搜索和任务
+
+- 投递看板管理待投递、已投递、面试等状态；记录备注、后续动作、JD 快照及时间线。
+- SQLite FTS5 `trigram` 用于全文检索；不可用时退回 `LIKE`。搜索范围含简历和版本。
+- 长任务返回 `task_id`，可通过 `/api/tasks/{task_id}` 查询，或通过同源 WebSocket `/ws` 获取进度。
+
+## 数据模型
+
+`profile` 是多个接口共用的简历对象，后端会归一化缺失字段。核心形状如下：
+
+```json
+{
+  "basics": {
+    "name": "张三",
+    "headline": "后端工程师",
+    "email": "zhangsan@example.com",
+    "phone": "13800000000",
+    "city": "上海",
+    "links": [{ "label": "GitHub", "url": "https://github.com/example" }],
+    "photo": "",
+    "extra": []
+  },
+  "summary": "五年后端开发经验",
+  "experiences": [
+    {
+      "company": "示例公司",
+      "title": "后端工程师",
+      "start": "2021.01",
+      "end": "2024.12",
+      "summary": "负责服务端开发",
+      "bullets": ["将接口 P99 延迟从 200ms 降至 80ms"],
+      "tags": ["Python", "Redis"]
+    }
+  ],
+  "projects": [],
+  "education": [],
+  "certificates": [],
+  "skills": [{ "group": "编程语言", "items": ["Python", "Go"] }],
+  "awards": [],
+  "languages": [],
+  "custom": []
+}
 ```
 
-> `npm install` 在受限环境下可能因临时目录不可写失败，把缓存指到工作区即可：
-> `npm install --cache ..\.work\npm-cache`
+`experiences`、`projects`、`education` 中的条目还可包含 `location`、`period`、`current` 等字段；项目可包含 `role`、`link`，教育可包含 `degree`、`gpa`、`courses`。导出模板 ID 为 `cn_pro`、`cn_modern`、`cn_compact`、`cn_warm`、`en_min` 或 `custom`，语言值为 `zh` 或 `en`；模板表示版式，语言由内容和 `lang` 决定。
 
-## 自检
+## API 约定
 
-```powershell
-# 0) 单元/集成测试（离线，独立临时数据目录，不碰 data/ 与 .work/）
-.\.venv\Scripts\python.exe -m pytest
+所有 JSON 业务接口以 `/api` 开头。成功响应通常为 `{ "ok": true, "data": ... }`，失败响应为 `{ "ok": false, "error": "原因" }`；文件下载接口直接返回文件。常见状态码：`400` 业务参数错误、`401` 未登录、`403` 口令或来源校验失败、`404` 资源不存在、`413` 上传文件超限、`422` 请求模型校验失败、`500` 处理失败、`503` 访问控制配置不可读。部分错误由 FastAPI 以 `detail` 字段返回。
 
-# 1) 核心链路（离线，不启服务）：建库→录入→导出→反向解析→匹配→版本→检索→备份
-.\.venv\Scripts\python.exe smoke.py
+JSON 写入请求使用 `Content-Type: application/json`；PDF 上传接口使用 `multipart/form-data`。文件上限为 **12 MiB**，仅接受 PDF。分页参数 `limit`、`offset` 从零偏移开始；各接口的上限由对应路由校验。
 
-# 2) HTTP 层（需先启动服务）：页面路由 + 全部 API + 文件下载 + WebSocket 握手
-.\.venv\Scripts\python.exe tools\http_check.py
+### 系统、简历与版本
 
-# 3) 专项回归（需先启动服务）：导出原子写 / PDF 四种版式解析 / 投递 JD 快照
-.\.venv\Scripts\python.exe tools\verify_fixes.py
-
-# 4) 静态检查（pytest/ruff 属开发依赖：pip install -r requirements-dev.txt）
-.\.venv\Scripts\python.exe -m ruff check .
-
-# 5) SPA 层（需先 npm run build 并启动服务）：Vue 产物可访问性 + 路由回落 + 依赖端点
-.\.venv\Scripts\python.exe tools\spa_check.py
-```
-
-当前结果：`pytest` 46 用例、`smoke.py` 92 项、`tools/http_check.py` 83 项、`tools/verify_fixes.py` 14 项、`tools/spa_check.py` 23 项全部通过，`ruff check` 0 告警。
-
-## 需求覆盖
-
-| 编号 | 需求 | 实现位置 / 端点 |
+| 方法 | 路径 | 说明 / 主要参数 |
 |---|---|---|
-| 1.1 | 结构化录入（经历/项目/技能/教育/证书 → JSON） | `/resumes/new`、`/resumes/{id}`、`GET/POST/PUT/DELETE /api/resumes`、`app/schemas.py` |
-| 1.2 | 多模板渲染 → PDF | `POST /api/export/pdf`、`GET /api/versions/{id}/export?fmt=pdf`、`app/render/` |
-| 1.3 | 针对岗位动态裁剪 bullet points | `POST /api/resumes/{id}/tailor`、`analysis.tailor_profile` |
-| 1.4 | Word（.docx）导出 | `POST /api/export/docx`、`GET /api/versions/{id}/export?fmt=docx` |
-| 1.5 | 中英文模板 | `cn_pro` / `en_min` 模板 + 中英文字段与标签 |
-| 1.5+ | 简历照片（可选） | 编辑器上传（前端裁方 + 压缩为 data URL）或填图片 URL；`app/render/photo.py` 等比嵌入 PDF，留空即不显示 |
-| 1.6 | 一键导入 PDF 反向解析 | `/import`、`POST /api/resumes/import`（含 `?async` 后台任务） |
-| 2.1 | PDF 文本提取 | `POST /api/extract`、`services/pdf_import.py`（PyMuPDF） |
-| 2.2 | 扫描件 OCR 兜底 | 设置页启用后走 `pytesseract`（可选依赖，准确率受限） |
-| 2.3 | 关键词覆盖率检测 | `POST /api/match`、`POST /api/coverage`（`coverage` 字段） |
-| 2.4 | 语义相似度评分 | 同上（TF-IDF 余弦 + 技能同义词命中，离线可用） |
-| 2.5 | 量化影响检测 | `POST /api/analyze`（`quantification`） |
-| 2.6 | 空泛词 / AI 腔 / 无数据 bullet 诊断 | 同上（`cliches`、`bullets[].issues`） |
-| 2.7 | 每条问题附「HR 可能追问」 | `POST /api/rewrite`（`mode=followups`，LLM 优先 + 规则兜底） |
-| 2.8 | ATS 兼容性检测 | `POST /api/analyze`（`ats`）；上传 PDF 时基于版面结构判断 |
-| 2.9 | 改写建议并一键替换 | `POST /api/rewrite`、`POST /api/resumes/{id}/apply-rewrite` |
-| 2.10 | 行业定制评分模型 | 待做（需标注数据） |
-| 3.1 | 多版本存储与命名 | `GET/POST/PUT/DELETE /api/resumes/{id}/versions`、`/api/versions/{id}` |
-| 3.2 | 版本与投递记录关联 | `applications.version_id`、详情页「使用的简历版本」 |
-| 3.3 | 投递状态看板 | `/board`、`GET /api/applications/board`，拖拽即改状态 |
-| 3.4 | 时间线 / 操作日志 | `GET /api/applications/{id}/timeline`、`timeline_events` 表 |
-| 3.5 | 全文检索历史简历 | `/search`、`GET /api/search`（SQLite FTS5 trigram） |
-| 3.6 | 多端同步 | 待做（本地优先，不做） |
-| 4.1 | 岗位抓取 | 待做；现支持手动粘贴 + `POST /api/jobs/import` 批量导入 |
-| 4.2 | 岗位去重与归一化 | `POST /api/jobs`（公司+岗位+城市指纹唯一） |
-| 4.3 | 岗位-简历匹配打分排序 | `POST /api/jobs/rank`、`POST /api/match`（可带 `job_id`） |
-| 4.4 | 站点适配器架构（可插拔） | `services/matching.py::JobAdapter`、`GET /api/jobs/adapters` |
-| 4.5–4.8 | 半自动投递 / Cookie / 验证码 / 邮件兜底 | 待做（第二阶段，预留接入点） |
-| 4.9 | 全自动无人值守投递 | 主动不做（封号 + 合规风险） |
-| 4.10 | 每日投递上限 + 随机延迟 | 参数已在设置页预留（`delivery`） |
-| 5.1 | 本地数据库（SQLite） | `app/db.py`、`data/app.db` |
-| 5.2 | 任务队列 + WebSocket 进度推送 | `app/tasks.py`、`ws://…/ws`、页面右下角「任务」抽屉 |
-| 5.3 | LLM 接入（OpenAI 兼容 / 本地模型） | `/settings`、`app/llm.py`（纯 urllib，无第三方依赖） |
-| 5.4 | 数据导出 / 备份 | `POST /api/backup`（ZIP）、`POST /api/backup/export-json` |
-| 5.5 / 5.6 | 用户认证 / 多租户 | 待做（本地单用户，超出范围） |
+| GET | `/api/health`、`/api/stats`、`/api/overview` | 健康检查、统计、总览；总览可传 `days`、`log_limit` |
+| GET | `/api/templates` | 模板与字体状态 |
+| GET | `/api/resumes` | 列表；`q`、`include_archived`、`limit`、`offset` |
+| POST | `/api/resumes` | 创建；JSON：`title`、`profile`、`lang`、`tags` |
+| GET / PUT / DELETE | `/api/resumes/{resume_id}` | 读取、部分更新、删除；更新字段含 `title`、`profile`、`tags`、`is_archived` |
+| POST | `/api/resumes/{resume_id}/duplicate` | 复制简历 |
+| GET / POST | `/api/resumes/{resume_id}/versions` | 列出或新建版本；新建含 `name`、`profile`、`template`、`lang`、`is_default`、`custom_style` |
+| GET / PUT / DELETE | `/api/versions/{version_id}` | 读取、更新、删除版本；更新支持 `custom_style` |
+| POST | `/api/resumes/{resume_id}/undo-ai-edit` | `version_id`（修改前快照）；恢复简历内容、落 `ai_undo` 事件并广播 `resume_updated` |
+| GET | `/api/resumes/{resume_id}/ai-edit-diff` | `version_id`；快照与当前简历内容的文本 diff（撤销确认用） |
+| POST | `/api/profile/validate` | 归一化 `profile`，返回统计和文本预览 |
 
-## 目录结构
+### 导入与导出
 
-```
-app/
-  main.py            FastAPI 装配（lifespan 建库 + 注入示例数据 + 启动任务队列）
-  config.py          路径与配置读写（data/config.json）
-  db.py              SQLite 连接、Schema、FTS5(trigram) 索引与迁移
-  schemas.py         简历 JSON 结构：归一化 / 纯文本化 / 统计
-  lexicon.py         技能同义词、空泛词、量化信号、ATS 风险词库
-  analysis.py        2.3/2.4/2.5/2.6/2.8 + 4.3 打分 + 1.3 裁剪算法
-  llm.py             5.3 OpenAI 兼容客户端（chat / chat_json / 审计）
-  tasks.py           5.2 任务队列 + WebSocket 广播
-  seed.py            首次启动示例数据
-  render/            1.2/1.4/1.5 渲染层
-    fonts.py         中文字体解析（本机 TTF/TTC → CID → Helvetica 三级降级）
-    base.py          样式、语言选择、通用 flowable
-    cn_pro.py        中文专业版模板
-    en_min.py        English Minimal 模板
-    pdf.py           PDF 入口（两遍渲染写入准确总页数）
-    docx.py          Word 导出
-  services/
-    repository.py    简历 / 版本 / 投递 / 时间线 / 检索 / 备份 仓储
-    pdf_import.py    1.6 反向解析 + 2.1 文本提取 + 2.2 OCR
-    exporting.py     导出落盘与文件管理
-    matching.py      4.2 去重归一化 / 4.3 排序 / 4.4 适配器
-    rewrite.py       2.7 HR 追问 + 2.9 改写建议（LLM + 规则兜底）
-  routers/
-    api.py           HTTP API
-    pages.py         页面路由 + WebSocket
-  templates/         Jinja2 页面
-  static/            原生 CSS / JS（无构建步骤）
-frontend/
-  package.json        前端依赖与脚本（Vue 3 / Vite / Element Plus）
-  vite.config.js      构建配置：/app 前缀、Element Plus 按需自动引入、dev 代理
-  src/
-    main.js           入口：引入全局样式并挂载
-    App.vue           外壳：侧栏 + 顶栏 + 内容区 + 任务抽屉
-    api.js            api() 封装（JSON 信封 + 网络异常兜底）
-    router.js         路由表（/app 前缀，视图懒加载）
-    styles/
-      element-theme.css  Element Plus 主题定制（对齐项目设计令牌）
-      spa.css            布局原语（.spa-page/.spa-card/.spa-stat…）
-    components/       SideNav / TaskDrawer / ToastHost
-    stores/tasks.js   任务中心：WebSocket + 指数退避重连 + toast
-    views/            11 个页面视图
-tools/
-  http_check.py      HTTP 层端到端校验
-  pip_bootstrap.py   受限环境下的 pip 引导
-  spa_check.py       Vue SPA 层校验（产物可访问性 + 组件库产物）
-smoke.py             核心链路自检
+| 方法 | 路径 | 说明 / 主要参数 |
+|---|---|---|
+| POST | `/api/extract` | 表单：`file`（PDF）或 `text`；返回文本、关键词及 PDF 特征 |
+| POST | `/api/resumes/import` | 表单：`file` 或 `text`、`create`、`title`；解析并可创建简历 |
+| POST | `/api/resumes/import/async` | 表单：`file`、`create`、`title`；返回 `task_id` |
+| POST | `/api/export/{kind}` | 同步导出；`kind=pdf|docx|both`，JSON 可传 `profile`、`resume_id` 或 `version_id` |
+| POST | `/api/export/{kind}/async` | 后台导出，返回 `task_id`；`kind=pdf|docx|both` |
+| GET | `/api/versions/{version_id}/export` | 下载某版本；`fmt=pdf|docx|both`；`both` 下载 PDF，两个文件仍会生成 |
+| GET / DELETE | `/api/exports`、`/api/exports/{filename}` | 列出或删除生成文件 |
+| GET | `/api/exports/{filename}/preview?page=1` | 将已生成 PDF 的指定页渲染为 PNG，供模板页预览 |
+| GET | `/files/{filename}` | 下载已生成的 PDF/DOCX |
+
+导出 JSON 还可传 `template`、`lang`、`page_size`、`footer`、`filename`；同步导出支持 `save_version`、`version_name`。选择 `"template": "custom"` 时可传 `custom_style`，例如：
+
+```json
+{"accent":"#476A88","text_color":"#243343","muted_color":"#586B7A","font_family":"serif","font_scale":105,"layout":"columns","density":"balanced","align":"left","section_style":"block","margin_mm":18}
 ```
 
-## 数据与隐私
+| 自定义字段 | 可用值 |
+| --- | --- |
+| `accent`、`text_color`、`muted_color` | `#RRGGBB` 六位颜色 |
+| `font_family` | `sans`、`serif`、`bold`（PDF 在缺少对应字体时回退到可用字体） |
+| `font_scale` | 85–120，字号百分比 |
+| `layout` | `single`、`banner`、`columns` |
+| `density` | `compact`、`balanced`、`spacious` |
+| `align` | `left`、`center` |
+| `section_style` | `line`、`plain`、`block` |
+| `margin_mm` | 12–24，页边距毫米数 |
 
-| 路径 | 内容 |
+自定义参数会应用于 PDF 和 DOCX。模板页「存为版本」会把 `custom_style` 随版本保存；按 `version_id` 导出且未显式指定外观时，自动沿用该版本的模板、语言与 `custom_style`，显式传参优先。未存版本时模板页设置仍只保存在当前浏览器。`/api/export/{kind}` 返回文件元数据，可使用结果中的下载路径或 `/files/{filename}` 取文件。
+
+### 分析、改写与 AI
+
+| 方法 | 路径 | 说明 / 主要参数 |
+|---|---|---|
+| POST | `/api/analyze` | `profile`/`resume_id`/`version_id` 与可选 `jd_text`；返回基础诊断 |
+| POST | `/api/match` | 简历来源 + `jd_text` 或 `job_id`；返回匹配分和关键词信息 |
+| POST | `/api/coverage` | 简历来源 + `jd_text`；覆盖率与相似度 |
+| POST | `/api/ai/analyze` | 简历来源 + `jd_text` 或 `job_id`；可传 `job_title`、`use_llm` |
+| POST | `/api/agent/review` | `resume_id`/`version_id`/`profile`/`text`；可传 `focus`、`use_llm`、`open_session` |
+| POST | `/api/agent/review/upload` | 表单：`file` 或 `text`，可传 `title`、`focus`、`use_llm`、`save` |
+| POST | `/api/resumes/{resume_id}/tailor` | `jd_text` 或 `job_id`；可传 `keep_ratio`、`max_bullets`、`save_version` |
+| POST | `/api/rewrite` | `mode=bullets|summary|followups`；简历来源、`jd_text`、`use_llm` 等 |
+| POST | `/api/resumes/{resume_id}/apply-rewrite` | 将 `text` 写回指定 `path`，如 `experiences.0.bullets.1` |
+| POST / GET | `/api/ai/sessions` | 创建或列出 JD 对话会话 |
+| GET / DELETE | `/api/ai/sessions/{session_id}` | 读取或删除会话 |
+| POST | `/api/ai/sessions/{session_id}/messages` | 发送 `content`，可传 `use_llm` |
+
+“简历来源”表示提供 `profile`、`resume_id` 或 `version_id`；具体接口的必填规则以表中说明和响应错误为准。`/api/ai/sessions` 创建会话还需要 `jd_text` 或 `job_id`。
+
+### 岗位、投递与检索
+
+| 方法 | 路径 | 说明 / 主要参数 |
+|---|---|---|
+| GET / POST | `/api/jobs` | 列表（`q`、`limit`、`offset`）或创建（`company`、`title`、`city`、`raw_text` 等） |
+| GET / DELETE | `/api/jobs/{job_id}` | 读取或删除岗位 |
+| POST | `/api/jobs/import` | `{ "items": [...], "adapter": "json" }` 批量导入并去重 |
+| POST | `/api/jobs/rank` | 简历来源、`keyword`、`city`、`min_score`、`limit`；按匹配度排序 |
+| GET | `/api/jobs/adapters` | 已知适配器及待实现平台状态，不代表可直接抓取 |
+| GET / POST | `/api/applications` | 列表（`status`、`q`、`limit`、`offset`）或创建投递记录 |
+| GET | `/api/applications/board` | 按状态分列的看板数据 |
+| GET / PUT / DELETE | `/api/applications/{app_id}` | 读取、更新、删除投递记录 |
+| GET | `/api/applications/{app_id}/timeline` | 该投递的事件与详情 |
+| POST | `/api/applications/{app_id}/events` | 新增事件：`message`、`kind`、`payload` |
+| GET | `/api/timeline` | 全局或按 `resume_id` 过滤的时间线 |
+| GET | `/api/search` | `q`、`limit`、`entity`；简历和版本全文检索 |
+| POST | `/api/search/reindex` | 重建简历及版本搜索索引 |
+
+创建投递记录可传 `company`、`role`、`status`、`resume_id`、`version_id`、`job_id`/`jd_id`、`jd_text`、`note`、`auto_match` 等。关联岗位时会保存 JD 快照，后续岗位修改不影响历史复盘。
+
+### 任务、配置与备份
+
+| 方法 | 路径 | 说明 / 主要参数 |
+|---|---|---|
+| GET | `/api/tasks`、`/api/tasks/{task_id}` | 最近任务列表或单个任务状态、进度、结果 |
+| WebSocket | `/ws` | 连接后推送最近任务快照及后续更新；启用口令时需已登录，同源校验 |
+| GET / POST | `/api/auth/status`、`/api/auth/login` | 查询口令状态；以 `{ "token": "..." }` 登录并设置 HttpOnly Cookie |
+| GET / PUT | `/api/config` | 查看脱敏配置或更新 `llm`、`embedding`、`ocr`、`render`、`delivery`、`ui` |
+| GET | `/api/llm/status`、`/api/llm/presets` | 模型连接状态、服务预设 |
+| POST | `/api/llm/models`、`/api/config/test-llm` | 查询兼容服务的模型或测试当前配置 |
+| POST / GET | `/api/backup` | 创建或列出 ZIP 备份 |
+| POST | `/api/backup/export-json` | 生成业务 JSON（含简历版本），返回文件名 |
+| GET | `/backups/{filename}` | 下载 ZIP 或 JSON 备份文件 |
+| POST | `/api/maintenance/cleanup-exports` | 清理旧导出文件；`keep` 为保留数量 |
+
+后台任务状态依次可能为 `queued`、`running`、`done`、`failed`；完成结果在 `result` 中。WebSocket 会先发送 `snapshot`，之后发送任务更新和心跳。
+
+### 最小调用示例
+
+```powershell
+$base = 'http://127.0.0.1:8765'
+$body = @{
+  title = '后端工程师简历'
+  profile = @{ basics = @{ name = '张三'; headline = '后端工程师' }; skills = @() }
+} | ConvertTo-Json -Depth 20
+$resume = Invoke-RestMethod "$base/api/resumes" -Method Post -ContentType 'application/json' -Body $body
+$resume.data.id
+
+$matchBody = @{ resume_id = $resume.data.id; jd_text = '招聘 Python 后端工程师，熟悉 Redis' } | ConvertTo-Json
+Invoke-RestMethod "$base/api/match" -Method Post -ContentType 'application/json' -Body $matchBody
+```
+
+若启用了访问口令，先调用 `/api/auth/login`，或在请求中附加 `X-Access-Token`。浏览器登录后使用同源 Cookie；不要把真实口令写进脚本或仓库。
+
+## 配置、安全与隐私
+
+- 数据根目录默认是 `data/`，可在启动前设置 `AI_RESUME_DATA` 指向其他目录。数据库、配置、上传临时文件、导出和备份均在该目录下。
+- 可用环境变量 `AI_RESUME_ACCESS_TOKEN` 或在 `data/config.json` 设置顶层 `access_token` 来启用单用户访问口令。环境变量优先；默认未启用。配置文件损坏或不可读时，受保护请求会拒绝访问。
+- 若使用 `--host 0.0.0.0` 对局域网开放，先设置访问口令，并由可信网络或反向代理控制访问。该口令机制不是多用户认证系统。
+- LLM Key 存在本地配置中；`GET /api/config` 返回脱敏值。ZIP 备份包含数据库和配置，但会从配置副本中剔除 LLM API Key；恢复后需重新填写。备份文件仍包含简历等敏感信息。
+- JSON 导出包含简历、版本、岗位、投递和时间线业务记录；**不包含** AI 会话、任务日志、LLM 调用记录和生成的文件。要完整保存当前数据库，请使用 ZIP 备份。
+- PDF 上传原件在解析后清理。扫描件 OCR 需要额外安装 `pytesseract`、`pillow` 和系统级 Tesseract。头像远程 URL 读取会限制私网地址和重定向目标。
+
+## 测试与项目结构
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m ruff check .
+# 以下脚本分别覆盖核心链路、HTTP 接口、专项回归及已构建的 SPA
+.\.venv\Scripts\python.exe smoke.py
+.\.venv\Scripts\python.exe tools\http_check.py
+.\.venv\Scripts\python.exe tools\verify_fixes.py
+.\.venv\Scripts\python.exe tools\spa_check.py http://127.0.0.1:8765
+```
+
+`pytest` 使用 `tests/.tmp` 隔离测试数据，不应接触正式 `data/`。当前代码修改后已验证 **181 项 Python 测试通过**且 Ruff 检查通过。HTTP/专项检查脚本会对其目标服务执行创建、修改或删除操作，请只对测试数据目录启动的服务运行；SPA 检查需先构建前端。`spa_check.py` 不传地址时默认检查 8767，因此上例显式指定 8765。
+
+| 目录 / 文件 | 职责 |
 |---|---|
-| `data/app.db` | SQLite 主库（含 FTS5 索引） |
-| `data/config.json` | LLM / OCR / 渲染配置（API Key 仅存本机，接口返回时脱敏） |
-| `data/exports/` | 导出的 PDF / DOCX |
-| `data/backups/` | ZIP 备份与 JSON 全量导出 |
-| `data/uploads/` | 上传的 PDF 原件 |
+| `app/routers/api.py`、`app/routers/pages.py` | API、页面、下载和 WebSocket 路由 |
+| `app/services/` | 简历仓储、导入、分析、匹配、AI 会话和导出业务逻辑 |
+| `app/render/`、`app/schemas.py` | PDF/DOCX 渲染与简历结构归一化 |
+| `app/db.py`、`app/config.py`、`app/security.py` | SQLite、配置和访问控制 |
+| `frontend/src/`、`frontend/dist/` | Vue 源码与构建产物 |
+| `app/templates/`、`app/static/` | 旧版 Jinja 页面及原生资源 |
+| `tests/`、`tools/`、`smoke.py` | 单元测试与端到端自检 |
 
-## 技术与实现要点
+## 已知限制
 
-- **不引入重量级依赖**：PDF/Word 用 ReportLab + python-docx；匹配用同义词词库 + TF-IDF 余弦（离线、无 embedding 服务）；LLM 客户端仅用标准库 `urllib`。
-- **中文字体**：自动探测本机 `msyh.ttc` / `simsun.ttc` / `Deng.ttf` / 思源等并嵌入，PDF 在任意阅读器显示一致；无中文字体时降级到 CID 字体。
-- **PDF 可被 ATS 解析**：输出矢量文本而非图片，`/api/analyze` 会据此做 ATS 启发式检查。
-- **检索**：FTS5 使用 `trigram` 分词器——`unicode61` 会把中文拆成单字导致「分库分表」查不到；少于 3 字符的查询自动退回 LIKE。
-- **LLM 降级**：任何 LLM 失败都会在响应体里说明原因并改用规则结果，功能不中断；调用记录写入 `llm_calls` 表，设置页可查。
-- **语言与模板解耦**：`en_min` 是版式风格而非语言开关；中文内容即使选用 `en_min` 也使用中文字体，仅小标题按英文渲染，避免汉字变豆腐块。
-- **照片完全可选且不阻断导出**：`basics.photo` 支持 data URL / 图片 URL / 本地路径；渲染时按 23×29mm 框等比缩放（不变形），路径失效、格式不支持、外链不可达时**静默跳过**，绝不因为一张照片让整份简历导出失败。Word 导出不含照片。
-- **排版分层**：头部（文字 + 可选照片 + 强调线）→ 章节标题（标题 + 细线，整体不可分割）→ 条目（标题行 / 概述 / 要点 / 技术栈）→ 要点悬挂缩进（换行与首行文字对齐）。
-- **行内加粗用显式字体名**：中文字体以自定义名注册 TTFont，未注册 bold 家族映射，`<b>` 会被 ReportLab 静默忽略；统一通过 `base.strong()` 输出 `<font name="…">`。
-
-## 已知限制（与需求文档的「能做但质量受限」一致）
-
-- **PDF 反向解析**：多栏、表格、图标排版会丢失结构，扫描件需 OCR；返回置信度、未识别片段与手动修正入口。
-- **OCR**：需本机安装 `tesseract` 并额外安装 `pytesseract pillow`，准确率取决于图像质量。
-- **ATS 检测**：仅做启发式（分栏、表格线、字体数量、页眉页脚、图片占比、字号），不是真实 ATS 引擎。
-- **语义相似度**：默认统计模型（离线可复现），未启用 Sentence-BERT / embedding；需要更强语义时可接 LLM 或向量模型。
-- **岗位抓取与自动投递**：未实现，接口（`JobAdapter`）已预留。
-- **照片不参与 Word 导出**：`.docx` 仅导出文字内容；若必须带照片，请用 PDF 导出。
-
-## 不做（按需求文档）
-
-模块 4 的自动投递（4.9 主动放弃）、多端同步、多租户、认证、行业定制评分模型。
+- PDF 反向解析无法稳定还原多栏、表格和复杂图文排版；OCR 结果受扫描质量影响，导入后应逐项核对。
+- ATS 检查是启发式规则，匹配分不是实际招聘决策。`en_min` 是版式选择，不会自动翻译中文内容。
+- 岗位平台抓取、自动投递、邮件同步、多端同步、行业专用评分和多租户均未实现。
+- 旧版页面仍在仓库中用于兼容，但新功能以 `/app/` 的 Vue 页面为主要入口。

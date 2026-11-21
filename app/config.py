@@ -20,6 +20,10 @@ for _d in (DATA_DIR, EXPORT_DIR, UPLOAD_DIR, BACKUP_DIR):
 
 _lock = threading.RLock()
 
+
+class ConfigError(RuntimeError):
+    """The saved configuration cannot be read safely."""
+
 DEFAULT_CONFIG: dict[str, Any] = {
     # 5.3 LLM 接入：OpenAI 兼容接口；留空则全部走规则引擎降级
     "llm": {
@@ -79,9 +83,11 @@ def load_config() -> dict[str, Any]:
             return json.loads(json.dumps(DEFAULT_CONFIG))
         try:
             raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            raw = {}
-        return _deep_merge(DEFAULT_CONFIG, raw if isinstance(raw, dict) else {})
+        except (json.JSONDecodeError, OSError) as exc:
+            raise ConfigError("配置文件无法读取，请修复 data/config.json") from exc
+        if not isinstance(raw, dict):
+            raise ConfigError("配置文件格式错误，请修复 data/config.json")
+        return _deep_merge(DEFAULT_CONFIG, raw)
 
 
 def save_config(cfg: dict[str, Any]) -> dict[str, Any]:

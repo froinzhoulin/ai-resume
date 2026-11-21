@@ -15,6 +15,12 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except (AttributeError, OSError):
+    pass
+
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8767"
 
 PASS: list[str] = []
@@ -49,7 +55,7 @@ def main() -> int:
     check("引用了构建后的 JS 产物", bool(re.search(r'/app/assets/[\w.-]+\.js', html)), html[:80])
 
     section("history 模式路由回落")
-    for path in ("/app/resumes", "/app/analyze", "/app/board", "/app/settings", "/app/resumes/1"):
+    for path in ("/app/resumes", "/app/templates", "/app/analyze", "/app/board", "/app/settings", "/app/resumes/1"):
         st, body = fetch(path)
         check(f"GET {path} 回落 index.html", st == 200 and '<div id="app">' in body, f"HTTP {st}")
 
