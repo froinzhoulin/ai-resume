@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 import urllib.error
@@ -31,20 +32,38 @@ def is_configured() -> bool:
     return bool((cfg.get("base_url") or "").strip() and (cfg.get("model") or "").strip())
 
 
-def _endpoint(base_url: str) -> str:
+def _normalize_base(base_url: str) -> str:
     base = (base_url or "").strip().rstrip("/")
     if not base:
         raise LLMError("未配置 Base URL")
-    if urllib.parse.urlsplit(base).scheme not in ("http", "https"):
-        # urlopen 会照单全收 file:// 等 scheme，等于把本地文件读回来当响应
-        raise LLMError(f"Base URL 仅支持 http/https：{base}")
-    if base.endswith("/chat/completions"):
-        return base
-    if base.endswith("/v1"):
-        return base + "/chat/completions"
-    if "/v1" in base:
-        return base + "/chat/completions"
-    return base + "/v1/chat/completions"
+    # urlopen 会照单全收 file:// 等 scheme，等于把本地文件读回来当响应。
+    parts = urllib.parse.urlsplit(base)
+    if parts.scheme not in ("http", "https") or not parts.netloc or parts.query or parts.fragment:
+        raise LLMError(f"Base URL 仅支持不带查询参数的 http/https 地址：{base}")
+    return base
+
+
+def _api_root(base_url: str) -> str:
+    """统一剥离已知端点；/v1 后的兼容路径截到 /v1，避免重复拼接。"""
+    base = _normalize_base(base_url)
+    for suffix in ("/chat/completions", "/completions", "/models", "/embeddings"):
+        if base.endswith(suffix):
+            return base[: -len(suffix)]
+    idx = base.find("/v1/")
+    if idx >= 0:
+        return base[: idx + len("/v1")]
+    return base
+
+
+def _service_endpoint(base_url: str, endpoint: str) -> str:
+    root = _api_root(base_url)
+    if root.endswith("/v1") or "/v1/" in root:
+        return f"{root}/{endpoint}"
+    return f"{root}/v1/{endpoint}"
+
+
+def _endpoint(base_url: str) -> str:
+    return _service_endpoint(base_url, "chat/completions")
 
 
 def _audit(scene: str, model: str, ok: bool, duration_ms: int, error: str = "") -> None:
@@ -284,28 +303,8 @@ def status() -> dict[str, Any]:
 
 
 def _models_endpoint(base_url: str) -> str:
-    """把 Base URL 推导成 /models 端点。
-
-    OpenAI 兼容服务的约定是 `GET {base}/v1/models`，
-    兼容用户填 `https://x.com/v1`、`https://x.com` 两种写法。
-    """
-    base = (base_url or "").strip().rstrip("/")
-    if not base:
-        raise LLMError("未配置 Base URL")
-    if urllib.parse.urlsplit(base).scheme not in ("http", "https"):
-        raise LLMError(f"Base URL 仅支持 http/https：{base}")
-    # 用户可能直接填了 chat/completions 或 models 地址，退回到同级的 /models
-    for suffix in ("/chat/completions", "/completions", "/models"):
-        if base.endswith(suffix):
-            base = base[: -len(suffix)]
-            break
-    if base.endswith("/v1"):
-        return base + "/models"
-    if "/v1" in base:
-        # 形如 https://host/v1/xxx → 截到 /v1
-        idx = base.find("/v1") + len("/v1")
-        return base[:idx] + "/models"
-    return base + "/v1/models"
+    """把 Base URL 推导成 OpenAI 兼容 /models 端点。"""
+    return _service_endpoint(base_url, "models")
 
 
 def list_models(
@@ -380,3 +379,122 @@ def list_models(
 
     models.sort(key=rank)
     return {"base_url": base, "endpoint": url, "count": len(models), "models": models}
+
+
+def _embeddings_endpoint(base_url: str) -> str:
+    """把 Base URL 推导成 /embeddings 端点。"""
+    return _service_endpoint(base_url, "embeddings")
+
+
+def validate_embedding_vector(value: Any) -> list[float]:
+    if not isinstance(value, list) or not value:
+        raise LLMError("Embedding 响应缺少有效向量数据")
+    try:
+        vector = [float(item) for item in value]
+    except (TypeError, ValueError) as exc:
+        raise LLMError("Embedding 向量包含非数值数据") from exc
+    if not all(math.isfinite(item) for item in vector):
+        raise LLMError("Embedding 向量包含 NaN 或无穷大")
+    if not any(item != 0 for item in vector):
+        raise LLMError("Embedding 服务返回了零向量")
+    return vector
+
+
+def cosine_embedding(v1: list[float], v2: list[float]) -> float:
+    left, right = validate_embedding_vector(v1), validate_embedding_vector(v2)
+    if len(left) != len(right):
+        raise LLMError(f"Embedding 向量维度不一致：{len(left)} 与 {len(right)}")
+    norm_left = math.sqrt(sum(item * item for item in left))
+    norm_right = math.sqrt(sum(item * item for item in right))
+    return sum(a * b for a, b in zip(left, right)) / (norm_left * norm_right)
+
+
+_EMBEDDING_CACHE: dict[tuple[str, str, str, str], list[float]] = {}
+
+
+def embedding_cache_key(text: str, *, model: str, base_url: str, api_key: str = "") -> tuple[str, str, str, str]:
+    """内存缓存隔离服务端点、模型、账户和文本；Key 仅存不可逆摘要。"""
+    import hashlib
+
+    endpoint = _embeddings_endpoint(base_url).lower()
+    account = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16] if api_key else "anonymous"
+    text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return endpoint, model, account, text_hash
+
+
+
+def get_embedding(
+    text: str,
+    *,
+    model: str = "text-embedding-3-small",
+    base_url: str = "",
+    api_key: str = "",
+    timeout: float = 15,
+) -> list[float]:
+    """调用 OpenAI 兼容接口生成文本向量。"""
+    cfg = llm_settings()
+    effective_base = (base_url or cfg.get("base_url") or "").strip()
+    effective_key = (api_key or cfg.get("api_key") or "").strip()
+    effective_model = (model or "text-embedding-3-small").strip()
+
+    if not effective_base:
+        raise LLMError("未配置 Embedding Base URL")
+
+    url = _embeddings_endpoint(effective_base)
+    payload = json.dumps({"model": effective_model, "input": text}).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "ai-resume/1.0",
+    }
+    if effective_key:
+        headers["Authorization"] = f"Bearer {effective_key}"
+
+    started = time.perf_counter()
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read()
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:200]
+        _audit(
+            "embedding",
+            effective_model,
+            False,
+            int((time.perf_counter() - started) * 1000),
+            f"HTTP {exc.code}: {detail}",
+        )
+        if exc.code in (401, 403):
+            raise LLMError(f"Embedding 认证失败（HTTP {exc.code}）：请检查 API Key") from exc
+        raise LLMError(f"Embedding 调用失败（HTTP {exc.code}）：{detail}") from exc
+    except Exception as exc:
+        _audit("embedding", effective_model, False, int((time.perf_counter() - started) * 1000), str(exc))
+        raise LLMError(f"Embedding 连接失败：{exc}") from exc
+
+    _audit("embedding", effective_model, True, int((time.perf_counter() - started) * 1000))
+    try:
+        resp_data = json.loads(body.decode("utf-8"))
+    except json.JSONDecodeError as exc:
+        raise LLMError("Embedding 服务端返回非标准 JSON") from exc
+
+    data_list = resp_data.get("data") if isinstance(resp_data, dict) else None
+    if not isinstance(data_list, list) or not data_list or not isinstance(data_list[0], dict):
+        raise LLMError("Embedding 响应缺少 data 数组")
+    return validate_embedding_vector(data_list[0].get("embedding"))
+
+
+def cached_embedding(
+    text: str,
+    model: str = "text-embedding-3-small",
+    base_url: str = "",
+    api_key: str = "",
+    timeout: float = 15,
+) -> list[float]:
+    """内存缓存的向量生成；密钥只参与摘要，不作为缓存内容保存。"""
+    cache_key = embedding_cache_key(text, model=model, base_url=base_url, api_key=api_key)
+    if cache_key in _EMBEDDING_CACHE:
+        return _EMBEDDING_CACHE[cache_key]
+    vec = get_embedding(text, model=model, base_url=base_url, api_key=api_key, timeout=timeout)
+    if len(_EMBEDDING_CACHE) >= 1000:
+        _EMBEDDING_CACHE.clear()
+    _EMBEDDING_CACHE[cache_key] = vec
+    return vec

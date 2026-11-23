@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import time
 from collections.abc import Iterable
 from typing import Any
 
@@ -177,6 +178,7 @@ def rank_jobs_for_resume(
     keyword: str = "",
     city: str = "",
     min_score: float = 0.0,
+    progress: Any = None,
 ) -> dict[str, Any]:
     """4.3 岗位排序：对一批岗位逐条打分并排序。"""
     resume_text_probe = profile
@@ -187,10 +189,17 @@ def rank_jobs_for_resume(
     if city.strip():
         jobs = [j for j in jobs if city.strip() in (j["city"] or "")]
 
+    from .semantic import SemanticSession
+
+    semantic_session = SemanticSession()
     ranked: list[dict[str, Any]] = []
-    for job in jobs:
+    started = time.perf_counter()
+    report_every = max(1, len(jobs) // 50)
+    for index, job in enumerate(jobs):
         text = job["raw_text"] or jd_text
-        result = match_resume_to_jd(resume_text_probe, text)
+        result = match_resume_to_jd(resume_text_probe, text, semantic_session=semantic_session)
+        if progress and ((index + 1) % report_every == 0 or index + 1 == len(jobs)):
+            progress((index + 1) / max(len(jobs), 1) * 100, f"已分析 {index + 1}/{len(jobs)} 个岗位")
         ranked.append(
             {
                 "job_id": job["id"],
@@ -203,13 +212,22 @@ def rank_jobs_for_resume(
                 "score": result["score"],
                 "verdict": result["verdict"],
                 "breakdown": result["breakdown"],
+                "semantic_details": result["semantic_details"],
                 "missing_top": [k["term"] for k in (result["coverage"]["missing"] or [])[:5]],
                 "advice": result["advice"][:2],
             }
         )
     ranked.sort(key=lambda x: -x["score"])
     ranked = [r for r in ranked if r["score"] >= min_score]
-    return {"total": len(ranked), "items": ranked[:limit], "adapters": ADAPTER_INFO}
+    return {
+        "total": len(ranked),
+        "items": ranked[:limit],
+        "adapters": ADAPTER_INFO,
+        "semantic_mode": "embedding" if semantic_session.remote_enabled and not semantic_session.remote_failed else "tfidf",
+        "fallback_reason": semantic_session.fallback_reason,
+        "remote_calls": semantic_session.remote_calls,
+        "duration_ms": round((time.perf_counter() - started) * 1000),
+    }
 
 
 def bulk_import(raw_jobs: Iterable[dict[str, Any]], adapter: str = "json") -> dict[str, Any]:

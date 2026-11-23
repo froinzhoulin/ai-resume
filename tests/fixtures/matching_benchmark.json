@@ -1,0 +1,30 @@
+{
+  "description": "简历匹配回归基准：same 应高于 adjacent，adjacent 应高于 unrelated。只用于发现排序/回退回归，不代表真实招聘结果。",
+  "cases": [
+    {
+      "id": "backend-core",
+      "band": "same",
+      "jd": "岗位职责：负责订单与支付核心链路研发，设计高并发系统，保障稳定性与故障恢复。任职要求：精通 Java 或 Go，熟悉 MySQL、Redis、Kafka、微服务、Kubernetes，有分库分表经验。"
+    },
+    {
+      "id": "devops-adjacent",
+      "band": "adjacent",
+      "jd": "负责云原生平台交付与稳定性建设，维护 Kubernetes、Docker、Jenkins、Prometheus，熟悉 Linux 与 CI/CD，具备故障排查能力。"
+    },
+    {
+      "id": "data-adjacent",
+      "band": "adjacent",
+      "jd": "负责数据链路与指标平台开发，熟悉 SQL、MySQL、Kafka，具备数据仓库与实时计算经验，偏好掌握 Python。"
+    },
+    {
+      "id": "product-unrelated",
+      "band": "unrelated",
+      "jd": "负责 B 端供应链产品的需求分析、PRD 撰写与跨部门协作，要求 3 年以上产品经验，熟悉用户访谈、原型设计与数据看板。"
+    },
+    {
+      "id": "design-unrelated",
+      "band": "unrelated",
+      "jd": "负责品牌视觉与移动端界面设计，精通 Figma、插画和动效，能够独立完成设计规范与组件库，关注审美与用户体验。"
+    }
+  ]
+}

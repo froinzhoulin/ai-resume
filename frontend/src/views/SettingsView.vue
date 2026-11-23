@@ -13,6 +13,7 @@ import {
   Delete,
   Document,
   Download,
+  Histogram,
   Monitor,
   Refresh,
   Setting,
@@ -32,6 +33,8 @@ const exports = ref([])
 const backupResult = ref('')
 const llmState = ref('')
 const testing = ref(false)
+const embeddingState = ref('')
+const testingEmbedding = ref(false)
 
 // LLM 快速接入预设（GET /api/llm/presets）：选厂商自动填 Base URL / 模型名
 const presets = ref([])
@@ -42,6 +45,9 @@ const fetchingModels = ref(false)
 const modelHint = ref('')
 
 const llmForm = reactive({ base_url: '', model: '', api_key: '', temperature: 0.3, timeout: 60 })
+const embeddingForm = reactive({ mode: 'off', base_url: '', model: 'text-embedding-3-small', api_key: '', budget_seconds: 90 })
+const embeddingUsesLlm = computed(() => !embeddingForm.base_url.trim() && !!llmForm.base_url.trim())
+const embeddingKeySet = computed(() => !!(config.value && config.value.embedding && config.value.embedding.api_key_set))
 const ocrForm = reactive({ enabled: false, lang: 'chi_sim+eng', tesseract_cmd: '' })
 const renderForm = reactive({ default_template: 'cn_pro', page_size: 'A4', daily_limit: 10 })
 
@@ -64,6 +70,13 @@ async function loadAll() {
     llmForm.temperature = Number(llmCfg.temperature ?? 0.3)
     llmForm.timeout = Number(llmCfg.timeout ?? 60)
     llmForm.api_key = '' // 脱敏值不回填输入框
+    const emb = cfg.data.embedding || {}
+    embeddingForm.mode = ['api', 'openai', 'on'].includes(String(emb.mode || '').toLowerCase()) ? 'api' : 'off'
+    embeddingForm.base_url = emb.base_url || ''
+    embeddingForm.model = emb.model || 'text-embedding-3-small'
+    embeddingForm.api_key = ''
+    embeddingForm.budget_seconds = Number(emb.budget_seconds ?? 90)
+    embeddingState.value = embeddingForm.mode === 'api' ? '已启用：匹配时使用 Embedding，失败自动回退本地 TF-IDF' : '未启用：使用本地 TF-IDF'
     const ocr = cfg.data.ocr || {}
     ocrForm.enabled = !!ocr.enabled
     ocrForm.lang = ocr.lang || 'chi_sim+eng'
@@ -92,7 +105,7 @@ async function loadAll() {
   }
 }
 
-// 只发白名单配置键：llm / ocr / render / delivery 四个子对象，绝不整包回传
+// 只发白名单配置键，绝不整包回传脱敏配置。
 async function putConfig(patch, label) {
   const res = await api('/api/config', { method: 'PUT', body: patch })
   if (!res.ok) {
@@ -176,6 +189,36 @@ async function testLlm() {
   } else {
     llmState.value = '不可用：' + res.error
     toast(res.error, 'err')
+  }
+}
+
+async function saveEmbedding() {
+  const patch = {
+    embedding: {
+      mode: embeddingForm.mode,
+      base_url: embeddingForm.base_url.trim(),
+      model: embeddingForm.model.trim() || 'text-embedding-3-small',
+      budget_seconds: Number(embeddingForm.budget_seconds),
+    },
+  }
+  if (embeddingForm.api_key.trim()) patch.embedding.api_key = embeddingForm.api_key.trim()
+  if (await putConfig(patch, '语义匹配设置')) {
+    embeddingForm.api_key = ''
+    await loadAll()
+  }
+}
+
+async function testEmbedding() {
+  testingEmbedding.value = true
+  embeddingState.value = '正在测试已保存的 Embedding 配置…'
+  const res = await api('/api/config/test-embedding', { method: 'POST' })
+  testingEmbedding.value = false
+  if (res.ok) {
+    embeddingState.value = `连接成功：${res.data.model}，${res.data.dimensions} 维向量`
+    toast('Embedding 服务连通', 'ok')
+  } else {
+    embeddingState.value = '不可用：' + (res.error || '未知错误')
+    toast(res.error || 'Embedding 测试失败', 'err')
   }
 }
 
@@ -300,7 +343,7 @@ onMounted(loadAll)
           <el-icon class="page-icon"><Setting /></el-icon>设置
         </div>
         <div class="small muted">
-          模块 5.3 / 5.4 与运行环境信息 · 所有数据保存在 data/ 目录，不上云
+          数据保存在 data/ 目录；仅在启用 LLM 或 Embedding 时把所需文本发送给你配置的服务
         </div>
       </div>
     </div>
@@ -488,6 +531,77 @@ onMounted(loadAll)
               </el-table-column>
             </el-table>
           </div>
+        </el-card>
+      </el-tab-pane>
+
+      <!-- 语义匹配 -->
+      <el-tab-pane name="embedding">
+        <template #label>
+          <span class="tab-label"><el-icon><Histogram /></el-icon>语义匹配</span>
+        </template>
+        <el-card class="block-card" shadow="never">
+          <template #header>
+            <div class="card-head">
+              <el-icon class="card-head-icon"><Histogram /></el-icon>
+              <span>Embedding 语义增强</span>
+              <span class="small muted head-note">2.4</span>
+            </div>
+          </template>
+          <el-alert
+            type="warning"
+            show-icon
+            :closable="false"
+            title="启用后，简历和 JD 的分块文本会发送给你配置的第三方服务；默认关闭，不上传任何内容。"
+          />
+          <el-alert
+            class="mt-3"
+            :type="embeddingForm.mode === 'api' ? 'success' : 'info'"
+            :title="embeddingState"
+            show-icon
+            :closable="false"
+          />
+          <el-form label-position="top" class="mt-3" @submit.prevent="saveEmbedding">
+            <el-row :gutter="16">
+              <el-col :xs="24" :md="12">
+                <el-form-item label="语义计算方式">
+                  <el-select v-model="embeddingForm.mode" style="width: 100%">
+                    <el-option value="off" label="本地 TF-IDF（默认、免费、离线）" />
+                    <el-option value="api" label="Embedding 向量（发送到外部服务）" />
+                  </el-select>
+                </el-form-item>
+              </el-col>
+              <el-col :xs="24" :md="12">
+                <el-form-item label="Embedding Model">
+                  <el-input v-model="embeddingForm.model" placeholder="text-embedding-3-small / bge-m3" />
+                </el-form-item>
+              </el-col>
+              <el-col :xs="24" :md="12">
+                <el-form-item label="独立 Base URL（可选）">
+                  <el-input v-model="embeddingForm.base_url" placeholder="留空沿用 LLM Base URL" />
+                  <div v-if="embeddingUsesLlm" class="small muted">当前沿用 LLM：{{ llmForm.base_url }}</div>
+                </el-form-item>
+              </el-col>
+              <el-col :xs="24" :md="12">
+                <el-form-item label="独立 API Key（可选）">
+                  <el-input v-model="embeddingForm.api_key" type="password" show-password placeholder="留空保留已保存配置；无独立 Key 时沿用 LLM" />
+                  <div v-if="embeddingKeySet" class="small muted">已配置独立 Key：{{ config.embedding.api_key }}</div>
+                </el-form-item>
+              </el-col>
+              <el-col :xs="24" :md="12">
+                <el-form-item label="单次分析 / 排序总时间预算（秒）">
+                  <el-input-number v-model="embeddingForm.budget_seconds" :min="5" :max="600" :step="5" />
+                  <div class="small muted">超时或服务失败后，本批任务立即整体回退 TF-IDF，不逐岗位重试。</div>
+                </el-form-item>
+              </el-col>
+            </el-row>
+            <div class="form-actions">
+              <el-button type="primary" @click="saveEmbedding">保存语义设置</el-button>
+              <el-button :loading="testingEmbedding" @click="testEmbedding">测试已保存配置</el-button>
+            </div>
+          </el-form>
+          <p class="hint mt-3">
+            长文本按句子分块并加权汇总。向量缓存保存在本地 SQLite，按端点、模型、账户与文本隔离；密钥仅以不可逆摘要参与缓存索引，不写入缓存。匹配结果会显示实际算法及回退原因。
+          </p>
         </el-card>
       </el-tab-pane>
 

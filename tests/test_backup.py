@@ -23,6 +23,32 @@ def test_backup_zip_contains_db_and_meta():
     assert meta["counts"]["resumes"] >= 1
 
 
+def test_backup_removes_all_api_keys_from_config():
+    original = config.load_config()
+    try:
+        config.update_config(
+            {
+                "llm": {"api_key": "sk-llm-secret"},
+                "embedding": {"api_key": "sk-embedding-secret"},
+                "nested": {"api_key": "must-not-leak"},
+            }
+        )
+        backup = repository.backup()
+        path = config.BACKUP_DIR / backup["filename"]
+        with zipfile.ZipFile(path) as zf:
+            cfg = json.loads(zf.read("config.json").decode("utf-8"))
+            serialized = zf.read("config.json").decode("utf-8")
+        assert cfg["llm"]["api_key"] == ""
+        assert cfg["embedding"]["api_key"] == ""
+        assert cfg["nested"]["api_key"] == ""
+        assert cfg["api_keys_omitted"]
+        assert "sk-llm-secret" not in serialized
+        assert "sk-embedding-secret" not in serialized
+        assert "must-not-leak" not in serialized
+    finally:
+        config.save_config(original)
+
+
 def test_backup_list_and_export_all():
     repository.backup()
     listed = repository.backup_list()

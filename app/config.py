@@ -33,8 +33,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "timeout": 60,
         "temperature": 0.3,
     },
-    # 2.4 语义相似度：off=纯统计（默认，离线可用）/ llm=调用大模型增强
-    "embedding": {"mode": "off"},
+    # 2.4 语义相似度：off=纯统计（默认，离线秒级）/ api=OpenAI兼容 Embedding 向量增强
+    "embedding": {
+        "mode": "off",
+        "model": "text-embedding-3-small",
+        "base_url": "",
+        "api_key": "",
+        "budget_seconds": 90,
+    },
     # 2.2 扫描件 OCR 兜底：需要本机安装 tesseract 并 pip install pytesseract pillow
     "ocr": {"enabled": False, "lang": "chi_sim+eng", "tesseract_cmd": ""},
     # 渲染
@@ -114,9 +120,15 @@ def public_config() -> dict[str, Any]:
     key = llm.get("api_key") or ""
     llm["api_key_set"] = bool(key)
     llm["api_key"] = _mask(key)
+
+    emb = dict(cfg.get("embedding") or {})
+    emb_key = emb.get("api_key") or ""
+    emb["api_key_set"] = bool(emb_key)
+    emb["api_key"] = _mask(emb_key)
+
     return {
         "llm": llm,
-        "embedding": cfg.get("embedding"),
+        "embedding": emb,
         "ocr": cfg.get("ocr"),
         "render": cfg.get("render"),
         "delivery": cfg.get("delivery"),

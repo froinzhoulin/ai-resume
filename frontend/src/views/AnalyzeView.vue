@@ -85,6 +85,7 @@ const scoreTagType = computed(() => {
 })
 
 /* 覆盖率数据 */
+const semanticMeta = computed(() => (matchResult.value && matchResult.value.semantic_details) || null)
 const coverage = computed(() => (matchResult.value && matchResult.value.coverage) || null)
 const missingKeywords = computed(() => (coverage.value && coverage.value.missing) || [])
 const hitKeywords = computed(() => (coverage.value && coverage.value.hit) || [])
@@ -462,6 +463,20 @@ onMounted(async () => {
                     </el-descriptions>
                   </div>
                 </div>
+
+                <el-alert
+                  v-if="semanticMeta"
+                  class="mt-3"
+                  :type="semanticMeta.fallback ? 'warning' : 'info'"
+                  :title="semanticMeta.semantic_mode === 'embedding'
+                    ? `语义计算：Embedding · ${semanticMeta.embedding_model}`
+                    : '语义计算：本地 TF-IDF'"
+                  :description="semanticMeta.fallback
+                    ? `Embedding 不可用，已自动回退：${semanticMeta.fallback_reason}`
+                    : `简历 ${semanticMeta.resume_chunks} 块 · JD ${semanticMeta.jd_chunks} 块 · 远端调用 ${semanticMeta.remote_calls} 次`"
+                  show-icon
+                  :closable="false"
+                />
 
                 <div class="mt-3">
                   <div v-for="[key, label] in BREAKDOWN_LABELS" :key="key" class="dim-row">

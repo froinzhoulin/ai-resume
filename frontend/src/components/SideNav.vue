@@ -78,6 +78,8 @@ const GROUPS = [
 ]
 
 const collapsed = ref(false)
+const narrow = ref(false)
+const navCollapsed = computed(() => collapsed.value || narrow.value)
 
 const activeMenu = computed(() => route.path)
 
@@ -126,29 +128,41 @@ watch(
   { immediate: true },
 )
 
-onMounted(() => window.addEventListener('keydown', onKey))
-onUnmounted(() => window.removeEventListener('keydown', onKey))
+function syncNarrow() {
+  narrow.value = window.matchMedia('(max-width: 760px)').matches
+}
+
+onMounted(() => {
+  syncNarrow()
+  window.addEventListener('keydown', onKey)
+  window.addEventListener('resize', syncNarrow)
+})
+onUnmounted(() => {
+  window.removeEventListener('keydown', onKey)
+  window.removeEventListener('resize', syncNarrow)
+})
 </script>
 
 <template>
-  <aside class="side" :class="{ 'is-collapsed': collapsed }">
+  <aside class="side" :class="{ 'is-collapsed': navCollapsed }">
     <!-- 品牌区 + 汉堡按钮 -->
     <div class="side-brand">
       <div class="side-logo" aria-hidden="true">
         <el-icon :size="19"><DataAnalysis /></el-icon>
       </div>
-      <div v-show="!collapsed" class="side-brand-text">
+      <div v-show="!navCollapsed" class="side-brand-text">
         <div class="side-title">AI 求职工作台</div>
-        <div class="side-sub">本地优先 · 不上云</div>
+        <div class="side-sub">本地优先 · AI 可选</div>
       </div>
       <button
         class="side-hamburger"
         type="button"
-        :title="collapsed ? '展开导航 [ ]' : '收起导航 [ ]'"
+        :title="narrow ? '窄屏使用图标导航' : collapsed ? '展开导航 [ ]' : '收起导航 [ ]'"
+        :disabled="narrow"
         @click="toggleCollapse"
       >
         <el-icon :size="15">
-          <component :is="collapsed ? Expand : Fold" />
+          <component :is="navCollapsed ? Expand : Fold" />
         </el-icon>
       </button>
     </div>
@@ -158,7 +172,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKey))
       <el-menu
         :default-active="activeMenu"
         :default-openeds="defaultOpeneds"
-        :collapse="collapsed"
+        :collapse="navCollapsed"
         :collapse-transition="false"
         :unique-opened="true"
         class="side-menu"
@@ -179,7 +193,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKey))
 
     <!-- 底部提示 -->
     <div class="side-foot">
-      <span v-show="!collapsed" class="side-hint">按 <kbd>[</kbd> 可折叠</span>
+      <span v-show="!navCollapsed" class="side-hint">按 <kbd>[</kbd> 可折叠</span>
     </div>
   </aside>
 </template>

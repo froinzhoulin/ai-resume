@@ -20,7 +20,7 @@ import {
 } from '@element-plus/icons-vue'
 
 import { api } from '../api'
-import { toast } from '../stores/tasks'
+import { pollTask, taskState, toast } from '../stores/tasks'
 
 const router = useRouter()
 
@@ -125,6 +125,9 @@ const sortKeyword = ref('')
 const rankItems = ref([])
 const rankDone = ref(false)
 const ranking = ref(false)
+const rankMeta = ref(null)
+const rankTaskId = ref('')
+const rankTask = computed(() => (rankTaskId.value && taskState.tasks[rankTaskId.value]) || null)
 
 async function loadResumes() {
   const res = await api('/api/resumes?limit=100')
@@ -137,15 +140,29 @@ async function loadResumes() {
 
 async function doRank() {
   ranking.value = true
+  rankMeta.value = null
   const body = { limit: 30, city: sortCity.value.trim(), keyword: sortKeyword.value.trim() }
   if (sortResumeId.value) body.resume_id = Number(sortResumeId.value)
-  const res = await api('/api/jobs/rank', { method: 'POST', body })
-  ranking.value = false
+  const res = await api('/api/jobs/rank/async', { method: 'POST', body })
   if (!res.ok) {
+    ranking.value = false
     toast(res.error || '岗位排序失败', 'err')
     return
   }
-  rankItems.value = res.data.items || []
+  rankTaskId.value = res.data.task_id
+  const task = await pollTask(rankTaskId.value, { timeout: 300000 })
+  ranking.value = false
+  if (!task || task.status !== 'done') {
+    toast((task && task.error) || '岗位排序超时或失败', 'err')
+    return
+  }
+  if (task.result && task.result.ok === false) {
+    toast(task.result.error || '岗位排序失败', 'err')
+    return
+  }
+  const data = (task.result && task.result.data) || task.result || {}
+  rankItems.value = data.items || []
+  rankMeta.value = data
   rankDone.value = true
 }
 
@@ -468,6 +485,26 @@ onMounted(() => {
         </el-form-item>
       </el-form>
 
+      <el-progress
+        v-if="ranking && rankTask"
+        :percentage="Math.round(rankTask.progress || 0)"
+        :stroke-width="8"
+        class="mb-3"
+      />
+      <div v-if="ranking && rankTask" class="small muted mb-3">{{ rankTask.message || '排队中…' }}</div>
+
+      <el-alert
+        v-if="rankMeta"
+        class="mb-3"
+        :type="rankMeta.semantic_mode === 'embedding' ? 'success' : 'info'"
+        :title="rankMeta.semantic_mode === 'embedding'
+          ? `本次语义计算：Embedding（${rankMeta.remote_calls || 0} 次远端调用，${rankMeta.duration_ms || 0} ms）`
+          : `本次语义计算：本地 TF-IDF（${rankMeta.duration_ms || 0} ms）`"
+        :description="rankMeta.fallback_reason ? `已自动回退：${rankMeta.fallback_reason}` : ''"
+        show-icon
+        :closable="false"
+      />
+
       <div v-if="!rankDone" class="hint">
         选择简历后点击「开始排序」，将按匹配分从高到低排列岗位库。
       </div>
@@ -582,6 +619,17 @@ onMounted(() => {
                     <div class="small muted num">{{ breakdownValue(row, key) }}%</div>
                   </el-col>
                 </el-row>
+                <el-alert
+                  v-if="matchResults[row.id].semantic_details"
+                  class="mt-2"
+                  :type="matchResults[row.id].semantic_details.fallback ? 'warning' : 'info'"
+                  :title="matchResults[row.id].semantic_details.semantic_mode === 'embedding'
+                    ? `语义：Embedding · ${matchResults[row.id].semantic_details.embedding_model}`
+                    : '语义：本地 TF-IDF'"
+                  :description="matchResults[row.id].semantic_details.fallback_reason || ''"
+                  :closable="false"
+                  show-icon
+                />
                 <ul
                   v-if="matchResults[row.id].advice && matchResults[row.id].advice.length"
                   class="match-advice small"

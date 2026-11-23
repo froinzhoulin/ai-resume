@@ -133,17 +133,22 @@ def cosine(vec_a: dict[str, float], vec_b: dict[str, float]) -> float:
     return dot / (na * nb)
 
 
+def cosine_vector(v1: list[float], v2: list[float]) -> float:
+    """计算稠密向量余弦；无效值和维度不一致由调用方显式处理。"""
+    from . import llm
+
+    return llm.cosine_embedding(v1, v2)
+
+
 def semantic_similarity(resume_text: str, jd_text: str) -> float:
-    """2.4 语义相似度：TF-IDF 余弦 + 技能命中加成，返回 0-100。"""
-    vec_a, vec_b = _tfidf_vectors(resume_text, jd_text)
-    base = cosine(vec_a, vec_b)
-    # 技能同义词命中率作为语义补充（跨中英文写法）
-    jd_terms = {canonical_of(t) for t in extract_terms(jd_text)}
-    res_low = fullwidth_to_half(resume_text).lower()
-    hit = {t for t in jd_terms if any(_term_in_text(v, res_low) for v in _CANONICAL_VARIANTS.get(t, [t]))}
-    skill_ratio = len(hit) / len(jd_terms) if jd_terms else 0.0
-    score = 0.55 * base + 0.45 * skill_ratio
-    return round(clamp(score * 100 * 1.35, 0, 100), 1)
+    """2.4 语义相似度：可选 Embedding，失败回退到本地 TF-IDF + 技能命中。"""
+    return semantic_similarity_details(resume_text, jd_text)[0]
+
+
+def semantic_similarity_details(resume_text: str, jd_text: str) -> tuple[float, dict[str, Any]]:
+    from .services.semantic import semantic_similarity_details as calculate
+
+    return calculate(resume_text, jd_text)
 
 
 # ------------------------------------------------------------------ 关键词提取
@@ -540,13 +545,21 @@ def _bullet_relevance(bullet_text: str, jd_terms: list[str], jd_weight: dict[str
     return round(score, 2)
 
 
-def match_resume_to_jd(profile: dict[str, Any], jd_text: str) -> dict[str, Any]:
-    """4.3 岗位-简历匹配打分（2.3 + 2.4 复用），返回总分与明细。"""
+def match_resume_to_jd(
+    profile: dict[str, Any],
+    jd_text: str,
+    *,
+    semantic_session: Any = None,
+) -> dict[str, Any]:
+    """4.3 岗位-简历匹配打分；批量调用可共享语义会话与故障回退。"""
     p = normalize_profile(profile)
     resume_text = profile_to_text(p)
     jd_keywords = extract_keywords(jd_text, limit=60)
     coverage = keyword_coverage(resume_text, jd_text, precomputed=jd_keywords[:26])
-    similarity = semantic_similarity(resume_text, jd_text)
+    if semantic_session is None:
+        similarity, semantic_details = semantic_similarity_details(resume_text, jd_text)
+    else:
+        similarity, semantic_details = semantic_session.similarity(resume_text, jd_text)
     quant = _bullet_signals_aggregate(p)
 
     weights = {k["term"]: k["weight"] for k in jd_keywords}
@@ -588,6 +601,7 @@ def match_resume_to_jd(profile: dict[str, Any], jd_text: str) -> dict[str, Any]:
             "quantification": quant_score,
         },
         "coverage": coverage,
+        "semantic_details": semantic_details,
         "similarity": similarity,
         "quantification": quant,
         "top_bullets": ranked[:8],

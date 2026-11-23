@@ -50,7 +50,7 @@ cd ..
 
 ### 分析、AI 与岗位
 
-- 基础分析包括关键词覆盖、量化表达、空泛措辞、要点诊断和 ATS 版面启发式检查。匹配与排序使用本地可复现的词汇及统计方法。
+- 基础分析包括关键词覆盖、量化表达、空泛措辞、要点诊断和 ATS 版面启发式检查。匹配与排序默认使用本地可复现的词汇及统计方法；也可在设置页显式启用 OpenAI 兼容 Embedding，长文本会分块编码并加权汇总。远端超时、认证失败或返回异常时，本次分析或排序立即整体回退本地 TF-IDF，结果中会标明实际算法与回退原因。
 - 可按 JD 裁剪简历要点，生成改写建议或 HR 可能追问；可选 LLM 连接增强结果。
 - AI 岗位分析、简历审阅和对话会话依赖配置的模型服务；对应页面会显示来源及错误或回退信息。
 - 智能体对话中每次真正改动简历前，会自动保存「AI 修改前快照」版本（整轮对话共用一个）；对话界面提供「查看改动 / 撤销本轮修改」，撤销即恢复到快照内容。快照也保留在版本列表里，可手动导出或删除。
@@ -183,7 +183,8 @@ JSON 写入请求使用 `Content-Type: application/json`；PDF 上传接口使�
 | GET / POST | `/api/jobs` | 列表（`q`、`limit`、`offset`）或创建（`company`、`title`、`city`、`raw_text` 等） |
 | GET / DELETE | `/api/jobs/{job_id}` | 读取或删除岗位 |
 | POST | `/api/jobs/import` | `{ "items": [...], "adapter": "json" }` 批量导入并去重 |
-| POST | `/api/jobs/rank` | 简历来源、`keyword`、`city`、`min_score`、`limit`；按匹配度排序 |
+| POST | `/api/jobs/rank` | 简历来源、`keyword`、`city`、`min_score`、`limit`；按匹配度排序并返回语义来源/回退信息 |
+| POST | `/api/jobs/rank/async` | 同上，返回 `task_id`；大批量排序可从 `/api/tasks/{task_id}` 或 `/ws` 查看进度 |
 | GET | `/api/jobs/adapters` | 已知适配器及待实现平台状态，不代表可直接抓取 |
 | GET / POST | `/api/applications` | 列表（`status`、`q`、`limit`、`offset`）或创建投递记录 |
 | GET | `/api/applications/board` | 按状态分列的看板数据 |
@@ -205,13 +206,16 @@ JSON 写入请求使用 `Content-Type: application/json`；PDF 上传接口使�
 | GET / POST | `/api/auth/status`、`/api/auth/login` | 查询口令状态；以 `{ "token": "..." }` 登录并设置 HttpOnly Cookie |
 | GET / PUT | `/api/config` | 查看脱敏配置或更新 `llm`、`embedding`、`ocr`、`render`、`delivery`、`ui` |
 | GET | `/api/llm/status`、`/api/llm/presets` | 模型连接状态、服务预设 |
-| POST | `/api/llm/models`、`/api/config/test-llm` | 查询兼容服务的模型或测试当前配置 |
+| POST | `/api/llm/models`、`/api/config/test-llm` | 查询兼容服务的模型或测试当前 LLM 配置 |
+| POST | `/api/config/test-embedding` | 测试已保存的 Embedding 配置；返回向量维度和前 5 个数 |
 | POST / GET | `/api/backup` | 创建或列出 ZIP 备份 |
 | POST | `/api/backup/export-json` | 生成业务 JSON（含简历版本），返回文件名 |
 | GET | `/backups/{filename}` | 下载 ZIP 或 JSON 备份文件 |
 | POST | `/api/maintenance/cleanup-exports` | 清理旧导出文件；`keep` 为保留数量 |
 
 后台任务状态依次可能为 `queued`、`running`、`done`、`failed`；完成结果在 `result` 中。WebSocket 会先发送 `snapshot`，之后发送任务更新和心跳。
+
+`embedding` 配置使用 `mode`（`off` 或 `api`）、`model`、可选独立 `base_url` / `api_key`，以及 `budget_seconds`（单次分析或排序的总时间预算，5–600 秒）。独立 Base URL / Key 留空时沿用 LLM 配置。匹配响应的 `semantic_details` 会返回 `semantic_mode`、`embedding_model`、`fallback`、`fallback_reason`、分块数与远端调用次数，便于复现和排查。
 
 ### 最小调用示例
 
@@ -230,12 +234,27 @@ Invoke-RestMethod "$base/api/match" -Method Post -ContentType 'application/json'
 
 若启用了访问口令，先调用 `/api/auth/login`，或在请求中附加 `X-Access-Token`。浏览器登录后使用同源 Cookie；不要把真实口令写进脚本或仓库。
 
+## 开发与质量检查
+
+安装开发依赖并运行测试：
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pytest
+.\.venv\Scripts\ruff.exe check app tests
+cd frontend
+npm run build
+```
+
+`tests/fixtures/matching_benchmark.json` 是匹配排序回归基准：它要求同类岗位分数高于相邻岗位、相邻岗位高于无关岗位，并检查 Embedding 故障回退后的分数与纯本地模式一致。它用于发现回归，不代表真实招聘结果。
+
 ## 配置、安全与隐私
 
 - 数据根目录默认是 `data/`，可在启动前设置 `AI_RESUME_DATA` 指向其他目录。数据库、配置、上传临时文件、导出和备份均在该目录下。
 - 可用环境变量 `AI_RESUME_ACCESS_TOKEN` 或在 `data/config.json` 设置顶层 `access_token` 来启用单用户访问口令。环境变量优先；默认未启用。配置文件损坏或不可读时，受保护请求会拒绝访问。
 - 若使用 `--host 0.0.0.0` 对局域网开放，先设置访问口令，并由可信网络或反向代理控制访问。该口令机制不是多用户认证系统。
-- LLM Key 存在本地配置中；`GET /api/config` 返回脱敏值。ZIP 备份包含数据库和配置，但会从配置副本中剔除 LLM API Key；恢复后需重新填写。备份文件仍包含简历等敏感信息。
+- LLM 与 Embedding 的 Key 存在本地配置中；`GET /api/config` 返回脱敏值。ZIP 备份包含数据库和配置，但会递归剔除所有配置分区里的 `api_key`；恢复后需重新填写。备份文件仍包含简历等敏感信息。
+- Embedding 默认关闭。启用后简历与 JD 的分块文本会发送到所配置的第三方服务，设置页会持续显示该提示；关闭后所有匹配在本地完成。向量缓存写入本地 SQLite，按端点、模型、账户摘要与文本哈希隔离，密钥本身不会写入缓存。
 - JSON 导出包含简历、版本、岗位、投递和时间线业务记录；**不包含** AI 会话、任务日志、LLM 调用记录和生成的文件。要完整保存当前数据库，请使用 ZIP 备份。
 - PDF 上传原件在解析后清理。扫描件 OCR 需要额外安装 `pytesseract`、`pillow` 和系统级 Tesseract。头像远程 URL 读取会限制私网地址和重定向目标。
 

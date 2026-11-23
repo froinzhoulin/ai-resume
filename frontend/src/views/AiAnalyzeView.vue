@@ -400,6 +400,17 @@ onMounted(async () => {
                     {{ { keyword_coverage: '关键词', skill_coverage: '技能', semantic_similarity: '语义', quantification: '量化' }[k] || k }}
                     {{ v }}
                   </el-tag>
+                  <el-tag
+                    v-if="result.semantic_details && result.semantic_details.semantic_mode"
+                    class="ml-1"
+                    size="small"
+                    effect="plain"
+                    :type="result.semantic_details.fallback ? 'warning' : 'info'"
+                    :title="result.semantic_details.fallback_reason || ''"
+                  >
+                    {{ result.semantic_details.semantic_mode === 'embedding' ? 'Embedding' : '本地 TF-IDF' }}
+                    <template v-if="result.semantic_details.fallback"> · 已回退</template>
+                  </el-tag>
                 </div>
               </div>
             </div>

@@ -788,9 +788,21 @@ def backup() -> dict[str, Any]:
 
                 try:
                     cfg = config.load_config()
-                    if isinstance(cfg.get("llm"), dict):
-                        cfg["llm"]["api_key"] = ""
-                        cfg["llm"]["api_key_omitted"] = "备份出于安全考虑剔除了 API Key，恢复后请重新填写"
+
+                    def remove_secrets(value: Any) -> None:
+                        """备份不包含任何配置分区里的密钥，新增分区也自动生效。"""
+                        if isinstance(value, dict):
+                            for key in list(value):
+                                if key.endswith("api_key"):
+                                    value[key] = ""
+                                else:
+                                    remove_secrets(value[key])
+                        elif isinstance(value, list):
+                            for item in value:
+                                remove_secrets(item)
+
+                    remove_secrets(cfg)
+                    cfg["api_keys_omitted"] = "备份出于安全考虑剔除了 API Key，恢复后请重新填写"
                     zf.writestr("config.json", _json.dumps(cfg, ensure_ascii=False, indent=2))
                 except Exception:  # noqa: BLE001 - 读配置失败时宁可不带配置，也不带明文 key
                     pass

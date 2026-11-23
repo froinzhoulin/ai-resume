@@ -48,7 +48,7 @@ startTaskCenter()
           <el-tooltip :content="taskState.connected ? '实时推送已连接' : '正在重连…'" placement="bottom">
             <span class="conn" :class="taskState.connected ? 'ok' : 'err'"></span>
           </el-tooltip>
-          <el-tag size="small" effect="plain" type="info">本地优先 · 数据不上云</el-tag>
+          <el-tag size="small" effect="plain" type="info">本地保存 · AI 连接可选</el-tag>
         </div>
       </header>
       <main class="shell-content">
@@ -149,5 +149,21 @@ startTaskCenter()
 .fade-slide-leave-to {
   opacity: 0;
   transform: translateY(-4px);
+}
+
+@media (max-width: 760px) {
+  .topbar {
+    gap: 8px;
+    padding: 10px 14px;
+  }
+
+  .topbar-sub,
+  .topbar-right .el-tag {
+    display: none;
+  }
+
+  .shell-content {
+    padding: 14px 14px 36px;
+  }
 }
 </style>

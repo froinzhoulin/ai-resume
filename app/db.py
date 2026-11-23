@@ -119,6 +119,18 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at DESC);
 
+-- 2.4 Embedding 持久缓存：密钥只以不可逆摘要参与隔离，不写入数据库。
+CREATE TABLE IF NOT EXISTS embedding_cache (
+    cache_key   TEXT PRIMARY KEY,
+    provider    TEXT    NOT NULL,
+    model       TEXT    NOT NULL,
+    text_hash   TEXT    NOT NULL,
+    vector      TEXT    NOT NULL,
+    created_at  TEXT    NOT NULL,
+    accessed_at TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_embedding_cache_accessed ON embedding_cache(accessed_at);
+
 -- LLM 调用审计（便于排查"规则 vs LLM"来源）
 CREATE TABLE IF NOT EXISTS llm_calls (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,

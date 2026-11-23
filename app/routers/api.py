@@ -1472,11 +1472,12 @@ def import_jobs(req: ImportJobsRequest) -> Any:
 
 
 @api.post("/jobs/rank")
-def rank_jobs(req: RankJobsRequest) -> Any:
-    """4.3 岗位-简历匹配打分排序。"""
+async def rank_jobs(req: RankJobsRequest) -> Any:
+    """4.3 岗位-简历匹配排序；网络调用在工作线程，不阻塞事件循环。"""
     data = req.model_dump()
     profile = _profile_for(data) if (data.get("profile") or data.get("version_id") or data.get("resume_id")) else repository.get_default_profile()
-    result = matching.rank_jobs_for_resume(
+    result = await asyncio.to_thread(
+        matching.rank_jobs_for_resume,
         profile,
         jd_text=str(data.get("jd_text") or ""),
         limit=data["limit"],
@@ -1485,6 +1486,26 @@ def rank_jobs(req: RankJobsRequest) -> Any:
         min_score=data["min_score"],
     )
     return ok(result)
+
+
+@api.post("/jobs/rank/async")
+async def rank_jobs_async(req: RankJobsRequest) -> Any:
+    """大批量排序的持久任务：通过 /api/tasks/{task_id} 或 WebSocket 查看进度。"""
+    data = req.model_dump()
+    profile = _profile_for(data) if (data.get("profile") or data.get("version_id") or data.get("resume_id")) else repository.get_default_profile()
+    params = {
+        "jd_text": str(data.get("jd_text") or ""),
+        "limit": data["limit"],
+        "keyword": str(data.get("keyword") or ""),
+        "city": str(data.get("city") or ""),
+        "min_score": data["min_score"],
+    }
+    task_id = await tasks.run_task(
+        "batch_match",
+        lambda progress: matching.rank_jobs_for_resume(profile, progress=progress, **params),
+        message="岗位排序排队中",
+    )
+    return ok({"task_id": task_id})
 
 
 @api.get("/jobs/adapters")
@@ -1856,7 +1877,7 @@ def get_config() -> dict[str, Any]:
 # PUT /api/config 的键白名单：section -> 允许写入的子键（防止任意键写穿配置文件）
 CONFIG_ALLOWED_KEYS: dict[str, tuple[str, ...]] = {
     "llm": ("base_url", "api_key", "model", "timeout", "temperature"),
-    "embedding": ("mode",),
+    "embedding": ("mode", "model", "base_url", "api_key", "budget_seconds"),
     "ocr": ("enabled", "lang", "tesseract_cmd"),
     "render": ("default_template", "page_size", "font_regular", "font_bold"),
     "delivery": ("daily_limit", "min_delay_sec", "max_delay_sec"),
@@ -1889,7 +1910,17 @@ def put_config(req: ConfigUpdateRequest) -> Any:
         if api_key.startswith("*"):
             # 前端回显的是脱敏值，原样保留旧 key
             llm_patch.pop("api_key", None)
+    emb_patch = patch.get("embedding")
+    if isinstance(emb_patch, dict) and "api_key" in emb_patch:
+        emb_api_key = emb_patch["api_key"]
+        if not isinstance(emb_api_key, str):
+            return fail("embedding.api_key 必须是字符串", status=400)
+        if emb_api_key.startswith("*"):
+            emb_patch.pop("api_key", None)
     merged = config.update_config(patch)
+    # 配置变化可能改变向量来源；旧内存缓存有键隔离，但清理可避免无用驻留。
+    if "embedding" in patch or "llm" in patch:
+        llm._EMBEDDING_CACHE.clear()
     return ok(config.public_config(), saved_keys=sorted(merged.keys()))
 
 
@@ -1910,6 +1941,30 @@ async def test_llm() -> Any:
     except llm.LLMError as exc:
         return fail(str(exc))
     return ok({"reply": text.strip()[:200]})
+
+
+@api.post("/config/test-embedding")
+async def test_embedding() -> Any:
+    cfg = config.load_config()
+    emb = cfg.get("embedding") or {}
+    model = str(emb.get("model") or "text-embedding-3-small").strip()
+    base_url = str(emb.get("base_url") or (cfg.get("llm") or {}).get("base_url") or "").strip()
+    api_key = str(emb.get("api_key") or (cfg.get("llm") or {}).get("api_key") or "").strip()
+    if not base_url:
+        return fail("请先配置 Embedding Base URL 或 LLM Base URL")
+    try:
+        vec = await asyncio.to_thread(
+            llm.get_embedding,
+            "测试语义嵌入向量连通性",
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+        )
+    except llm.LLMError as exc:
+        return fail(str(exc))
+    except Exception as exc:  # noqa: BLE001
+        return fail(f"测试异常：{exc}")
+    return ok({"dimensions": len(vec), "model": model, "preview": [round(x, 4) for x in vec[:5]]})
 
 
 # ---------------------------------------------------------------- 5.4 备份
