@@ -38,6 +38,30 @@ def test_export_pdf_success():
     assert result["pages"] >= 1
 
 
+def test_export_uses_resume_title_for_filename_and_document_metadata():
+    from app.services import repository
+
+    resume_title = "pytest-后端工程师定制简历"
+    resume = repository.create_resume(resume_title, BACKEND_RESUME)
+    result = api_router._do_export({"resume_id": resume["id"], "template": "cn_pro", "lang": "zh"}, "both")
+    for kind, label in (("pdf", "PDF"), ("docx", "Word")):
+        display_name = result[kind]["display_name"]
+        assert resume_title in display_name, label
+        assert BACKEND_RESUME["basics"]["name"] not in display_name, label
+    with pymupdf.open(config.EXPORT_DIR / result["pdf"]["filename"]) as pdf:
+        assert pdf.metadata["title"] == resume_title
+    word = Document(config.EXPORT_DIR / result["docx"]["filename"])
+    assert word.core_properties.title == resume_title
+
+    version_result = api_router._do_export(
+        {"version_id": repository.list_versions(resume["id"])[0]["id"], "template": "cn_pro", "lang": "zh"},
+        "pdf",
+    )
+    assert resume_title in version_result["display_name"]
+    with pymupdf.open(config.EXPORT_DIR / version_result["filename"]) as pdf:
+        assert pdf.metadata["title"] == resume_title
+
+
 def test_exported_pdf_preview_is_png():
     result = exporting.export_pdf(BACKEND_RESUME, template="cn_pro", lang="zh")
     response = api_router.preview_export(result["filename"], page=1)

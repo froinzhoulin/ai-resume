@@ -93,16 +93,26 @@ def export_pdf(
     page_size: str | None = None,
     footer: str = "",
     filename: str | None = None,
+    title: str = "",
     custom_style: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     prof = normalize_profile(profile)
     lang = render_base.pick_lang(prof, lang, template)
     render_cfg = config.load_config().get("render") or {}
     page_size = (page_size or render_cfg.get("page_size") or "A4").upper()
-    name = safe_filename(filename) if filename else pdf_render.default_filename(prof, template, lang)
+    name = safe_filename(filename) if filename else pdf_render.default_filename(prof, template, lang, title=title)
     path = _out_path(name)
     with _atomic_output(path) as part:
-        result = pdf_render.build_pdf(prof, part, template=template, lang=lang, page_size=page_size, footer=footer, custom_style=custom_style)
+        result = pdf_render.build_pdf(
+            prof,
+            part,
+            template=template,
+            lang=lang,
+            page_size=page_size,
+            footer=footer,
+            document_title=title,
+            custom_style=custom_style,
+        )
     result["kind"] = "pdf"
     result["display_name"] = name
     result["path"] = str(path)
@@ -117,14 +127,22 @@ def export_docx(
     template: str = "cn_pro",
     lang: str | None = None,
     filename: str | None = None,
+    title: str = "",
     custom_style: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     prof = normalize_profile(profile)
     lang = render_base.pick_lang(prof, lang, template)
-    name = safe_filename(filename) if filename else docx_render.default_filename(prof, template, lang)
+    name = safe_filename(filename) if filename else docx_render.default_filename(prof, template, lang, title=title)
     path = _out_path(name)
     with _atomic_output(path) as part:
-        result = docx_render.build_docx(prof, part, template=template, lang=lang, custom_style=custom_style)
+        result = docx_render.build_docx(
+            prof,
+            part,
+            template=template,
+            lang=lang,
+            document_title=title,
+            custom_style=custom_style,
+        )
     result["kind"] = "docx"
     result["display_name"] = name
     result["path"] = str(path)
@@ -133,10 +151,17 @@ def export_docx(
     return result
 
 
-def export_both(profile: dict[str, Any], *, template: str = "cn_pro", lang: str | None = None, custom_style: dict[str, Any] | None = None) -> dict[str, Any]:
+def export_both(
+    profile: dict[str, Any],
+    *,
+    template: str = "cn_pro",
+    lang: str | None = None,
+    title: str = "",
+    custom_style: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     return {
-        "pdf": export_pdf(profile, template=template, lang=lang, custom_style=custom_style),
-        "docx": export_docx(profile, template=template, lang=lang, custom_style=custom_style),
+        "pdf": export_pdf(profile, template=template, lang=lang, title=title, custom_style=custom_style),
+        "docx": export_docx(profile, template=template, lang=lang, title=title, custom_style=custom_style),
     }
 
 

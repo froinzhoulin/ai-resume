@@ -103,6 +103,7 @@ def build_docx(
     *,
     template: str = "cn_pro",
     lang: str | None = None,
+    document_title: str = "",
     custom_style: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     prof = normalize_profile(profile)
@@ -129,6 +130,8 @@ def build_docx(
     columns = bool(appearance and appearance["layout"] == "columns")
 
     doc = Document()
+    doc.core_properties.title = document_title or f"{prof['basics'].get('name') or 'resume'} - {template}"
+    doc.core_properties.author = prof["basics"].get("name") or ""
     section = doc.sections[0]
     section.top_margin = Cm(1.3 if compact else 1.8 if spacious else 1.5)
     section.bottom_margin = Cm(1.3 if compact else 1.8 if spacious else 1.5)
@@ -274,9 +277,16 @@ def build_docx(
     return {"path": str(out), "filename": out.name, "template": template, "lang": lang, "size": out.stat().st_size, "custom_style": appearance}
 
 
-def default_filename(profile: dict[str, Any], template: str, lang: str) -> str:
+def default_filename(
+    profile: dict[str, Any],
+    template: str,
+    lang: str,
+    *,
+    title: str = "",
+) -> str:
     prof = normalize_profile(profile)
-    name = prof["basics"].get("name") or "resume"
+    name = str(title or "").strip() or prof["basics"].get("name") or "resume"
     tag = {"cn_pro": "专业版", "cn_modern": "现代蓝绿", "cn_compact": "紧凑商务", "cn_warm": "暖色典雅", "en_min": "Minimal", "custom": "自定义"}.get(template, template)
     suffix = "中文" if lang == "zh" else "EN"
-    return safe_filename(f"{name}_{tag}_{suffix}_简历.docx")
+    stem = f"{name}_{tag}_{suffix}" if title else f"{name}_{tag}_{suffix}_简历"
+    return safe_filename(f"{stem}.docx")

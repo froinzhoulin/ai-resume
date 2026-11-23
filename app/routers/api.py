@@ -44,7 +44,7 @@ from ..services import (
     repository,
     rewrite,
 )
-from ..utils import now_iso
+from ..utils import norm_space, now_iso
 
 
 def _host_port(netloc: str, scheme: str = "") -> str:
@@ -146,6 +146,7 @@ class ExportRequest(_LooseModel):
     page_size: str | None = None
     footer: str | None = None
     filename: str | None = None
+    title: str | None = None
     save_version: bool = False
     version_name: str | None = None
 
@@ -693,8 +694,26 @@ def _profile_for(payload: dict[str, Any]) -> dict[str, Any]:
     raise HTTPException(status_code=400, detail="需要 profile / version_id / resume_id 之一")
 
 
+def _export_title(payload: dict[str, Any]) -> str:
+    """导出文件名与文档元数据优先使用简历标题，而不是简历里的姓名。"""
+    explicit = norm_space(str(payload.get("title") or ""))
+    if explicit:
+        return explicit
+    try:
+        resume_id = payload.get("resume_id")
+        if not resume_id and payload.get("version_id"):
+            version = repository.get_version(int(payload["version_id"]), with_profile=False)
+            resume_id = version["resume_id"]
+        if resume_id:
+            return norm_space(str(repository.get_resume(int(resume_id)).get("title") or ""))
+    except (KeyError, TypeError, ValueError):
+        pass
+    return ""
+
+
 def _do_export(payload: dict[str, Any], kind: str) -> dict[str, Any]:
     profile = _profile_for(payload)
+    title = _export_title(payload)
     template = str(payload.get("template") or "")
     lang = payload.get("lang")
     custom_style = payload.get("custom_style")
@@ -713,9 +732,16 @@ def _do_export(payload: dict[str, Any], kind: str) -> dict[str, Any]:
                 custom_style = version.get("custom_style")
     template = template or "cn_pro"
     if kind == "both":
-        return exporting.export_both(profile, template=template, lang=lang, custom_style=custom_style)
+        return exporting.export_both(profile, template=template, lang=lang, title=title, custom_style=custom_style)
     if kind == "docx":
-        return exporting.export_docx(profile, template=template, lang=lang, filename=payload.get("filename"), custom_style=custom_style)
+        return exporting.export_docx(
+            profile,
+            template=template,
+            lang=lang,
+            filename=payload.get("filename"),
+            title=title,
+            custom_style=custom_style,
+        )
     return exporting.export_pdf(
         profile,
         template=template,
@@ -723,6 +749,7 @@ def _do_export(payload: dict[str, Any], kind: str) -> dict[str, Any]:
         page_size=payload.get("page_size"),
         footer=str(payload.get("footer") or ""),
         filename=payload.get("filename"),
+        title=title,
         custom_style=custom_style,
     )
 
@@ -843,6 +870,8 @@ async def export_version(
         return fail(str(exc), status=404)
     payload = {
         "profile": version["profile"],
+        "resume_id": version["resume_id"],
+        "version_id": version_id,
         "template": template or version["template"],
         "lang": lang or version["lang"],
         "custom_style": version.get("custom_style"),

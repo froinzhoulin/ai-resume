@@ -77,6 +77,7 @@ def build_pdf(
     lang: str | None = None,
     page_size: str = "A4",
     footer: str = "",
+    document_title: str = "",
     custom_style: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """渲染 PDF。返回 {path, template, lang, size, pages, font}。"""
@@ -106,7 +107,7 @@ def build_pdf(
             "rightMargin": margin,
             "topMargin": top_margin,
             "bottomMargin": bottom_margin,
-            "title": f"{prof['basics'].get('name') or 'resume'} - {template}",
+            "title": document_title or f"{prof['basics'].get('name') or 'resume'} - {template}",
             "author": prof["basics"].get("name") or "",
             "subject": "Resume",
             "creator": "AI 求职工作台",
@@ -214,9 +215,17 @@ def build_pdf(
     }
 
 
-def default_filename(profile: dict[str, Any], template: str, lang: str, ext: str = "pdf") -> str:
+def default_filename(
+    profile: dict[str, Any],
+    template: str,
+    lang: str,
+    ext: str = "pdf",
+    *,
+    title: str = "",
+) -> str:
     prof = normalize_profile(profile)
-    name = prof["basics"].get("name") or "resume"
+    name = str(title or "").strip() or prof["basics"].get("name") or "resume"
     suffix = "中文" if lang == "zh" else "EN"
     tag = {"cn_pro": "专业版", "cn_modern": "现代蓝绿", "cn_compact": "紧凑商务", "cn_warm": "暖色典雅", "en_min": "Minimal", "custom": "自定义"}.get(template, template)
-    return safe_filename(f"{name}_{tag}_{suffix}_简历.{ext}")
+    stem = f"{name}_{tag}_{suffix}" if title else f"{name}_{tag}_{suffix}_简历"
+    return safe_filename(f"{stem}.{ext}")
