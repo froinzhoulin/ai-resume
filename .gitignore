@@ -61,8 +61,11 @@ pnpm-debug.log*
 *.swp
 *.swo
 *~
-.claude/*.local.*
+.claude/
+CLAUDE.local.md
 .agent/
+.gemini/
+.cursor/
 
 # ---- 6. 操作系统元数据 ----
 .DS_Store
