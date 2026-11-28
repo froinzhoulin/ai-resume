@@ -1,26 +1,27 @@
 <script setup>
 // /settings：模块 5.3 LLM / 2.2 OCR / 渲染与投递参数 / 5.4 备份 + 运行环境。
-// Element Plus 组件化改版：接口、字段名、行为与改版前 1:1 对应，只换皮。
-// api_key 脱敏语义（关键，不可改）：
-//   - 后端 GET /api/config 返回 llm.api_key 已打码 + llm.api_key_set 标记；
-//   - api_key_set 为 true 时提示「已配置，输入新值以更换」；
-//   - 输入框留空则**不提交** api_key 字段（后端「脱敏值回传保留旧 key」的等价做法）；
-//   - 脱敏值永远不回填到输入框。
+// api_key 脱敏语义（不可改）：脱敏值不回填输入框，留空则不提交 api_key 字段以保留本机原密钥。
 import { computed, onMounted, reactive, ref } from 'vue'
 import {
-  Box,
-  Coin,
-  Delete,
-  Document,
+  Camera,
+  Check,
+  Checked,
+  Connection,
+  Cpu,
   Download,
   Histogram,
   Monitor,
   Refresh,
+  SetUp,
   Setting,
+  TopRight,
 } from '@element-plus/icons-vue'
 
 import { api } from '../api'
+import PageHeader from '../components/PageHeader.vue'
 import { toast } from '../stores/tasks'
+import SettingsBackupTab from './settings/SettingsBackupTab.vue'
+import SettingsCoverageTab from './settings/SettingsCoverageTab.vue'
 
 const activeTab = ref('llm')
 
@@ -30,16 +31,15 @@ const health = ref(null)
 const templates = ref([])
 const backups = ref([])
 const exports = ref([])
-const backupResult = ref('')
+const savingLlm = ref(false)
+const savingEmbedding = ref(false)
 const llmState = ref('')
 const testing = ref(false)
 const embeddingState = ref('')
 const testingEmbedding = ref(false)
 
-// LLM 快速接入预设（GET /api/llm/presets）：选厂商自动填 Base URL / 模型名
 const presets = ref([])
 const presetId = ref('')
-// 自动获取的模型列表（POST /api/llm/models）
 const modelOptions = ref([])
 const fetchingModels = ref(false)
 const modelHint = ref('')
@@ -66,10 +66,9 @@ async function loadAll() {
     const llmCfg = cfg.data.llm || {}
     llmForm.base_url = llmCfg.base_url || ''
     llmForm.model = llmCfg.model || ''
-    // 数字型字段统一成 Number（el-input-number 的 v-model 要求数值；提交值不变）
     llmForm.temperature = Number(llmCfg.temperature ?? 0.3)
     llmForm.timeout = Number(llmCfg.timeout ?? 60)
-    llmForm.api_key = '' // 脱敏值不回填输入框
+    llmForm.api_key = ''
     const emb = cfg.data.embedding || {}
     embeddingForm.mode = ['api', 'openai', 'on'].includes(String(emb.mode || '').toLowerCase()) ? 'api' : 'off'
     embeddingForm.base_url = emb.base_url || ''
@@ -98,14 +97,12 @@ async function loadAll() {
   if (ex.ok) exports.value = Array.isArray(ex.data) ? ex.data : []
   if (ps.ok && Array.isArray(ps.data)) {
     presets.value = ps.data
-    // 根据当前 base_url 猜一个选中项（方便看出现在用的是哪家）
     const cur = (llmForm.base_url || '').replace(/\/+$/, '')
     const hit = ps.data.find((p) => p.base_url && cur && p.base_url.replace(/\/+$/, '') === cur)
     if (hit) presetId.value = hit.id
   }
 }
 
-// 只发白名单配置键，绝不整包回传脱敏配置。
 async function putConfig(patch, label) {
   const res = await api('/api/config', { method: 'PUT', body: patch })
   if (!res.ok) {
@@ -116,7 +113,6 @@ async function putConfig(patch, label) {
   return true
 }
 
-// 快速接入：选厂商后填充 Base URL / 模型名，用户只需补 API Key
 const activePreset = computed(() => presets.value.find((p) => p.id === presetId.value) || null)
 
 function applyPreset() {
@@ -125,13 +121,10 @@ function applyPreset() {
   if (p.base_url) llmForm.base_url = p.base_url
   if (p.model) llmForm.model = p.model
   if (p.hint) toast(p.hint, 'info')
-  // 切换厂商后旧列表失效，下次点「获取模型」重新拉
   modelOptions.value = []
   modelHint.value = ''
 }
 
-// 用当前填的 Base URL 与 API Key 拉取可用模型列表
-// Key 留空时后端会用已保存的 Key（不用重敲）
 async function fetchModels() {
   if (!llmForm.base_url.trim()) {
     toast('请先填写 Base URL', 'err')
@@ -151,7 +144,6 @@ async function fetchModels() {
   }
   modelOptions.value = res.data.models || []
   modelHint.value = `已获取 ${res.data.count} 个模型` + (res.data.endpoint ? `（${res.data.endpoint}）` : '')
-  // 当前模型不在列表里时，自动选第一个可用模型，省一次点击
   const ids = modelOptions.value.map((m) => m.id)
   if (!ids.includes(llmForm.model) && ids.length) {
     llmForm.model = ids[0]
@@ -161,6 +153,7 @@ async function fetchModels() {
 }
 
 async function saveLlm() {
+  savingLlm.value = true
   const patch = {
     llm: {
       base_url: llmForm.base_url.trim(),
@@ -169,12 +162,34 @@ async function saveLlm() {
       timeout: Number(llmForm.timeout),
     },
   }
-  // 留空 = 不修改既有 key（后端 api_key 为空字符串时会保留旧值）
   const key = llmForm.api_key.trim()
   if (key) patch.llm.api_key = key
-  if (await putConfig(patch, 'LLM 设置')) {
+  const ok = await putConfig(patch, 'LLM 设置')
+  savingLlm.value = false
+  if (ok) {
     llmForm.api_key = ''
-    loadAll()
+    await refreshStatusOnly()
+  }
+}
+
+async function clearLlmKey() {
+  savingLlm.value = true
+  const ok = await putConfig({ llm: { api_key: '' } }, '清除 LLM Key')
+  savingLlm.value = false
+  if (ok) {
+    llmForm.api_key = ''
+    await refreshStatusOnly()
+  }
+}
+
+async function refreshStatusOnly() {
+  const [c, s] = await Promise.all([api('/api/config'), api('/api/llm/status')])
+  if (c.ok) config.value = c.data
+  if (s.ok) {
+    llmStatus.value = s.data
+    llmState.value = s.data.configured
+      ? `已配置（${s.data.model || '未指定模型'} · ${s.data.base_url || ''}）`
+      : '未配置（当前使用内置规则引擎）'
   }
 }
 
@@ -193,6 +208,7 @@ async function testLlm() {
 }
 
 async function saveEmbedding() {
+  savingEmbedding.value = true
   const patch = {
     embedding: {
       mode: embeddingForm.mode,
@@ -202,9 +218,21 @@ async function saveEmbedding() {
     },
   }
   if (embeddingForm.api_key.trim()) patch.embedding.api_key = embeddingForm.api_key.trim()
-  if (await putConfig(patch, '语义匹配设置')) {
+  const ok = await putConfig(patch, '语义匹配设置')
+  savingEmbedding.value = false
+  if (ok) {
     embeddingForm.api_key = ''
-    await loadAll()
+    await refreshStatusOnly()
+  }
+}
+
+async function clearEmbeddingKey() {
+  savingEmbedding.value = true
+  const ok = await putConfig({ embedding: { api_key: '' } }, '清除独立 Embedding Key')
+  savingEmbedding.value = false
+  if (ok) {
+    embeddingForm.api_key = ''
+    await refreshStatusOnly()
   }
 }
 
@@ -253,113 +281,42 @@ async function saveRender() {
   }
 }
 
-async function backup() {
-  backupResult.value = '正在备份…'
-  const res = await api('/api/backup', { method: 'POST' })
-  if (!res.ok) {
-    backupResult.value = ''
-    toast(res.error || '备份失败', 'err')
-    return
-  }
-  backupResult.value = res.data.filename
-  toast('已生成备份：' + res.data.filename, 'ok')
-  loadAll()
-}
-
-async function exportJson() {
-  const res = await api('/api/backup/export-json', { method: 'POST' })
-  if (!res.ok) {
-    toast(res.error || '导出失败', 'err')
-    return
-  }
-  backupResult.value = res.data.filename
-  toast('已导出：' + res.data.filename, 'ok')
-  loadAll()
-}
-
-async function cleanup() {
-  const res = await api('/api/maintenance/cleanup-exports?keep=200', { method: 'POST' })
-  if (!res.ok) {
-    toast(res.error || '清理失败', 'err')
-    return
-  }
-  toast('已清理 ' + res.data.removed + ' 个旧文件', 'ok')
-  loadAll()
+async function refreshBackupsAndExports() {
+  const [b, e] = await Promise.all([api('/api/backup'), api('/api/exports')])
+  if (b.ok) backups.value = Array.isArray(b.data) ? b.data : []
+  if (e.ok) exports.value = Array.isArray(e.data) ? e.data : []
 }
 
 function fmtTime(s) {
   return String(s || '').replace('T', ' ').slice(0, 16)
 }
 
-function kb(size) {
-  return Math.round((size || 0) / 1024) + ' KB'
-}
-
-// api_key 是否已配置（后端只给脱敏值 + api_key_set 标记）
 const apiKeySet = computed(() => !!(config.value && config.value.llm && config.value.llm.api_key_set))
-
-// 运行环境里的字体信息（health 可能没带 fonts）
 const fonts = computed(() => (health.value && health.value.fonts) || {})
-
 const llmRecent = computed(() => (llmStatus.value && llmStatus.value.recent) || [])
-
-// 需求覆盖自检：原始数组保持不动，这里只做展示层映射
-const COVERAGE_ROWS = [
-  ['1.1 结构化录入 / 1.2 多模板 PDF / 1.3 JD 裁剪 / 1.4 Word / 1.5 中英双语', 'ok', '已实现', ''],
-  ['1.6 PDF 反向解析', 'warn', '部分实现', '文本层可解析，扫描件需 OCR，复杂排版会丢失结构（已提供手动修正入口）'],
-  ['2.1 文本提取 / 2.3 覆盖率 / 2.4 语义相似度 / 2.5 量化 / 2.6 空泛词 / 2.7 HR 追问 / 2.9 改写建议', 'ok', '已实现', ''],
-  ['2.2 扫描件 OCR', 'warn', '部分实现', '需本机 tesseract，准确率受图像质量限制'],
-  ['2.8 ATS 兼容性检测', 'warn', '启发式', '基于 PDF 版面结构（分栏/表格/字体/页眉页脚）做有限判断'],
-  ['2.10 行业定制评分模型', 'ghost', '待做', ''],
-  ['3.1 多版本 / 3.2 版本-投递关联 / 3.3 看板 / 3.4 时间线 / 3.5 全文检索', 'ok', '已实现', ''],
-  ['3.6 多端同步', 'ghost', '待做（本地优先不做）', ''],
-  ['4.1 岗位抓取', 'ghost', '待做', '依赖平台、反爬强；当前支持手动粘贴与批量导入'],
-  ['4.2 去重归一化 / 4.3 匹配打分排序 / 4.4 适配器架构', 'ok', '已实现', ''],
-  ['4.5–4.8 半自动投递 / Cookie / 验证码 / 邮件兜底', 'ghost', '待做（第二阶段）', ''],
-  ['4.9 全自动投递', 'danger', '主动不做', '封号与合规风险'],
-  ['5.1 SQLite / 5.2 任务队列+WebSocket / 5.3 LLM / 5.4 备份', 'ok', '已实现', ''],
-  ['5.5 认证 / 5.6 多租户', 'ghost', '待做（超出范围）', ''],
-]
-
-const COVERAGE_TAG_TYPE = { ok: 'success', warn: 'warning', ghost: 'info', danger: 'danger' }
-
-const coverageRows = computed(() =>
-  COVERAGE_ROWS.map((row) => ({
-    need: row[0],
-    status: row[2],
-    type: COVERAGE_TAG_TYPE[row[1]] || 'info',
-    note: row[3],
-  })),
-)
 
 onMounted(loadAll)
 </script>
 
 <template>
   <div class="spa-page">
-    <div class="spa-page-head">
-      <div class="head-text">
-        <div class="spa-page-title">
-          <el-icon class="page-icon"><Setting /></el-icon>设置
-        </div>
-        <div class="small muted">
-          数据保存在 data/ 目录；仅在启用 LLM 或 Embedding 时把所需文本发送给你配置的服务
-        </div>
-      </div>
-    </div>
+    <PageHeader
+      title="系统设置"
+      subtitle="管理大模型与语义匹配接入、OCR 识别、PDF 导出偏好及本地数据备份"
+      :icon="Setting"
+    />
 
     <el-tabs v-model="activeTab" class="settings-tabs">
       <!-- LLM 接入 -->
       <el-tab-pane name="llm">
         <template #label>
-          <span class="tab-label"><el-icon><Coin /></el-icon>LLM 接入</span>
+          <span class="tab-label"><el-icon><Cpu /></el-icon>LLM 接入</span>
         </template>
         <el-card class="block-card" shadow="never">
           <template #header>
             <div class="card-head">
-              <el-icon class="card-head-icon"><Coin /></el-icon>
-              <span>LLM 接入</span>
-              <span class="small muted head-note">5.3</span>
+              <el-icon class="card-head-icon"><Cpu /></el-icon>
+              <span>大模型接口配置</span>
             </div>
           </template>
 
@@ -375,7 +332,6 @@ onMounted(loadAll)
             :title="llmState"
           />
 
-          <!-- 快速接入：选厂商自动填 Base URL / 模型名 -->
           <div class="quick-connect">
             <div class="section-title">快速接入</div>
             <div class="quick-row">
@@ -390,15 +346,17 @@ onMounted(loadAll)
                   <span class="small muted quick-opt-hint">{{ p.model || '自定义' }}</span>
                 </el-option>
               </el-select>
-              <a
+              <el-link
                 v-if="activePreset && activePreset.key_url"
                 :href="activePreset.key_url"
                 target="_blank"
-                rel="noopener"
+                rel="noopener noreferrer"
+                type="primary"
+                :icon="TopRight"
                 class="key-link"
               >
                 去申请 Key
-              </a>
+              </el-link>
             </div>
             <div v-if="activePreset" class="small muted quick-hint">
               {{ activePreset.hint }}
@@ -428,7 +386,7 @@ onMounted(loadAll)
                       <el-option
                         v-for="m in modelOptions"
                         :key="m.id"
-                        :label="m.label === m.id ? m.id : `${m.id}`"
+                        :label="m.label && m.label !== m.id ? `${m.id} (${m.label})` : m.id"
                         :value="m.id"
                       >
                         <span>{{ m.id }}</span>
@@ -456,13 +414,18 @@ onMounted(loadAll)
                   />
                   <div class="key-hint">
                     <template v-if="apiKeySet">
-                      <el-tag size="small" type="success" effect="plain" class="key-tag">已配置</el-tag>
+                      <el-tag size="small" type="success" effect="light" class="key-tag">已配置</el-tag>
                       <span class="small muted">
-                        已配置：{{ config.llm.api_key }} —— 输入新值可更换；留空则不提交 api_key 字段，保留原 Key
+                        {{ config.llm.api_key }}（留空保持不变）
                       </span>
+                      <el-popconfirm title="清除已保存的 API Key？" width="210" @confirm="clearLlmKey">
+                        <template #reference>
+                          <el-button link type="danger" size="small">清除 Key</el-button>
+                        </template>
+                      </el-popconfirm>
                     </template>
                     <template v-else>
-                      <span class="small muted">尚未配置 API Key，留空不会提交 api_key 字段。</span>
+                      <span class="small muted">尚未配置 API Key，留空则不写入。</span>
                     </template>
                   </div>
                 </el-form-item>
@@ -493,10 +456,12 @@ onMounted(loadAll)
             </el-row>
 
             <div class="form-actions">
-              <el-button type="primary" @click="saveLlm">
-                <el-icon><Setting /></el-icon>保存
+              <el-button type="primary" :icon="Check" :loading="savingLlm" @click="saveLlm">
+                保存设置
               </el-button>
-              <el-button :loading="testing" @click="testLlm">测试连通性</el-button>
+              <el-button :icon="Connection" :loading="testing" @click="testLlm">
+                测试已保存配置
+              </el-button>
             </div>
           </el-form>
 
@@ -544,7 +509,6 @@ onMounted(loadAll)
             <div class="card-head">
               <el-icon class="card-head-icon"><Histogram /></el-icon>
               <span>Embedding 语义增强</span>
-              <span class="small muted head-note">2.4</span>
             </div>
           </template>
           <el-alert
@@ -584,7 +548,14 @@ onMounted(loadAll)
               <el-col :xs="24" :md="12">
                 <el-form-item label="独立 API Key（可选）">
                   <el-input v-model="embeddingForm.api_key" type="password" show-password placeholder="留空保留已保存配置；无独立 Key 时沿用 LLM" />
-                  <div v-if="embeddingKeySet" class="small muted">已配置独立 Key：{{ config.embedding.api_key }}</div>
+                  <div v-if="embeddingKeySet" class="row mt-1">
+                    <span class="small muted">已配置独立 Key：{{ config.embedding.api_key }}</span>
+                    <el-popconfirm title="清除独立 Embedding Key？" width="220" @confirm="clearEmbeddingKey">
+                      <template #reference>
+                        <el-button link type="danger" size="small">清除</el-button>
+                      </template>
+                    </el-popconfirm>
+                  </div>
                 </el-form-item>
               </el-col>
               <el-col :xs="24" :md="12">
@@ -595,8 +566,12 @@ onMounted(loadAll)
               </el-col>
             </el-row>
             <div class="form-actions">
-              <el-button type="primary" @click="saveEmbedding">保存语义设置</el-button>
-              <el-button :loading="testingEmbedding" @click="testEmbedding">测试已保存配置</el-button>
+              <el-button type="primary" :icon="Check" :loading="savingEmbedding" @click="saveEmbedding">
+                保存语义设置
+              </el-button>
+              <el-button :icon="Connection" :loading="testingEmbedding" @click="testEmbedding">
+                测试已保存配置
+              </el-button>
             </div>
           </el-form>
           <p class="hint mt-3">
@@ -608,14 +583,13 @@ onMounted(loadAll)
       <!-- OCR 兜底 -->
       <el-tab-pane name="ocr">
         <template #label>
-          <span class="tab-label"><el-icon><Document /></el-icon>OCR 兜底</span>
+          <span class="tab-label"><el-icon><Camera /></el-icon>OCR 兜底</span>
         </template>
         <el-card class="block-card" shadow="never">
           <template #header>
             <div class="card-head">
-              <el-icon class="card-head-icon"><Document /></el-icon>
-              <span>OCR 兜底</span>
-              <span class="small muted head-note">2.2</span>
+              <el-icon class="card-head-icon"><Camera /></el-icon>
+              <span>扫描件 OCR 识别兜底</span>
             </div>
           </template>
 
@@ -649,7 +623,7 @@ onMounted(loadAll)
             </el-row>
 
             <div class="form-actions">
-              <el-button type="primary" @click="saveOcr">保存 OCR 设置</el-button>
+              <el-button type="primary" :icon="Check" @click="saveOcr">保存 OCR 设置</el-button>
             </div>
           </el-form>
         </el-card>
@@ -658,12 +632,12 @@ onMounted(loadAll)
       <!-- 渲染与投递参数 -->
       <el-tab-pane name="render">
         <template #label>
-          <span class="tab-label"><el-icon><Box /></el-icon>渲染与投递</span>
+          <span class="tab-label"><el-icon><SetUp /></el-icon>渲染与投递</span>
         </template>
         <el-card class="block-card" shadow="never">
           <template #header>
             <div class="card-head">
-              <el-icon class="card-head-icon"><Box /></el-icon>
+              <el-icon class="card-head-icon"><SetUp /></el-icon>
               <span>渲染与投递参数</span>
             </div>
           </template>
@@ -686,10 +660,11 @@ onMounted(loadAll)
                 </el-form-item>
               </el-col>
               <el-col :xs="24" :md="8">
-                <el-form-item label="每日投递上限（4.10 预留）">
+                <el-form-item label="每日投递参考上限">
                   <el-input-number
                     v-model="renderForm.daily_limit"
-                    :min="0"
+                    :min="1"
+                    :max="1000"
                     controls-position="right"
                     class="full"
                   />
@@ -698,7 +673,7 @@ onMounted(loadAll)
             </el-row>
 
             <div class="form-actions">
-              <el-button type="primary" @click="saveRender">保存</el-button>
+              <el-button type="primary" :icon="Check" @click="saveRender">保存</el-button>
             </div>
           </el-form>
         </el-card>
@@ -748,159 +723,26 @@ onMounted(loadAll)
         <template #label>
           <span class="tab-label"><el-icon><Download /></el-icon>备份与导出</span>
         </template>
-        <el-card class="block-card" shadow="never">
-          <template #header>
-            <div class="card-head">
-              <el-icon class="card-head-icon"><Download /></el-icon>
-              <span>数据备份</span>
-              <span class="small muted head-note">5.4</span>
-            </div>
-          </template>
-
-          <div class="form-actions-left">
-            <el-button type="primary" @click="backup">
-              <el-icon><Download /></el-icon>立即备份（ZIP）
-            </el-button>
-            <el-button @click="exportJson">
-              <el-icon><Document /></el-icon>导出全部数据（JSON）
-            </el-button>
-          </div>
-
-          <el-alert
-            v-if="backupResult"
-            class="mt-3"
-            type="success"
-            show-icon
-            :closable="false"
-            title="已生成"
-          >
-            <a :href="'/backups/' + backupResult" target="_blank" rel="noopener">{{ backupResult }}</a>
-          </el-alert>
-
-          <div class="section-title mt-3">备份文件</div>
-          <el-table v-if="backups.length" :data="backups" size="small" border stripe>
-            <el-table-column label="备份文件" min-width="220">
-              <template #default="{ row }">
-                <span class="small mono">{{ row.filename }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column label="大小" width="100">
-              <template #default="{ row }">
-                <span class="small">{{ kb(row.size) }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column label="时间" width="150">
-              <template #default="{ row }">
-                <span class="small muted">{{ fmtTime(row.created_at) }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column label="操作" width="100" align="right">
-              <template #default="{ row }">
-                <el-button
-                  size="small"
-                  tag="a"
-                  :href="'/backups/' + row.filename"
-                  target="_blank"
-                  rel="noopener"
-                >
-                  下载
-                </el-button>
-              </template>
-            </el-table-column>
-          </el-table>
-          <p v-else class="hint">还没有备份。</p>
-
-          <div class="section-title mt-3">导出的文件</div>
-          <el-table v-if="exports.length" :data="exports" size="small" border stripe>
-            <el-table-column label="文件" min-width="240">
-              <template #default="{ row }">
-                <span class="small">{{ row.display_name }}</span>
-                <el-tag size="small" effect="plain" type="info" class="kind-tag">{{ row.kind }}</el-tag>
-              </template>
-            </el-table-column>
-            <el-table-column label="大小" width="100">
-              <template #default="{ row }">
-                <span class="small">{{ kb(row.size) }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column label="操作" width="100" align="right">
-              <template #default="{ row }">
-                <el-button size="small" tag="a" :href="row.url" target="_blank" rel="noopener">打开</el-button>
-              </template>
-            </el-table-column>
-          </el-table>
-          <p v-else class="hint">还没有导出记录。</p>
-
-          <div class="mt-3">
-            <el-popconfirm
-              title="清理旧导出（保留最近 200 个）？"
-              width="240"
-              confirm-button-text="清理"
-              cancel-button-text="取消"
-              @confirm="cleanup"
-            >
-              <template #reference>
-                <el-button size="small">
-                  <el-icon><Delete /></el-icon>清理旧导出（保留最近 200 个）
-                </el-button>
-              </template>
-            </el-popconfirm>
-          </div>
-        </el-card>
+        <SettingsBackupTab
+          :backups="backups"
+          :exports="exports"
+          @refresh="refreshBackupsAndExports"
+          @restored="loadAll"
+        />
       </el-tab-pane>
 
       <!-- 需求覆盖自检 -->
       <el-tab-pane name="coverage">
         <template #label>
-          <span class="tab-label"><el-icon><Document /></el-icon>需求覆盖自检</span>
+          <span class="tab-label"><el-icon><Checked /></el-icon>需求覆盖自检</span>
         </template>
-        <el-card class="block-card" shadow="never">
-          <template #header>
-            <div class="card-head">
-              <el-icon class="card-head-icon"><Document /></el-icon>
-              <span>需求覆盖自检</span>
-            </div>
-          </template>
-
-          <el-table :data="coverageRows" size="small" border stripe>
-            <el-table-column label="需求" min-width="300">
-              <template #default="{ row }">{{ row.need }}</template>
-            </el-table-column>
-            <el-table-column label="状态" width="150">
-              <template #default="{ row }">
-                <el-tag size="small" effect="light" :type="row.type">{{ row.status }}</el-tag>
-              </template>
-            </el-table-column>
-            <el-table-column label="说明" min-width="320">
-              <template #default="{ row }">
-                <span class="small muted">{{ row.note }}</span>
-              </template>
-            </el-table-column>
-          </el-table>
-        </el-card>
+        <SettingsCoverageTab />
       </el-tab-pane>
     </el-tabs>
   </div>
 </template>
 
 <style scoped>
-/* 页头 */
-.head-text {
-  min-width: 0;
-}
-
-.spa-page-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.page-icon {
-  color: var(--el-color-primary, #1f4e79);
-  font-size: 18px;
-}
-
-/* 标签页 */
 .settings-tabs :deep(.el-tabs__header) {
   margin-bottom: 12px;
 }
@@ -911,7 +753,6 @@ onMounted(loadAll)
   gap: 5px;
 }
 
-/* 卡片通用间距与标题行 */
 .block-card {
   margin-bottom: 12px;
 }
@@ -927,12 +768,6 @@ onMounted(loadAll)
   font-size: 15px;
 }
 
-.head-note {
-  margin-left: auto;
-  font-weight: 400;
-}
-
-/* 表单 */
 .full {
   width: 100%;
 }
@@ -943,13 +778,6 @@ onMounted(loadAll)
   gap: 8px;
 }
 
-.form-actions-left {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-/* api_key 脱敏提示 */
 .key-hint {
   display: flex;
   align-items: flex-start;
@@ -962,7 +790,6 @@ onMounted(loadAll)
   flex: none;
 }
 
-/* 小节标题 */
 .section-title {
   font-size: 13px;
   font-weight: 650;
@@ -970,7 +797,6 @@ onMounted(loadAll)
   margin-bottom: 8px;
 }
 
-/* 快速接入：厂商预设 */
 .quick-connect {
   margin-top: 14px;
   padding: 12px 14px;
@@ -1012,7 +838,6 @@ onMounted(loadAll)
   text-decoration: underline;
 }
 
-/* 模型选择行：下拉 + 获取按钮 */
 .model-row {
   display: flex;
   gap: 8px;
@@ -1033,10 +858,5 @@ onMounted(loadAll)
   margin-top: 4px;
   line-height: 1.5;
   word-break: break-all;
-}
-
-/* 导出文件里的类型标签 */
-.kind-tag {
-  margin-left: 6px;
 }
 </style>

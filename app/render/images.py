@@ -9,22 +9,51 @@ import io
 from typing import Any
 
 
+def normalize_image_bytes(raw: bytes) -> bytes:
+    """规范化图片字节：对带 EXIF 旋转标记的照片做摆正，并将 WebP 等非原生格式转为 PNG。
+
+    普通正向 JPEG/PNG 直接原样返回，避免不必要的重编码损失；Pillow 不可用时原样返回。
+    """
+    if not raw:
+        return raw
+    try:
+        from PIL import Image, ImageOps  # type: ignore
+
+        with Image.open(io.BytesIO(raw)) as img:
+            fmt = (img.format or "").upper()
+            exif = img.getexif()
+            orientation = exif.get(274, 1) if exif else 1
+            needs_convert = fmt not in ("JPEG", "PNG", "GIF", "BMP")
+            if orientation == 1 and not needs_convert:
+                return raw
+            fixed = ImageOps.exif_transpose(img)
+            buffer = io.BytesIO()
+            if fmt == "JPEG" and not needs_convert:
+                fixed.convert("RGB").save(buffer, format="JPEG", quality=92)
+            else:
+                mode = "RGBA" if "A" in fixed.getbands() else "RGB"
+                fixed.convert(mode).save(buffer, format="PNG")
+            return buffer.getvalue()
+    except Exception:  # noqa: BLE001
+        return raw
+
+
 def open_image(raw: bytes) -> Any:
     """解析图片字节，失败返回 None。"""
     if not raw:
         return None
     from reportlab.lib.utils import ImageReader
 
+    normalized = normalize_image_bytes(raw)
     try:
-        return ImageReader(io.BytesIO(raw))
+        return ImageReader(io.BytesIO(normalized))
     except Exception:  # noqa: BLE001
         pass
-    # ReportLab 原生不认 WebP 等格式时，尝试借助 Pillow 转成 PNG
+    # 兜底：直接用 Pillow 转成 RGB PNG
     try:
         from PIL import Image, ImageOps  # type: ignore
 
         with Image.open(io.BytesIO(raw)) as img:
-            # 手机照片常带 EXIF 方向标记，转 PNG 前先摆正，否则横竖颠倒
             try:
                 img = ImageOps.exif_transpose(img)
             except Exception:  # noqa: BLE001
@@ -35,18 +64,3 @@ def open_image(raw: bytes) -> Any:
             return ImageReader(buffer)
     except Exception:  # noqa: BLE001
         return None
-
-
-def sniff_format(raw: bytes) -> str:
-    """按魔数判断图片格式，用于给上传文件起合适的后缀。"""
-    if raw[:3] == b"\xff\xd8\xff":
-        return "jpg"
-    if raw[:8] == b"\x89PNG\r\n\x1a\n":
-        return "png"
-    if raw[:6] in (b"GIF87a", b"GIF89a"):
-        return "gif"
-    if raw[:2] == b"BM":
-        return "bmp"
-    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
-        return "webp"
-    return "png"

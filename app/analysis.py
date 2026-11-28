@@ -99,7 +99,7 @@ def tokenize(text: str) -> list[str]:
             continue
         for i in range(len(run) - 1):
             bg = run[i : i + 2]
-            if bg[0] in BUILTIN_STOP_ZH and bg[1] in BUILTIN_STOP_ZH:
+            if bg in BUILTIN_STOP_ZH:
                 continue
             out.append(bg)
     return out
@@ -232,6 +232,7 @@ def keyword_coverage(resume_text: str, jd_text: str, limit: int = 26, precompute
         "coverage": round(hit_weight / total_weight * 100, 1),
         "hit_count": len(hit),
         "total_count": len(keywords),
+        "skill_total": len(skill_total),
         "skill_coverage": round(len(skill_hit) / len(skill_total) * 100, 1) if skill_total else 0.0,
         "hit": [{"term": k["term"], "matched_as": k["matched_as"], "weight": k["weight"]} for k in hit],
         "missing": [
@@ -587,8 +588,8 @@ def match_resume_to_jd(
         + similarity * 0.25
         + min(quant_score, 100) * 0.15
     )
-    # 硬门槛：核心技能缺失会显著拉低总分
-    if coverage["skill_coverage"] < 40:
+    # 硬门槛：仅在 JD 包含明确技能要求且核心技能覆盖不足时扣分，避免误伤非技术类岗位
+    if coverage.get("skill_total", 0) > 0 and coverage["skill_coverage"] < 40:
         score *= 0.88
 
     return {

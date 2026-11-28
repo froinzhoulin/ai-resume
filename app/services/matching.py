@@ -9,11 +9,26 @@ from __future__ import annotations
 import time
 from collections.abc import Iterable
 from typing import Any
+from urllib.parse import urlsplit
 
 from .. import db
 from ..analysis import extract_keywords, match_resume_to_jd
 from ..schemas import normalize_profile
 from ..utils import jdumps, jloads, norm_space, now_iso, slug_fingerprint
+
+
+def _safe_http_url(value: Any) -> str:
+    """仅保留 http(s) 链接，防止 javascript:/data: 协议写入岗位表并在前端 href 触发 XSS。"""
+    cleaned = norm_space(str(value or ""))
+    if not cleaned:
+        return ""
+    try:
+        parts = urlsplit(cleaned)
+    except ValueError:
+        return ""
+    if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+        return ""
+    return cleaned
 
 
 class JobAdapter:
@@ -28,15 +43,16 @@ class JobAdapter:
     def normalize(self, raw: dict[str, Any]) -> dict[str, Any]:
         company = norm_space(str(raw.get("company") or ""))
         title = norm_space(str(raw.get("title") or raw.get("role") or ""))
+        city = norm_space(str(raw.get("city") or raw.get("location") or ""))
         return {
             "company": company,
             "title": title,
-            "city": norm_space(str(raw.get("city") or raw.get("location") or "")),
+            "city": city,
             "salary": norm_space(str(raw.get("salary") or "")),
             "source": self.name,
-            "url": norm_space(str(raw.get("url") or "")),
+            "url": _safe_http_url(raw.get("url")),
             "raw_text": norm_space(str(raw.get("raw_text") or raw.get("description") or raw.get("jd") or "")),
-            "fingerprint": slug_fingerprint(company, title, norm_space(str(raw.get("city") or ""))),
+            "fingerprint": slug_fingerprint(company, title, city),
         }
 
 
@@ -50,7 +66,19 @@ class JsonAdapter(JobAdapter):
     label = "JSON / 批量导入"
 
 
-ADAPTERS: dict[str, JobAdapter] = {a.name: a for a in (ManualAdapter(), JsonAdapter())}
+class BookmarkletAdapter(JobAdapter):
+    name = "bookmarklet"
+    label = "浏览器书签一键抓取"
+
+
+class ExtensionAdapter(JobAdapter):
+    name = "extension"
+    label = "浏览器扩展助手 (MV3)"
+
+
+ADAPTERS: dict[str, JobAdapter] = {
+    a.name: a for a in (ManualAdapter(), JsonAdapter(), BookmarkletAdapter(), ExtensionAdapter())
+}
 ADAPTER_INFO = [{"name": a.name, "label": a.label} for a in ADAPTERS.values()]
 
 
@@ -100,15 +128,13 @@ def upsert_job(raw: dict[str, Any], adapter: str = "manual") -> dict[str, Any]:
             ts,
         ),
     )
-    job_id = int(existing["id"]) if existing else int(cur.lastrowid)
-    if not existing and not db.query_one("SELECT id FROM job_descriptions WHERE id = ?", (job_id,)):
-        # 极端竞态：SELECT 时未命中、写入时却撞了唯一键（别的线程已插入），
-        # 此时 lastrowid 不可靠，按指纹补查一次
-        row = db.query_one("SELECT id FROM job_descriptions WHERE fingerprint = ?", (norm["fingerprint"],))
-        if row:
-            job_id = int(row["id"])
+    row = db.query_one("SELECT id FROM job_descriptions WHERE fingerprint = ?", (norm["fingerprint"],))
+    job_id = int(row["id"]) if row else int(cur.lastrowid)
     job = get_job(job_id)
     job["deduped"] = existing is not None
+    title_fts = " · ".join(x for x in (job["company"], job["title"]) if x) or f"岗位 #{job_id}"
+    body_fts = " ".join(x for x in (job["company"], job["title"], job["city"], job["salary"], job["raw_text"]) if x)
+    db.fts_upsert("job", job_id, title_fts, body_fts)
     return job
 
 
@@ -151,7 +177,9 @@ def list_jobs(limit: int = 100, offset: int = 0, query: str = "") -> list[dict[s
 
 
 def delete_job(job_id: int) -> None:
-    db.execute("DELETE FROM job_descriptions WHERE id = ?", (job_id,))
+    with db.tx():
+        db.fts_delete("job", job_id)
+        db.execute("DELETE FROM job_descriptions WHERE id = ?", (job_id,))
 
 
 def match_job(job_id: int, profile: dict[str, Any] | None = None, resume_id: int | None = None) -> dict[str, Any]:
@@ -193,30 +221,48 @@ def rank_jobs_for_resume(
 
     semantic_session = SemanticSession()
     ranked: list[dict[str, Any]] = []
+    job_by_id: dict[int, dict[str, Any]] = {}
     started = time.perf_counter()
     report_every = max(1, len(jobs) // 50)
+    used_embedding_before_failure = False
+
+    def _pack_rank_item(job: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "job_id": job["id"],
+            "company": job["company"],
+            "title": job["title"],
+            "city": job["city"],
+            "salary": job["salary"],
+            "url": job["url"],
+            "source": job["source"],
+            "score": result["score"],
+            "verdict": result["verdict"],
+            "breakdown": result["breakdown"],
+            "semantic_details": result["semantic_details"],
+            "missing_top": [k["term"] for k in (result["coverage"]["missing"] or [])[:5]],
+            "advice": result["advice"][:2],
+        }
+
     for index, job in enumerate(jobs):
+        job_by_id[job["id"]] = job
         text = job["raw_text"] or jd_text
         result = match_resume_to_jd(resume_text_probe, text, semantic_session=semantic_session)
+        if result["semantic_details"].get("semantic_mode") == "embedding":
+            used_embedding_before_failure = True
         if progress and ((index + 1) % report_every == 0 or index + 1 == len(jobs)):
             progress((index + 1) / max(len(jobs), 1) * 100, f"已分析 {index + 1}/{len(jobs)} 个岗位")
-        ranked.append(
-            {
-                "job_id": job["id"],
-                "company": job["company"],
-                "title": job["title"],
-                "city": job["city"],
-                "salary": job["salary"],
-                "url": job["url"],
-                "source": job["source"],
-                "score": result["score"],
-                "verdict": result["verdict"],
-                "breakdown": result["breakdown"],
-                "semantic_details": result["semantic_details"],
-                "missing_top": [k["term"] for k in (result["coverage"]["missing"] or [])[:5]],
-                "advice": result["advice"][:2],
-            }
-        )
+        ranked.append(_pack_rank_item(job, result))
+
+    # 若中途远端 Embedding 失败并回退到 TF-IDF，把此前按 Embedding 打分的条目
+    # 用同一 TF-IDF 标尺重算一次（纯本地、零网络开销），保证整批排序口径一致。
+    if semantic_session.remote_failed and used_embedding_before_failure:
+        for i, item in enumerate(ranked):
+            if item["semantic_details"].get("semantic_mode") == "embedding":
+                job = job_by_id[item["job_id"]]
+                text = job["raw_text"] or jd_text
+                rescored = match_resume_to_jd(resume_text_probe, text, semantic_session=semantic_session)
+                ranked[i] = _pack_rank_item(job, rescored)
+
     ranked.sort(key=lambda x: -x["score"])
     ranked = [r for r in ranked if r["score"] >= min_score]
     return {

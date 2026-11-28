@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import urllib.error
 import urllib.parse
@@ -18,7 +19,7 @@ try:
 except Exception:  # noqa: BLE001
     pass
 
-BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8765"
+BASE = (sys.argv[1] if len(sys.argv) > 1 else (os.environ.get("AI_RESUME_BASE") or "http://127.0.0.1:8765")).rstrip("/")
 PASS: list[str] = []
 FAIL: list[str] = []
 
@@ -72,40 +73,11 @@ def as_dict(res: object) -> dict:
     return res if isinstance(res, dict) else {}
 
 
-def _strip_css_comments(css: str) -> str:
-    """去掉 /* ... */ 注释——注释里的示例选择器会干扰规则解析。"""
-    import re as _re
-
-    return _re.sub(r"/\*.*?\*/", "", css or "", flags=_re.DOTALL)
-
-
-def _css_rules(css: str, prop: str = "display") -> dict[str, str]:
-    """解析 CSS，返回 {选择器: 该属性值}，用于断言规则是否按预期生效。
-
-    只关心单条声明（不处理嵌套媒体查询），足够覆盖导航这类结构断言。
-    """
-    import re as _re
-
-    rules: dict[str, str] = {}
-    for match in _re.finditer(r"([^{}]+)\{([^{}]*)\}", _strip_css_comments(css)):
-        selector = " ".join(match.group(1).split())
-        if not selector or selector.startswith("@"):
-            continue
-        for decl in match.group(2).split(";"):
-            if ":" not in decl:
-                continue
-            key, _, value = decl.partition(":")
-            if key.strip() == prop:
-                rules[selector] = value.strip()
-    return rules
-
-
 def main() -> int:
-    section("页面路由")
+    section("页面路由与兼容跳转")
     status, health, _ = request("/api/health")
     check("GET /api/health", status == 200 and health.get("ok"), json.dumps(health.get("data", {}).get("fonts", {}), ensure_ascii=False))
 
-    # / 已切到 Vue 版（307 跳到 /app/），旧版首页在 /legacy
     status_root, root_body, _ = request("/")
     root_body = root_body if isinstance(root_body, str) else ""
     check(
@@ -113,25 +85,22 @@ def main() -> int:
         status_root in (301, 302, 307, 308) or 'id="app"' in root_body,
         f"HTTP {status_root}",
     )
-    status, home, _ = request("/legacy")
-    home = home if isinstance(home, str) else ""
-    check("GET /legacy 旧版首页可用", status == 200 and len(home) > 500, f"{len(home)} bytes")
 
     pages = [
-        ("/resumes", "简历库"),
-        ("/resumes/new", "新建简历"),
-        ("/import", "导入"),
-        ("/analyze", "诊断"),
-        ("/board", "看板"),
-        ("/jobs", "岗位"),
-        ("/search?q=" + urllib.parse.quote("分库分表"), "检索"),
-        ("/settings", "设置"),
+        ("/app/", "Vue 工作台首页"),
+        ("/resumes", "简历库兼容跳转"),
+        ("/resumes/new", "新建简历兼容跳转"),
+        ("/import", "导入兼容跳转"),
+        ("/analyze", "诊断兼容跳转"),
+        ("/board", "看板兼容跳转"),
+        ("/jobs", "岗位兼容跳转"),
+        ("/search?q=" + urllib.parse.quote("分库分表"), "检索兼容跳转"),
+        ("/settings", "设置兼容跳转"),
     ]
     for path, label in pages:
         status, html, _ = request(path, raw=False)
-        ok = status == 200 and isinstance(html, str) and "<html" in html
-        missing = "模板变量未渲染" if (ok and "{{" in html) else ""
-        check(f"GET {path} ({label})", ok and not missing, missing or f"{len(html) if isinstance(html, str) else 0} 字节")
+        ok = status == 200 and isinstance(html, str) and '<div id="app">' in html
+        check(f"GET {path} ({label})", ok, f"HTTP {status}")
 
     section("简历 API")
     status, res, _ = request("/api/resumes")
@@ -140,7 +109,7 @@ def main() -> int:
     check("示例数据已注入", resume_id is not None, f"resume #{resume_id}")
 
     status, detail, _ = request(f"/resumes/{resume_id}")
-    check(f"GET /resumes/{resume_id} 编辑器渲染", status == 200 and "editor.js" in detail)
+    check(f"GET /resumes/{resume_id} 跳转 SPA", status == 200 and isinstance(detail, str) and '<div id="app">' in detail)
 
     status, created, _ = request(
         "/api/resumes",
@@ -217,13 +186,11 @@ def main() -> int:
     status, tl, _ = request(f"/api/applications/{app_id}/timeline")
     check("GET /api/applications/{id}/timeline", status == 200 and tl.get("ok", True), f"{len(tl.get('data', {}).get('events', []))} 条事件")
 
-    # 详情页依赖 status_labels 全局变量，这里做回归防护
     status, detail_html, _ = request(f"/applications/{app_id}")
-    check("GET /applications/{id} 详情页渲染", status == 200 and isinstance(detail_html, str) and "时间线" in detail_html,
-          f"{len(detail_html) if isinstance(detail_html, str) else 0} 字节")
+    check("GET /applications/{id} 跳转 SPA", status == 200 and isinstance(detail_html, str) and '<div id="app">' in detail_html)
 
     status, editor_html, _ = request(f"/resumes/{new_id}?version={vid}")
-    check("GET /resumes/{id}?version= 指定版本渲染", status == 200 and isinstance(editor_html, str) and "editor.js" in editor_html)
+    check("GET /resumes/{id}?version= 保留查询参数跳转 SPA", status == 200 and isinstance(editor_html, str) and '<div id="app">' in editor_html)
 
     status, board, _ = request("/api/applications/board")
     check("GET /api/applications/board", status == 200 and board.get("ok"), f"{len(board.get('data', {}).get('columns', []))} 列")
@@ -231,9 +198,6 @@ def main() -> int:
     status, srch, _ = request("/api/search?q=" + urllib.parse.quote("分库分表"))
     check("GET /api/search（中文词组）", status == 200 and srch.get("data", {}).get("total", 0) > 0,
           f"引擎 {srch.get('data', {}).get('engine')} / {srch.get('data', {}).get('total')} 条")
-
-    status, page, _ = request("/search?q=" + urllib.parse.quote("分库分表"))
-    check("检索页渲染命中结果", status == 200 and "<mark>" in page)
 
     section("岗位 API")
     status, job, _ = request("/api/jobs", "POST", {"company": "HTTP 校验公司", "title": "后端工程师", "city": "杭州", "raw_text": jd})
@@ -280,20 +244,12 @@ def main() -> int:
     xss_id = xss_res.get("data", {}).get("id")
     check("POST /api/resumes（XSS 载荷入库）", status == 200 and bool(xss_id))
 
-    status, page_res, _ = request(f"/search?q={xss_marker}", raw=True)
-    if isinstance(page_res, bytes):
-        page_html = page_res.decode("utf-8", "replace")
-    else:
-        page_html = str(page_res)
-    check("/search 页面不输出可执行 script 标签", xss_payload not in page_html,
-          "未转义即存在存储型 XSS")
-    check("/search 页面输出转义实体", "&lt;script&gt;" in page_html)
-    check("/search 高亮 <mark> 仍生效", "<mark>" in page_html)
-
     status, img_page, _ = request("/api/search?q=" + xss_marker)
     img_page = as_dict(img_page)
     snippet = ((img_page.get("data") or {}).get("items") or [{}])[0].get("snippet", "")
-    check("API 摘要不含未转义标签", "<script>" not in snippet, f"得到 {snippet[:50]!r}")
+    check("API 摘要不含未转义 script 标签", xss_payload not in snippet and "<script>" not in snippet, f"得到 {snippet[:50]!r}")
+    check("API 摘要输出转义实体", "&lt;script&gt;" in snippet)
+    check("API 摘要高亮 <mark> 仍生效", "<mark>" in snippet)
 
     if xss_id:
         request(f"/api/resumes/{xss_id}", "DELETE")
@@ -333,69 +289,6 @@ def main() -> int:
           f"已实现 {len(adapters.get('data', {}).get('adapters', []))} 个 / 待做 {len(adapters.get('data', {}).get('pending', []))} 个")
     status, _, _ = request("/api/versions/999999")
     check("不存在版本返回 404（不误匹配其它路由）", status == 404)
-
-    section("界面：可展开导航列与设计令牌")
-    import re as _re
-
-    # / 已跳到 Vue 版，旧版页面的检查从 /legacy 取
-    status, home, _ = request("/legacy")
-    home = home if isinstance(home, str) else ""
-    groups = len(_re.findall(r'class="nav-group"', home))
-    children = sum(
-        len(_re.findall(r"<a href=", seg))
-        for seg in _re.findall(r'<div class="nav-children">(.*?)</div>\s*</div>', home, _re.DOTALL)
-    )
-    check("侧边栏为可展开列（6 组 / 9 子项）", groups == 6 and children == 9, f"{groups} 组 / {children} 子项")
-    check("组标题是按钮且带 aria-expanded", home.count("nav-group-toggle") == 6 and 'aria-expanded="true"' in home)
-    check("有整栏收起按钮", 'id="navCollapse"' in home)
-    check("有窄屏抽屉按钮与遮罩", 'id="navToggle"' in home and 'id="scrim"' in home)
-    check("有跳转到主内容的 skip-link", 'class="skip-link"' in home and 'id="main-content"' in home)
-    check("模板无未渲染残留", "{{" not in home and "{%" not in home)
-
-    # 每个页面都必须正好高亮一个导航项，且该高亮项真的存在于侧边栏
-    highlight_issues = []
-    for path, _label in pages:
-        _s, body, _ = request(path)
-        if not isinstance(body, str):
-            continue
-        active = _re.findall(r'<a href="([^"]+)" class="active"', body)
-        if len(active) != 1:
-            highlight_issues.append(f"{path} 高亮 {len(active)} 项")
-    check("每个页面恰好高亮一个导航项", not highlight_issues, "；".join(highlight_issues) or "全部正常")
-
-    status, css, _ = request("/static/app.css")
-    css = css if isinstance(css, str) else ""
-    check("CSS 提供设计令牌", "--c-brand:" in css and "--sp-4:" in css and "--fs-md:" in css)
-    check("CSS 有键盘焦点样式", ":focus-visible" in css)
-    check("CSS 支持收起为图标列", ".layout.nav-collapsed" in css)
-    check("CSS 窄屏侧边栏改为抽屉（不再 display:none）",
-          "@media (max-width: 1080px)" in css and "translateX(-102%)" in css)
-    check("CSS 尊重减少动效偏好", "prefers-reduced-motion" in css)
-
-    status, js, _ = request("/static/app.js")
-    js = js if isinstance(js, str) else ""
-    check("JS 实现分组展开与状态记忆", "bindGroups" in js and "resume_nav_groups" in js)
-    check("JS 实现整栏收起与状态记忆", "setCollapsed" in js and "resume_nav_collapsed" in js)
-    check("JS 自动展开当前页所在分组", "autoOpenActive" in js)
-
-    # 回归防护：曾因「同优先级选择器重复定义、后者覆盖前者」导致折叠动画永远停在 0fr
-    css_rules = _css_rules(css)
-    check("折叠态用 display 切换（不依赖同优先级覆盖）",
-          css_rules.get(".nav-children") == "none",
-          f".nav-children display={css_rules.get('.nav-children')}")
-    check("展开态用更高优先级选择器",
-          css_rules.get('.nav-group[data-open="1"] > .nav-children') == "block")
-    check("已移除会覆盖展开态的 grid-template-rows 折叠",
-          "grid-template-rows" not in _strip_css_comments(css))
-    check("收起态会强制展开子项（图标列里折叠无意义）",
-          css_rules.get(".layout.nav-collapsed .nav-children") == "block")
-
-    # 回归防护：折叠时 display:none，天然不会产生「可聚焦但看不见」的链接
-    check("折叠态子项不可聚焦（display:none）", css_rules.get(".nav-children") == "none")
-    # 子项没有可见文字，必须有可访问名称与悬停提示
-    child_links = _re.findall(r'<a href="[^"]+"[^>]*aria-label="[^"]+"[^>]*title="[^"]+"[^>]*>', home)
-    check("折叠为图标列时子项可辨认（aria-label + title）", len(child_links) == 9, f"{len(child_links)} 个")
-    check("收起态子项有首字标记", home.count("nav-abbr") == 9, f"{home.count('nav-abbr')} 个")
 
     section("任务队列 / WebSocket / 设置 / 备份")
     status, tasks, _ = request("/api/tasks")

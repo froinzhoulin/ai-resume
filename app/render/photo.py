@@ -62,10 +62,14 @@ def _is_public_host(host: str) -> bool:
             ip = ipaddress.ip_address(addr.split("%")[0])  # 去掉 IPv6 scope id
         except ValueError:
             return False
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
         if ip.version == 4 and ip in _FAKE_IP_NET:
             continue
+        # not ip.is_global 会同时拦截 RFC 6598 运营商级 NAT（如阿里云元数据 100.100.100.200）及所有保留/内网段
         if (
-            ip.is_private
+            not ip.is_global
+            or ip.is_private
             or ip.is_loopback
             or ip.is_link_local
             or ip.is_reserved
@@ -121,10 +125,9 @@ def _read_limited(path: Path) -> bytes:
 
 
 def _read_local(value: str) -> bytes | None:
-    """本地路径白名单：resolve 后必须仍在 DATA_DIR 内，防 `..` 与任意绝对路径穿越。
+    """本地路径白名单：resolve 后必须落在 UPLOAD_DIR 或 EXPORT_DIR 内，防穿越读取数据库/配置。
 
-    支持 /files/xxx.png 与 data/uploads/xxx.png 两种项目内写法（都落在 DATA_DIR 下）。
-    BASE_DIR/ 与任意绝对路径不再放行——数据目录之外没有合法的照片来源。
+    支持 /files/xxx.png 与 uploads/xxx.png 写法，拒绝 DATA_DIR 下其他敏感文件（如 app.db、config.json）。
     """
     from .. import config
 
@@ -132,13 +135,15 @@ def _read_local(value: str) -> bytes | None:
     candidates = [
         config.DATA_DIR / cleaned,
         config.DATA_DIR / cleaned.replace("files/", "uploads/", 1),
+        config.UPLOAD_DIR / cleaned,
     ]
-    root = config.DATA_DIR.resolve()
+    allowed_roots = (config.UPLOAD_DIR.resolve(), config.EXPORT_DIR.resolve())
     for base_child in candidates:
         try:
             path = base_child.resolve()
-            path.relative_to(root)
-        except (OSError, ValueError):
+        except OSError:
+            continue
+        if not any(_is_within(path, root) for root in allowed_roots):
             continue
         try:
             if path.is_file():
@@ -146,6 +151,14 @@ def _read_local(value: str) -> bytes | None:
         except OSError:
             continue
     return None
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
 
 
 def load_bytes(value: str) -> bytes:
@@ -179,17 +192,21 @@ def load_bytes(value: str) -> bytes:
 
 
 def image_dimensions(raw: bytes) -> tuple[float, float]:
-    """读取图片原始像素尺寸，失败返回 (0, 0)。
+    """读取图片摆正（EXIF 转置）后的原始像素尺寸，失败返回 (0, 0)。
 
     ReportLab 的 ImageReader 只在需要时才解析数据，创建后立刻读 width/height
-    并不可靠（可能返回 None），这里优先用 PIL，退化再试 ImageReader。
+    并不可靠（可能返回 None），这里优先用 PIL（含 EXIF 方向校正），退化再试 ImageReader。
     """
     if not raw:
         return 0.0, 0.0
     try:
-        from PIL import Image  # type: ignore
+        from PIL import Image, ImageOps  # type: ignore
 
         with Image.open(io.BytesIO(raw)) as img:
+            try:
+                img = ImageOps.exif_transpose(img)
+            except Exception:  # noqa: BLE001
+                pass
             return float(img.width), float(img.height)
     except Exception:  # noqa: BLE001
         pass
@@ -197,7 +214,8 @@ def image_dimensions(raw: bytes) -> tuple[float, float]:
         from reportlab.lib.utils import ImageReader
 
         reader = ImageReader(io.BytesIO(raw))
-        return float(reader.getSize())
+        width, height = reader.getSize()
+        return float(width), float(height)
     except Exception:  # noqa: BLE001
         return 0.0, 0.0
 
@@ -234,20 +252,23 @@ def make_flowable(value: str, max_w: float, max_h: float, *, cache: dict | None 
             raw = load_bytes(key)
             if not raw:
                 return None
+            # 统一完成 EXIF 方向摆正与 WebP -> PNG 转换，避免 ReportLab 倒图或报错
+            raw = image_utils.normalize_image_bytes(raw)
             cache[key] = raw
 
         width, height = image_dimensions(raw)
+        source: object = io.BytesIO(raw)
         if width <= 0 or height <= 0:
-            # 尺寸都读不出来，说明这个格式 ReportLab/PIL 都不认，直接跳过
             reader = image_utils.open_image(raw)
             if reader is None:
                 return None
             width, height = reader.getSize()
+            source = reader
         if width <= 0 or height <= 0:
             return None
 
         draw_w, draw_h = scaled_size(width, height, max_w, max_h)
-        flow = Image(io.BytesIO(raw), width=draw_w, height=draw_h)
+        flow = Image(source, width=draw_w, height=draw_h)
         flow.hAlign = "RIGHT"
         return flow
     except Exception:  # noqa: BLE001 - 照片是可选装饰，任何问题都不应影响导出

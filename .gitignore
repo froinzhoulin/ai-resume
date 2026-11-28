@@ -1,18 +1,71 @@
-# 忽略本地产物
-.venv/
-.work/
-.tmp/
-data/
+# =============================================================================
+# AI 求职工作台 · Git 忽略规则
+# 严禁将本地简历库（data/）、API 密钥（.env*）与构建缓存提交至版本库
+# =============================================================================
+
+# ---- 1. 本地隐私数据、数据库与密钥 ----
+/data/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.part
+ai-resume-backup-*.zip
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# ---- 2. Python 虚拟环境、字节码与打包产物 ----
+/.venv/
+/venv/
+/env/
 __pycache__/
-*.pyc
-*.pyo
+*.py[cod]
+*$py.class
+/build/
+/dist/
+*.egg-info/
+*.whl
+
+# ---- 3. 测试、静态检查与临时工作目录 ----
+/.work/
+/.tmp/
+/tests/.tmp/
 .pytest_cache/
 .pytest_cache_v2/
-# pytest 在某些 Windows 沙箱下无法复用 .pytest_cache 时会在根目录建临时目录
 pytest-cache-files-*/
 .ruff_cache/
+.mypy_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# ---- 4. 前端依赖与构建产物 ----
+node_modules/
+/frontend/dist/
+/frontend/dist-ssr/
+/frontend/dist-check*/
+.vite/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ---- 5. 编辑器、IDE 与本地智能体配置 ----
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.claude/*.local.*
+.agent/
+
+# ---- 6. 操作系统元数据 ----
 .DS_Store
 Thumbs.db
-frontend/node_modules/
-frontend/dist/
-frontend/dist-check*/
+Desktop.ini
+ehthumbs.db

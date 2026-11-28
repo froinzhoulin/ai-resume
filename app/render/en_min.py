@@ -37,7 +37,7 @@ def render(profile: dict[str, Any], styles, lang: str = "en", photo_cache: dict 
             for item in exp.get("bullets") or []:
                 flow.append(bullet_flow(item, styles, marker="–"))
             if exp.get("tags"):
-                flow.append(Paragraph(("技术栈：" if zh else "") + ", ".join(exp["tags"]), styles.tag))
+                flow.append(Paragraph(("技术栈：" if zh else "") + esc(", ".join(exp["tags"])), styles.tag))
 
     if profile["projects"]:
         flow += section_heading("项目经历" if zh else "Projects", styles)
@@ -51,7 +51,7 @@ def render(profile: dict[str, Any], styles, lang: str = "en", photo_cache: dict 
             for item in proj.get("bullets") or []:
                 flow.append(bullet_flow(item, styles, marker="–"))
             if proj.get("tags"):
-                flow.append(Paragraph(("技术栈：" if zh else "") + ", ".join(proj["tags"]), styles.tag))
+                flow.append(Paragraph(("技术栈：" if zh else "") + esc(", ".join(proj["tags"])), styles.tag))
 
     if profile["education"]:
         flow += section_heading("教育背景" if zh else "Education", styles)

@@ -1,0 +1,45 @@
+# =============================================================================
+# AI 求职工作台 · Git 行尾与文件属性规范
+# 统一跨平台源码换行符（LF），防止 Windows CRLF 产生无意义 Diff 与二进制损坏
+# =============================================================================
+
+# 默认自动检测文本并统一以 LF 入库
+* text=auto eol=lf
+
+# 源码、配置与文档显式固定 LF
+*.py     text eol=lf
+*.vue    text eol=lf
+*.js     text eol=lf
+*.mjs    text eol=lf
+*.cjs    text eol=lf
+*.css    text eol=lf
+*.html   text eol=lf
+*.json   text eol=lf
+*.toml   text eol=lf
+*.txt    text eol=lf
+*.md     text eol=lf
+*.sh     text eol=lf
+
+# Windows 脚本保持 CRLF，避免 cmd / PowerShell 解析异常
+*.bat    text eol=crlf
+*.cmd    text eol=crlf
+*.ps1    text eol=crlf
+
+# 二进制文档、图像、字体与压缩包禁止行尾转换与文本 Diff
+*.pdf    binary
+*.docx   binary
+*.png    binary
+*.jpg    binary
+*.jpeg   binary
+*.webp   binary
+*.gif    binary
+*.ico    binary
+*.zip    binary
+*.gz     binary
+*.db     binary
+*.sqlite binary
+*.ttf    binary
+*.ttc    binary
+*.otf    binary
+*.woff   binary
+*.woff2  binary

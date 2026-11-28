@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
+from app.main import create_app
 from app.routers import api as api_router
 from app.schemas import empty_profile
 from app.services import exporting
@@ -97,3 +99,35 @@ def test_api_auto_fit_endpoint():
     assert data["fitted"] is True
     assert data["target_pages"] == 1
     assert "custom_style" in data
+
+
+def test_http_auto_fit_route_not_shadowed():
+    """回归：POST /api/export/auto-fit 不得被 /api/export/{kind} 路由遮蔽。"""
+    app = create_app()
+    body = json.dumps({"profile": _medium_profile(), "target_pages": 1}).encode("utf-8")
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/api/export/auto-fit",
+        "raw_path": b"/api/export/auto-fit",
+        "query_string": b"",
+        "headers": [
+            (b"host", b"127.0.0.1:8765"),
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode("ascii")),
+        ],
+    }
+    sent = []
+
+    async def receive():
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(msg):
+        sent.append(msg)
+
+    asyncio.run(app(scope, receive, send))
+    assert sent[0]["status"] == 200
+    payload = json.loads(b"".join(m.get("body", b"") for m in sent[1:]).decode("utf-8"))
+    assert payload["ok"] is True
+    assert payload["data"]["fitted"] is True
+    assert payload["data"]["actual_pages"] <= 1

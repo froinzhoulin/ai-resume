@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import urllib.error
@@ -21,7 +22,7 @@ try:
 except (AttributeError, OSError):
     pass
 
-BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8767"
+BASE = (sys.argv[1] if len(sys.argv) > 1 else (os.environ.get("AI_RESUME_BASE") or "http://127.0.0.1:8765")).rstrip("/")
 
 PASS: list[str] = []
 FAIL: list[str] = []
@@ -107,13 +108,12 @@ def main() -> int:
                 ok = False
         check(f"GET {path}", ok, detail)
 
-    section("旧版界面并存（回退路径）")
-    # / 已切到 Vue 版（307 → /app/），旧版首页移到 /legacy
+    section("旧路由兼容重定向")
     st, body = fetch("/")
     check("GET / 跳转到 Vue 版", st in (301, 302, 307, 308) or 'id="app"' in body, f"HTTP {st}")
     for path in ("/legacy", "/resumes", "/analyze", "/board", "/settings"):
         st, body = fetch(path)
-        check(f"GET {path} 仍可用", st == 200 and len(body) > 500, f"HTTP {st} / {len(body)} bytes")
+        check(f"GET {path} 重定向到 Vue 版", st == 200 and 'id="app"' in body, f"HTTP {st}")
 
     section("Element Plus 组件库产物校验")
     # 从构建产物里取 JS/CSS（直接读 dist，不依赖浏览器）

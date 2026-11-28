@@ -15,7 +15,7 @@ import pytest
 from app import llm as llm_mod
 from app.routers import api as api_router
 from app.schemas import empty_profile
-from app.services import ai_chat
+from app.services import ai_chat, repository
 
 
 def _profile():
@@ -139,3 +139,94 @@ def test_api_chat_stream_endpoint(monkeypatch):
     assert "event: chunk" in body
     assert "event: done" in body
     assert "架构师岗位" in body
+
+
+def test_ai_chat_stream_with_tools_and_persistence(monkeypatch):
+    """回归：绑定简历时工具调用不因缺少 tool_label 崩溃，带 ok 字段且写入历史，且不重复调 LLM。"""
+    resume = repository.create_resume("流式工具测试简历", _profile())
+    s = ai_chat.create_session(
+        resume_id=resume["id"],
+        jd_text="招聘平台工程师",
+        job_title="平台工程师",
+        profile=_profile(),
+    )
+    sid = s["id"]
+    monkeypatch.setattr(llm_mod, "is_configured", lambda: True)
+
+    tool_calls_count = 0
+
+    def _fake_chat_with_tools(convo, **kwargs):
+        nonlocal tool_calls_count
+        tool_calls_count += 1
+        if tool_calls_count == 1:
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "name": "update_bullet",
+                        "arguments": {
+                            "path": "experiences.0.bullets.0",
+                            "text": "构建 Kubernetes 集群调度系统，资源利用率提升 35%",
+                        },
+                    }
+                ],
+            }
+        return {"content": "已经为你补上了 35% 的资源利用率量化结果。", "tool_calls": []}
+
+    stream_calls = 0
+
+    def _unexpected_stream(*args, **kwargs):
+        nonlocal stream_calls
+        stream_calls += 1
+        yield "should-not-be-called"
+
+    monkeypatch.setattr(llm_mod, "chat_with_tools", _fake_chat_with_tools)
+    monkeypatch.setattr(llm_mod, "stream_chat", _unexpected_stream)
+
+    events = list(ai_chat.stream_chat(sid, "帮我把第一条要点加上量化指标"))
+    tool_events = [e for e in events if e["event"] == "tool"]
+    assert len(tool_events) == 1
+    assert tool_events[0]["tool"]["ok"] is True
+    assert tool_events[0]["tool"]["label"] == "改写要点"
+    assert stream_calls == 0
+
+    done_evt = next(e for e in events if e["event"] == "done")
+    assert "35%" in done_evt["reply"]
+    assert done_evt["snapshot_version_id"] is not None
+
+    reloaded = ai_chat.get_session(sid)
+    assert any(m["role"] == "tool" for m in reloaded["messages"])
+    updated_resume = repository.get_resume(resume["id"])
+    assert "35%" in updated_resume["profile"]["experiences"][0]["bullets"][0]
+
+
+def test_ai_chat_stream_error_emitted_once_and_rolls_back(monkeypatch):
+    """回归：流式读取中途报错转为 LLMError、只输出一条 error SSE 且回滚用户消息。"""
+    s = ai_chat.create_session(jd_text="JD", job_title="工程师", profile=_profile())
+    sid = s["id"]
+    monkeypatch.setattr(llm_mod, "is_configured", lambda: True)
+
+    def _failing_stream(convo, **kwargs):
+        raise llm_mod.LLMError("模拟流式中断")
+        yield ""  # pragma: no cover
+
+    monkeypatch.setattr(llm_mod, "stream_chat", _failing_stream)
+
+    resp = asyncio.run(
+        api_router.ai_session_chat_stream(
+            sid,
+            api_router.AiChatMessageRequest(content="你好"),
+        )
+    )
+
+    async def _read_stream():
+        chunks = []
+        async for chunk in resp.body_iterator:
+            chunks.append(chunk)
+        return "".join(chunks)
+
+    body = asyncio.run(_read_stream())
+    assert body.count("event: error") == 1
+    assert "模拟流式中断" in body
+    assert ai_chat.get_session(sid)["messages"] == []

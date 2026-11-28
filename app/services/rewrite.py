@@ -36,14 +36,22 @@ CLICHE_REPLACEMENTS = {
 
 
 def _context_for(path: str, profile: dict[str, Any]) -> dict[str, str]:
-    parts = path.split(".")
+    parts = (path or "").split(".")
     if len(parts) < 3:
         return {}
-    section, idx = parts[0], int(parts[1])
+    section = parts[0]
+    if section not in ("experiences", "projects"):
+        return {}
+    try:
+        idx = int(parts[1])
+    except ValueError:
+        return {}
     items = profile.get(section) or []
-    if idx >= len(items):
+    if not isinstance(items, list) or idx < 0 or idx >= len(items):
         return {}
     entry = items[idx]
+    if not isinstance(entry, dict):
+        return {}
     return {
         "company": entry.get("company") or "",
         "role": entry.get("title") or entry.get("role") or "",
@@ -226,17 +234,28 @@ def _llm_rewrite(prof: dict[str, Any], targets: list[dict[str, Any]], jd_text: s
         path = str(item.get("path") or "")
         original = by_path.get(path, {}).get("text") or str(item.get("original") or "")
         sig = _bullet_signals(original)
+        raw_reason = item.get("reason")
+        if isinstance(raw_reason, list):
+            reasons = [str(r) for r in raw_reason if str(r).strip()]
+        elif isinstance(raw_reason, str) and raw_reason.strip():
+            reasons = [raw_reason.strip()]
+        else:
+            reasons = []
+        raw_followups = item.get("hr_followups")
+        followups = [str(q) for q in raw_followups if str(q).strip()] if isinstance(raw_followups, list) else []
+        raw_keywords = item.get("keywords_embedded")
+        embedded = [str(k) for k in raw_keywords if str(k).strip()] if isinstance(raw_keywords, list) else []
         out.append(
             {
                 "path": path,
                 "context": _context_for(path, prof),
                 "original": original,
                 "improved": norm_space(str(item.get("improved") or original)),
-                "reason": item.get("reason") if isinstance(item.get("reason"), list) else [str(item.get("reason") or "")],
+                "reason": reasons or [""],
                 "hints": [],
                 "quantified": sig["quantified"],
-                "hr_followups": [str(q) for q in (item.get("hr_followups") or []) if str(q).strip()],
-                "keywords_embedded": [str(k) for k in (item.get("keywords_embedded") or [])],
+                "hr_followups": followups,
+                "keywords_embedded": embedded,
                 "source": "llm",
                 "confidence": 0.8,
             }
@@ -415,12 +434,14 @@ def rewrite_summary(profile: dict[str, Any], jd_text: str = "", *, use_llm: bool
                 max_tokens=800,
             )
             if isinstance(data, dict) and str(data.get("improved") or "").strip():
+                raw_reason = data.get("reason")
+                raw_followups = data.get("hr_followups")
                 return {
                     "source": "llm",
                     "original": text,
                     "improved": norm_space(str(data["improved"])),
-                    "reason": [str(r) for r in (data.get("reason") or [])],
-                    "hr_followups": [str(r) for r in (data.get("hr_followups") or [])],
+                    "reason": [str(r) for r in raw_reason] if isinstance(raw_reason, list) else ([str(raw_reason)] if raw_reason else []),
+                    "hr_followups": [str(r) for r in raw_followups] if isinstance(raw_followups, list) else [],
                     "hints": [],
                 }
         except Exception as exc:  # noqa: BLE001

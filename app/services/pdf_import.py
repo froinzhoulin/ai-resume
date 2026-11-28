@@ -12,19 +12,24 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .. import config
-from ..schemas import empty_profile, normalize_profile
+from .. import config, llm
+from ..schemas import empty_profile, normalize_profile, profile_to_text
 from ..utils import dedupe, norm_space, split_sentences
+
+SUPPORTED_IMPORT_SUFFIXES = (".pdf", ".docx", ".md", ".markdown", ".txt", ".json")
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 PHONE_RE = re.compile(r"(?:\+?86[-\s]?)?1[3-9]\d{9}(?!\d)")
 URL_RE = re.compile(r"(?:https?://|www\.)[^\s，。；)】]+|(?:github|gitee|linkedin)\.com/[^\s，。；)】]+", re.IGNORECASE)
+_YM_PART = (
+    r"(?:19|20)\d{2}(?:\s*(?:[./年]\s*(?:0?[1-9]|1[0-2])(?![0-9])|-\s*(?:0?[1-9]|1[0-2])(?![0-9]))\s*月?|\s*年)?"
+)
 DATE_RANGE_RE = re.compile(
-    r"((?:19|20)\d{2}\s*[./年\-]\s*(?:0?[1-9]|1[0-2])?\s*月?)\s*(?:-|—|–|~|至|到|to)\s*"
-    r"(((?:19|20)\d{2}\s*[./年\-]\s*(?:0?[1-9]|1[0-2])?\s*月?)|至今|现在|present|now)",
+    rf"({_YM_PART})\s*(?:-|—|–|~|至|到|to)\s*"
+    rf"(({_YM_PART})|至今|现在|present|now)",
     re.IGNORECASE,
 )
-SINGLE_DATE_RE = re.compile(r"(?:19|20)\d{2}\s*[./年\-]\s*(?:0?[1-9]|1[0-2])?\s*月?")
+SINGLE_DATE_RE = re.compile(r"(?:19|20)\d{2}(?:\s*[./年\-]\s*(?:0?[1-9]|1[0-2])(?![0-9])\s*月?|\s*年)")
 SALARY_RE = re.compile(r"\d+\s*[-~至]\s*\d+\s*[kK万]|面议|\d+\s*[kK]\s*[-~]\s*\d+\s*[kK]")
 
 SECTION_ALIASES: dict[str, list[str]] = {
@@ -121,8 +126,7 @@ def _ocr_pages(doc) -> tuple[str, bool]:
     from PIL import Image  # type: ignore
 
     cfg = config.load_config().get("ocr", {})
-    if cfg.get("tesseract_cmd"):
-        pytesseract.pytesseract.tesseract_cmd = cfg["tesseract_cmd"]
+    pytesseract.pytesseract.tesseract_cmd = (cfg.get("tesseract_cmd") or "").strip() or "tesseract"
     lang = cfg.get("lang") or "chi_sim+eng"
     chunks: list[str] = []
     for index, page in enumerate(doc):
@@ -131,7 +135,133 @@ def _ocr_pages(doc) -> tuple[str, bool]:
         pix = page.get_pixmap(dpi=200)
         image = Image.open(io.BytesIO(pix.tobytes("png")))
         chunks.append(pytesseract.image_to_string(image, lang=lang))
-    return "\n".join(chunks), True
+    combined = "\n".join(chunks)
+    return combined, bool(norm_space(combined))
+
+
+def _clean_markdown_text(raw: str) -> str:
+    """清理 Markdown 标题井号、加粗星号与链接语法，使章节识别与要点提取更准确。"""
+    lines_out: list[str] = []
+    for raw_ln in (raw or "").splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            lines_out.append("")
+            continue
+        # 水平分割线跳过
+        if re.fullmatch(r"[-*_]{3,}", ln):
+            continue
+        # 标题行 `# 工作经历` -> `工作经历`
+        ln = re.sub(r"^#{1,6}\s+", "", ln)
+        # `[GitHub](https://github.com/xx)` -> `GitHub https://github.com/xx`
+        ln = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r"\1 \2", ln)
+        # `**加粗**` / `__加粗__` -> `加粗`
+        ln = re.sub(r"\*\*([^*]+)\*\*", r"\1", ln)
+        ln = re.sub(r"__([^_]+)__", r"\1", ln)
+        lines_out.append(ln)
+    return "\n".join(lines_out)
+
+
+def extract_docx(path: str | Path) -> dict[str, Any]:
+    """从 Word (.docx) 文档提取段落与表格文本。"""
+    from docx import Document
+
+    doc = Document(str(path))
+    chunks: list[str] = []
+    for p in doc.paragraphs:
+        t = (p.text or "").strip()
+        if t:
+            chunks.append(t)
+    for tbl in doc.tables:
+        for row in tbl.rows:
+            row_cells: list[str] = []
+            for cell in row.cells:
+                ct = norm_space(cell.text or "")
+                if ct and (not row_cells or row_cells[-1] != ct):
+                    row_cells.append(ct)
+            if row_cells:
+                chunks.append(" | ".join(row_cells))
+    return {
+        "text": norm_space("\n".join(chunks)),
+        "features": {},
+        "page_count": 1,
+        "source": "docx",
+    }
+
+
+def extract_markdown_or_text(path: str | Path, *, source: str = "markdown") -> dict[str, Any]:
+    raw_bytes = Path(path).read_bytes()
+    decoded = ""
+    for enc in ("utf-8-sig", "utf-8", "gb18030"):
+        try:
+            decoded = raw_bytes.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if not decoded:
+        decoded = raw_bytes.decode("utf-8", "replace")
+    cleaned = _clean_markdown_text(decoded) if source == "markdown" else decoded
+    return {
+        "text": norm_space(cleaned),
+        "features": {},
+        "page_count": 1,
+        "source": source,
+    }
+
+
+def extract_json_resume(path: str | Path) -> dict[str, Any]:
+    import json
+
+    raw_text = Path(path).read_text(encoding="utf-8-sig")
+    data = json.loads(raw_text)
+    if not isinstance(data, dict):
+        raise TypeError("JSON 简历顶层必须是对象")
+    # 兼容包装结构 {"profile": {...}} 或全量导出中的首份简历 {"resumes": [{"profile": ...}]}
+    if isinstance(data.get("profile"), dict):
+        prof_in = data["profile"]
+    elif isinstance(data.get("resumes"), list) and data["resumes"] and isinstance(data["resumes"][0], dict):
+        first = data["resumes"][0]
+        prof_in = first.get("profile") if isinstance(first.get("profile"), dict) else first
+    else:
+        prof_in = dict(data)
+        # 兼容 JSON Resume 国际标准 work -> experiences
+        if "work" in prof_in and "experiences" not in prof_in and isinstance(prof_in["work"], list):
+            prof_in["experiences"] = [
+                {
+                    "company": w.get("name") or w.get("company") or "",
+                    "title": w.get("position") or w.get("title") or "",
+                    "start": w.get("startDate") or w.get("start") or "",
+                    "end": w.get("endDate") or w.get("end") or "",
+                    "summary": w.get("summary") or "",
+                    "bullets": w.get("highlights") or w.get("bullets") or [],
+                }
+                for w in prof_in["work"]
+                if isinstance(w, dict)
+            ]
+    prof = normalize_profile(prof_in)
+    return {
+        "text": profile_to_text(prof),
+        "direct_profile": prof,
+        "features": {},
+        "page_count": 1,
+        "source": "json",
+    }
+
+
+def extract_document(path: str | Path) -> dict[str, Any]:
+    """按后缀统一分派提取 PDF / DOCX / Markdown / TXT / JSON 简历。"""
+    p = Path(path)
+    ext = p.suffix.lower()
+    if ext == ".pdf":
+        return extract_pdf(p)
+    if ext == ".docx":
+        return extract_docx(p)
+    if ext in (".md", ".markdown"):
+        return extract_markdown_or_text(p, source="markdown")
+    if ext == ".txt":
+        return extract_markdown_or_text(p, source="text")
+    if ext == ".json":
+        return extract_json_resume(p)
+    raise ValueError(f"暂不支持的文件格式：{ext or '未知'}（支持 {', '.join(SUPPORTED_IMPORT_SUFFIXES)}）")
 
 
 # ------------------------------------------------------------------ 1.6 解析
@@ -139,7 +269,7 @@ def _ocr_pages(doc) -> tuple[str, bool]:
 
 def parse_resume_text(text: str) -> dict[str, Any]:
     """把简历文本切分为结构化 profile，并给出置信度与未知片段。"""
-    text = norm_space(text or "")
+    text = norm_space(_clean_markdown_text(text or ""))
     lines = [ln.strip() for ln in text.split("\n")]
     lines = [ln for ln in lines if ln]
     profile = empty_profile()
@@ -339,8 +469,7 @@ def _parse_entry_run(order: list[int], kind: str, cleaned: list[str]) -> dict[st
                 # 时间与标题同行
                 _assign_titles(entry, rest, kind)
             continue
-        if _is_header_line(line):
-            _assign_titles(entry, line, kind)
+        if _is_header_line(line) and _assign_titles(entry, line, kind):
             continue
         bullets += [p for p in _split_bullet_line(line) if p]
 
@@ -459,9 +588,17 @@ def _parse_skills(lines: list[str]) -> list[dict[str, Any]]:
     return [g for g in groups if g["items"]]
 
 
+_SINGLE_CHAR_SKILLS = {"c", "r"}
+
+
 def _split_skill_items(text: str) -> list[str]:
     parts = re.split(r"[、,，/|；;·]+|\s{2,}", text or "")
-    return dedupe([p.strip(" 。.") for p in parts if 1 < len(p.strip()) <= 30])
+    out: list[str] = []
+    for p in parts:
+        item = p.strip(" 。.")
+        if (1 < len(item) <= 30) or item.lower() in _SINGLE_CHAR_SKILLS:
+            out.append(item)
+    return dedupe(out)
 
 
 def _flatten_items(lines: list[str]) -> list[str]:
@@ -490,3 +627,78 @@ def _confidence(profile: dict[str, Any], recognized: int, total_lines: int, has_
     if total_lines < 12:
         score -= 15
     return round(max(5.0, min(score, 96.0)), 1)
+
+
+LLM_PARSE_SYSTEM = (
+    "你是高精度简历结构化提取引擎。请把输入的原始简历文本还原为指定 JSON 结构。\n"
+    "铁律：\n"
+    "1. 只提取文本中真实存在的姓名、联系方式、经历、时间、项目要点与技能，严禁凭空编造或扩写。\n"
+    "2. 输出 JSON 键名固定为：basics({name,headline,email,phone,city,links:[{label,url}],extra:[]}), "
+    "summary, experiences([{company,title,location,period,summary,bullets:[],tags:[]}]), "
+    "projects([{company,role,period,link,summary,bullets:[],tags:[]}]), "
+    "education([{company,title,degree,period,gpa,courses:[]}]), "
+    "skills([{group,items:[]}]), certificates([]), awards([]), languages([{name,level}]).\n"
+    "3. 仅返回合法 JSON 对象。"
+)
+
+
+def parse_resume_smart(
+    text: str,
+    *,
+    use_llm: bool = False,
+    direct_profile: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """支持直接 JSON 归一化、可选 LLM 智能结构化纠偏与启发式解析自动兜底。"""
+    if isinstance(direct_profile, dict):
+        prof = normalize_profile(direct_profile)
+        return {
+            "profile": prof,
+            "confidence": 99.0,
+            "warnings": [],
+            "unmatched": [],
+            "parser": "json",
+        }
+
+    heuristic = parse_resume_text(text)
+    heuristic["parser"] = "heuristic"
+    if not use_llm or not (text or "").strip():
+        return heuristic
+
+    if not llm.is_configured():
+        heuristic["warnings"] = dedupe(
+            ["已勾选 AI 解析但尚未配置大模型，已自动回退为本地启发式解析。", *heuristic["warnings"]]
+        )
+        return heuristic
+
+    try:
+        raw_obj = llm.chat_json(
+            [
+                {"role": "system", "content": LLM_PARSE_SYSTEM},
+                {"role": "user", "content": f"请提取以下简历文本为结构化 JSON：\n\n{(text or '')[:9000]}"},
+            ],
+            scene="parse_resume",
+            max_tokens=2600,
+            timeout=100,
+        )
+        if isinstance(raw_obj, dict):
+            llm_prof = normalize_profile(raw_obj)
+            # 用正则提取结果兜底补齐可能漏掉的邮箱/手机号
+            h_basics = heuristic["profile"]["basics"]
+            for k in ("email", "phone", "name", "city"):
+                if not llm_prof["basics"].get(k) and h_basics.get(k):
+                    llm_prof["basics"][k] = h_basics[k]
+            has_content = any(
+                llm_prof.get(k) for k in ("experiences", "projects", "education", "skills", "summary")
+            ) or bool(llm_prof["basics"].get("name"))
+            if has_content:
+                return {
+                    "profile": llm_prof,
+                    "confidence": max(float(heuristic["confidence"]), 90.0),
+                    "warnings": ["已由 AI 智能提取并结构化，仍建议保存前核对关键时间与数字。"],
+                    "unmatched": [],
+                    "parser": "llm",
+                }
+        heuristic["warnings"] = dedupe(["AI 结构化返回为空，已自动回退为本地启发式解析。", *heuristic["warnings"]])
+    except Exception as exc:  # noqa: BLE001
+        heuristic["warnings"] = dedupe([f"AI 解析失败，已回退本地启发式解析：{exc}", *heuristic["warnings"]])
+    return heuristic

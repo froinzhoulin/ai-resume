@@ -1,16 +1,30 @@
-"""数据仓储层：简历 / 版本 / 投递 / 时间线 / 全文检索 / 备份（模块 3 + 5.4）。"""
+"""数据仓储核心层：简历 / 版本 / 投递 / 时间线 CRUD，并统一聚合检索、对比与备份子模块。"""
 from __future__ import annotations
 
-import re
 import sqlite3
-import zipfile
-from html import escape
-from pathlib import Path
 from typing import Any
 
 from .. import config, db
 from ..schemas import normalize_profile, profile_stats, profile_to_text
-from ..utils import dedupe, jdumps, jloads, norm_space, now_iso, now_stamp, safe_filename, sha1
+from ..utils import jdumps, jloads, norm_space, now_iso, sha1
+from .backup_service import (
+    MAX_RESTORE_BYTES,
+    REQUIRED_DB_TABLES,
+    backup,
+    backup_list,
+    cleanup_exports,
+    export_all,
+    restore_backup,
+)
+from .search_service import (
+    _snippet,
+    reindex_application,
+    reindex_job,
+    reindex_resume,
+    reindex_version,
+    search,
+)
+from .version_diff import DIFF_SECTIONS, diff_profiles
 
 # ------------------------------------------------------------------ 简历
 
@@ -100,8 +114,6 @@ def create_resume(
 ) -> dict[str, Any]:
     prof = normalize_profile(profile or {})
     ts = now_iso()
-    # 建简历 → 建默认版本 → 重建索引 → 写日志，同生共死：
-    # 中途失败会留下"有简历但没有版本"的半成品。
     with db.tx():
         resume_id = db.insert(
             "resumes",
@@ -141,8 +153,6 @@ def update_resume(resume_id: int, patch: dict[str, Any]) -> dict[str, Any]:
         prof = normalize_profile(patch["profile"])
         data["profile"] = jdumps(prof)
         data["owner_name"] = prof["basics"].get("name") or current["owner_name"]
-    # 更新主表 → 读回 → 重建索引，必须同生共死：
-    # 中途失败会留下"数据改了但索引还是旧文本"的漂移（搜索命中旧内容）。
     with db.tx():
         db.update("resumes", resume_id, data)
         item = get_resume(resume_id)
@@ -151,7 +161,6 @@ def update_resume(resume_id: int, patch: dict[str, Any]) -> dict[str, Any]:
 
 
 def delete_resume(resume_id: int) -> None:
-    # 索引清理 → 级联删除 → 日志，同生共死：只删库不删索引会留下幽灵检索结果
     with db.tx():
         db.fts_delete("resume", resume_id)
         for row in db.query("SELECT id FROM versions WHERE resume_id = ?", (resume_id,)):
@@ -175,8 +184,7 @@ def _version_row(row: sqlite3.Row, *, with_profile: bool = True) -> dict[str, An
         "is_default": bool(row["is_default"]),
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
-        "source_hash": row["source_hash"] if "source_hash" in row.keys() else "",  # noqa: SIM118 -- sqlite3.Row 直接 in 查的是值
-        # custom 模板的外观参数随版本落库，导出时原样复现（空串 → None）
+        "source_hash": row["source_hash"] if "source_hash" in row.keys() else "",  # noqa: SIM118
         "custom_style": jloads(row["custom_style"], None) if "custom_style" in row.keys() and row["custom_style"] else None,  # noqa: SIM118
     }
     if with_profile:
@@ -245,15 +253,10 @@ def create_version(
         "custom_style": jdumps(custom_style) if custom_style else "",
         "updated_at": ts,
     }
-    # 取消默认 → 写入版本 → 补默认 → 重建索引，这几步必须同生共死：
-    # 中途失败会留下"所有版本都不是默认"的空默认状态。
     with db.tx():
         if is_default:
             db.execute("UPDATE versions SET is_default = 0 WHERE resume_id = ?", (resume_id,))
         if existing:
-            # 同名不覆盖：生成「名字 (2)」这样的新版本，保留历史可回退。
-            # 直接 UPDATE 会把上一次的内容静默冲掉，用户以为只是"再存一次"，
-            # 实际已经把旧版本永久丢了（无法回退）。
             base_name = payload["name"]
             n = 2
             while db.query_one(
@@ -295,8 +298,6 @@ def update_version(version_id: int, patch: dict[str, Any]) -> dict[str, Any]:
         prof = normalize_profile(patch["profile"])
         data["profile"] = jdumps(prof)
         data["source_hash"] = sha1(profile_to_text(prof))
-    # 设默认的两步写（清旧默认 + 写新默认）必须同生共死：
-    # 中途失败会留下"两个默认"或"没有默认"。
     with db.tx():
         if patch.get("is_default"):
             row = db.query_one("SELECT resume_id FROM versions WHERE id = ?", (version_id,))
@@ -310,7 +311,6 @@ def update_version(version_id: int, patch: dict[str, Any]) -> dict[str, Any]:
 
 
 def delete_version(version_id: int) -> None:
-    # 索引清理 → 删行，必须同生共死：只删索引没删行会留下"搜不到的版本"
     with db.tx():
         db.fts_delete("version", version_id)
         db.execute("DELETE FROM versions WHERE id = ?", (version_id,))
@@ -386,7 +386,7 @@ def _application_row(
         "jd_id": row["jd_id"],
         "match_score": row["match_score"],
         "match_detail": jloads(row["match_detail"], {}),
-        "jd_snapshot": row["jd_snapshot"] if "jd_snapshot" in row.keys() else "",  # noqa: SIM118 -- sqlite3.Row 直接 in 查的是值
+        "jd_snapshot": row["jd_snapshot"] if "jd_snapshot" in row.keys() else "",  # noqa: SIM118
         "contact": row["contact"],
         "note": row["note"],
         "applied_at": row["applied_at"],
@@ -420,10 +420,7 @@ def list_applications(
 
 
 def board() -> dict[str, Any]:
-    """3.3 看板视图：按状态分组。
-
-    注意：列内记录放在 `records` 而不是 `items`，避免与 dict.items 冲突（Jinja 里 col.items 会取到方法）。
-    """
+    """3.3 看板视图：按状态分组。"""
     from ..lexicon import STATUS_LABELS, STATUS_ORDER
 
     items = list_applications(limit=500)
@@ -471,7 +468,6 @@ def create_application(data: dict[str, Any]) -> dict[str, Any]:
     if status not in STATUS_ORDER:
         status = "todo"
     ts = now_iso()
-    # JD 快照优先级：显式传入 > 岗位库原文（岗位被删/改写后仍可复盘）
     jd_snapshot = norm_space(str(data.get("jd_snapshot") or ""))
     if not jd_snapshot and data.get("jd_id"):
         jd_snapshot = get_job_snapshot(int(data["jd_id"]))
@@ -500,7 +496,6 @@ def create_application(data: dict[str, Any]) -> dict[str, Any]:
     }
     if not payload["company"] and not payload["role"]:
         raise ValueError("公司与岗位至少填写一个")
-    # 插入 → 读回 → 写日志，同生共死：只插记录不写日志会让时间线缺第一条
     with db.tx():
         app_id = db.insert("applications", payload)
         item = get_application(app_id)
@@ -512,6 +507,7 @@ def create_application(data: dict[str, Any]) -> dict[str, Any]:
             to_status=item["status"],
             message=f"新建投递：{item['company']} · {item['role']}",
         )
+        reindex_application(app_id)
     return item
 
 
@@ -537,8 +533,6 @@ def update_application(app_id: int, patch: dict[str, Any]) -> dict[str, Any]:
         data["status"] = patch["status"] if patch["status"] in STATUS_ORDER else current["status"]
         if data["status"] != "todo" and not current["applied_at"]:
             data["applied_at"] = now_iso()[:10]
-    # 更新投递 → 读回 → 记状态变更日志，必须同生共死：
-    # 否则可能出现"卡片状态变了但时间线没有记录"的断档。
     with db.tx():
         db.update("applications", app_id, data)
         item = get_application(app_id)
@@ -552,11 +546,14 @@ def update_application(app_id: int, patch: dict[str, Any]) -> dict[str, Any]:
                 to_status=item["status"],
                 message=f"状态：{STATUS_LABELS.get(current['status'], current['status'])} → {STATUS_LABELS.get(item['status'], item['status'])}",
             )
+        reindex_application(app_id)
     return item
 
 
 def delete_application(app_id: int) -> None:
-    db.execute("DELETE FROM applications WHERE id = ?", (app_id,))
+    with db.tx():
+        db.fts_delete("application", app_id)
+        db.execute("DELETE FROM applications WHERE id = ?", (app_id,))
 
 
 # ------------------------------------------------------------------ 时间线（3.4）
@@ -573,20 +570,24 @@ def log_event(
     to_status: str | None = None,
     payload: dict[str, Any] | None = None,
 ) -> int:
-    return db.insert(
-        "timeline_events",
-        {
-            "application_id": application_id,
-            "resume_id": resume_id,
-            "version_id": version_id,
-            "kind": kind,
-            "from_status": from_status,
-            "to_status": to_status,
-            "message": message,
-            "payload": jdumps(payload or {}),
-            "created_at": now_iso(),
-        },
-    )
+    with db.tx():
+        event_id = db.insert(
+            "timeline_events",
+            {
+                "application_id": application_id,
+                "resume_id": resume_id,
+                "version_id": version_id,
+                "kind": kind,
+                "from_status": from_status,
+                "to_status": to_status,
+                "message": message,
+                "payload": jdumps(payload or {}),
+                "created_at": now_iso(),
+            },
+        )
+        if application_id and db.query_one("SELECT id FROM applications WHERE id = ?", (application_id,)):
+            reindex_application(int(application_id))
+    return event_id
 
 
 def timeline(
@@ -611,287 +612,43 @@ def timeline(
     return out
 
 
-# ------------------------------------------------------------------ 3.5 全文检索
-
-
-def reindex_resume(resume_id: int) -> None:
-    resume = get_resume(resume_id)
-    db.fts_upsert("resume", resume_id, resume["title"], profile_to_text(resume["profile"]))
-
-
-def reindex_version(version_id: int) -> None:
-    version = get_version(version_id)
-    title = f"{version['name']}"
-    db.fts_upsert("version", version_id, title, profile_to_text(version["profile"]))
-
-
-def search(query: str, *, limit: int = 40, entity: str = "") -> dict[str, Any]:
-    """3.5 全文检索。
-
-    FTS5 使用 trigram 分词器：中文/英文都按 3 字符子串建索引，因此
-    「分库分表」这类词组可以直接命中。trigram 要求查询串 >= 3 字符，
-    更短的查询（如「缓存」）自动退回 LIKE。
-    """
-    q = norm_space(query)
-    if not q:
-        return {"query": q, "total": 0, "items": [], "engine": "fts5" if db.has_fts() else "like"}
-    engine = "fts5" if db.has_fts() else "like"
-    items: list[dict[str, Any]] = []
-    rows: list[Any] = []
-    highlights: list[str] = [q]
-
-    if engine == "fts5" and len(q) >= 3:
-        base_sql = (
-            "SELECT entity, ref_id, title, body, bm25(search_index) AS rank"
-            " FROM search_index WHERE search_index MATCH ?"
-        )
-        # 依次尝试：整串短语（最精确）→ 逐词 AND → 逐词 OR（BM25 会把命中多的排前）
-        variants = [f'"{q}"']
-        from ..analysis import tokenize
-
-        tokens = dedupe([t for t in tokenize(q) if len(t) >= 2])[:10]
-        if tokens:
-            variants.append(" AND ".join(f'"{t}"' for t in tokens))
-            variants.append(" OR ".join(f'"{t}"' for t in tokens))
-        for expr in variants:
-            params: list[Any] = [expr]
-            sql = base_sql
-            if entity:
-                sql += " AND entity = ?"
-                params.append(entity)
-            sql += " ORDER BY rank LIMIT ?"
-            params.append(limit)
-            try:
-                rows = db.query(sql, params)
-            except sqlite3.OperationalError:
-                engine = "like"
-                rows = []
-            if rows:
-                if expr == variants[0]:
-                    highlights = [q]
-                else:
-                    highlights = tokens or [q]
-                break
-    elif engine == "fts5":
-        engine = "like"  # 查询串太短，trigram 无法匹配
-
-    for row in rows:
-        items.append(
-            {
-                "entity": row["entity"],
-                "ref_id": row["ref_id"],
-                "title": row["title"],
-                "snippet": _snippet(row["body"] or "", highlights),
-                "rank": round(float(row["rank"] or 0), 3),
-            }
-        )
-
-    if not items:
-        # LIKE 兜底：短查询、或 FTS 未命中（如仅出现在标题里）
-        like = f"%{db.esc_like(q)}%"
-        if engine == "fts5":
-            engine = "fts5+like"
-        for row in db.query(
-            "SELECT id, title, profile FROM resumes WHERE title LIKE ? ESCAPE '\\' OR profile LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT ?",
-            (like, like, limit),
-        ):
-            items.append(
-                {
-                    "entity": "resume",
-                    "ref_id": row["id"],
-                    "title": row["title"],
-                    "snippet": _snippet(_profile_text(row["profile"]), [q]),
-                    "rank": 0.0,
-                }
-            )
-
-    for item in items:
-        if item["entity"] == "resume":
-            row = db.query_one("SELECT id, title, updated_at FROM resumes WHERE id = ?", (item["ref_id"],))
-            if row:
-                item["link"] = f"/resumes/{row['id']}"
-                item["subtitle"] = row["updated_at"]
-        else:
-            row = db.query_one(
-                "SELECT v.id, v.name, v.resume_id, r.title AS resume_title FROM versions v"
-                " LEFT JOIN resumes r ON r.id = v.resume_id WHERE v.id = ?",
-                (item["ref_id"],),
-            )
-            if row:
-                item["link"] = f"/resumes/{row['resume_id']}?version={row['id']}"
-                item["subtitle"] = f"版本 · {row['resume_title'] or ''}"
-    return {"query": q, "total": len(items), "items": items, "records": items, "engine": engine}
-
-
-def _profile_text(profile_json: Any) -> str:
-    return profile_to_text(normalize_profile(jloads(profile_json, {})))
-
-
-def _snippet(body: str, highlights: list[str], width: int = 100) -> str:
-    """自定义摘要：定位首个命中串并高亮，避免依赖 FTS5 snippet 函数。
-
-    安全约定：本函数返回的是**可安全直接插入 HTML 的字符串**（模板侧用 `|safe` 渲染）。
-    因此正文原文与高亮 token 都必须先做 HTML 转义，再插入 `<mark>` 标签——
-    顺序不能颠倒，否则简历正文里的 `<script>` / `<img onerror>` 会被原样输出，
-    形成存储型 XSS（简历正文完全由用户控制）。
-    """
-    text = norm_space(body).replace("\n", " ")
-    if not text:
-        return ""
-    low = text.lower()
-    pos, matched = -1, ""
-    for token in highlights:
-        if not token:
-            continue
-        pos = low.find(token.lower())
-        if pos >= 0:
-            matched = token
-            break
-    if pos < 0:
-        plain = text[:width] + "…" if len(text) > width else text
-        return escape(plain)
-    start = max(0, pos - width // 3)
-    # 先整体转义，再在转义后的文本上做高亮替换
-    chunk = escape(text[start : start + width])
-    for token in sorted({*highlights, matched}, key=len, reverse=True):
-        if token and len(token) >= 2:
-            # token 同样需要转义后再匹配，保证与 chunk 的转义结果一致
-            chunk = re.sub(
-                re.escape(escape(token)), lambda m: f"<mark>{m.group(0)}</mark>", chunk, flags=re.IGNORECASE
-            )
-    return ("…" if start > 0 else "") + chunk + ("…" if start + width < len(text) else "")
-
-
-# ------------------------------------------------------------------ 5.4 备份
-
-
-def backup() -> dict[str, Any]:
-    ts = now_stamp()
-    name = safe_filename(f"ai-resume-backup-{ts}.zip")
-    target = config.BACKUP_DIR / name
-    # 先用 sqlite 在线备份 API 产出一致性快照，再进 ZIP。直接 zip 活跃的 WAL 库时，
-    # checkpoint 与读文件之间若发生并发写（如每次 LLM 调用都会 INSERT 一行审计），
-    # 会产出主库与 WAL 不一致的撕裂备份——备份恰好在最需要它的时候不可用。
-    tmp_db = target.with_suffix(".tmp.db")
-    try:
-        dst = sqlite3.connect(tmp_db)
-        try:
-            db.get_conn().backup(dst)
-        finally:
-            dst.close()
-        with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as zf:
-            zf.write(tmp_db, "app.db")
-            if config.CONFIG_PATH.exists():
-                # 安全：备份包会被用户下载/网盘同步/发给别人，绝不能带明文 API Key。
-                # 剔除 api_key 并留标记，恢复后重新填一次即可。
-                import json as _json
-
-                try:
-                    cfg = config.load_config()
-
-                    def remove_secrets(value: Any) -> None:
-                        """备份不包含任何配置分区里的密钥，新增分区也自动生效。"""
-                        if isinstance(value, dict):
-                            for key in list(value):
-                                if key.endswith("api_key"):
-                                    value[key] = ""
-                                else:
-                                    remove_secrets(value[key])
-                        elif isinstance(value, list):
-                            for item in value:
-                                remove_secrets(item)
-
-                    remove_secrets(cfg)
-                    cfg["api_keys_omitted"] = "备份出于安全考虑剔除了 API Key，恢复后请重新填写"
-                    zf.writestr("config.json", _json.dumps(cfg, ensure_ascii=False, indent=2))
-                except Exception:  # noqa: BLE001 - 读配置失败时宁可不带配置，也不带明文 key
-                    pass
-            meta = {
-                "created_at": now_iso(),
-                "version": 1,
-                "counts": {
-                    "resumes": db.query_one("SELECT COUNT(*) c FROM resumes")["c"],
-                    "versions": db.query_one("SELECT COUNT(*) c FROM versions")["c"],
-                    "applications": db.query_one("SELECT COUNT(*) c FROM applications")["c"],
-                    "jobs": db.query_one("SELECT COUNT(*) c FROM job_descriptions")["c"],
-                },
-            }
-            import json
-
-            zf.writestr("meta.json", json.dumps(meta, ensure_ascii=False, indent=2))
-    finally:
-        tmp_db.unlink(missing_ok=True)
-    return {"filename": name, "path": str(target), "size": target.stat().st_size}
-
-
-def backup_list() -> list[dict[str, Any]]:
-    out = []
-    for path in sorted(config.BACKUP_DIR.glob("*.zip"), key=lambda p: p.stat().st_mtime, reverse=True):
-        out.append({"filename": path.name, "size": path.stat().st_size, "created_at": _mtime_iso(path)})
-    return out
-
-
-def _mtime_iso(path: Path) -> str:
-    import datetime
-
-    return datetime.datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%dT%H:%M:%S")
-
-
-def export_all() -> dict[str, Any]:
-    """导出全部业务数据为单个 JSON（便于迁移，不含二进制导出文件）。"""
-    import json
-
-    def every_page(fetch, *, batch_size: int = 500) -> list[dict[str, Any]]:
-        records: list[dict[str, Any]] = []
-        while True:
-            page = fetch(limit=batch_size, offset=len(records))
-            records.extend(page)
-            if len(page) < batch_size:
-                return records
-
-    with db.read_snapshot():
-        payload = {
-            "exported_at": now_iso(),
-            "resumes": every_page(lambda **page: list_resumes(include_archived=True, **page)),
-            "versions": [_version_row(row) for row in db.query("SELECT * FROM versions ORDER BY id")],
-            "jobs": [
-                {
-                    "id": r["id"],
-                    "company": r["company"],
-                    "title": r["title"],
-                    "city": r["city"],
-                    "salary": r["salary"],
-                    "url": r["url"],
-                    "raw_text": r["raw_text"],
-                    "source": r["source"],
-                }
-                for r in db.query("SELECT * FROM job_descriptions")
-            ],
-            "applications": every_page(list_applications),
-            "timeline": every_page(timeline),
-        }
-    name = f"ai-resume-data-{now_iso().replace(':', '').replace('-', '')}.json"
-    target = config.BACKUP_DIR / name
-    target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    return {"filename": name, "path": str(target), "size": target.stat().st_size}
-
-
-def cleanup_exports(keep: int = 200) -> int:
-    """只保留最近 keep 个正式导出，并顺带清理 .part 半成品残留。
-
-    注意：`.part` 是导出中途的临时文件（见 services/exporting），必须排除在
-    `keep` 配额之外——否则残留的 .part 会挤占配额，导致正式导出被提前删除。
-    这里与 exporting.list_exports 的过滤条件保持一致。
-    """
-    from .exporting import PART_SUFFIX
-
-    files = sorted(config.EXPORT_DIR.glob("*"), key=lambda p: p.stat().st_mtime, reverse=True)
-    files = [p for p in files if p.is_file() and not p.name.endswith(PART_SUFFIX)]
-    removed = 0
-    for path in files[keep:]:
-        try:
-            path.unlink()
-            removed += 1
-        except OSError:
-            pass
-    return removed
+__all__ = [
+    "DIFF_SECTIONS",
+    "MAX_RESTORE_BYTES",
+    "REQUIRED_DB_TABLES",
+    "_snippet",
+    "backup",
+    "backup_list",
+    "board",
+    "cleanup_exports",
+    "config",
+    "create_application",
+    "create_resume",
+    "create_version",
+    "db",
+    "delete_application",
+    "delete_resume",
+    "delete_version",
+    "diff_profiles",
+    "export_all",
+    "get_application",
+    "get_default_profile",
+    "get_job_snapshot",
+    "get_resume",
+    "get_version",
+    "latest_version",
+    "list_applications",
+    "list_resumes",
+    "list_versions",
+    "log_event",
+    "reindex_application",
+    "reindex_job",
+    "reindex_resume",
+    "reindex_version",
+    "restore_backup",
+    "search",
+    "timeline",
+    "update_application",
+    "update_resume",
+    "update_version",
+]

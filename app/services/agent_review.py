@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from .. import analysis, llm
@@ -184,11 +185,17 @@ def _call_llm(profile: dict[str, Any], meta: dict[str, Any], focus: str = "") ->
     out["source"] = "llm"
     out["resume"] = meta
     out.setdefault("warnings", [])
-    # 分数兜底：LLM 没给或者给了非法值时用规则分
+    # 分数兜底：LLM 没给、给 NaN/Inf 或超出 [0, 100] 时规范化或用规则分
     try:
-        out["score"] = int(round(float(out.get("score"))))  # noqa: RUF046
+        raw_score = float(out.get("score"))
+        if not math.isfinite(raw_score):
+            raise ValueError("non-finite score")
+        out["score"] = max(0, min(100, int(round(raw_score))))  # noqa: RUF046
     except (TypeError, ValueError):
         out["score"] = int(round(float((analysis.analyze_resume(profile).get("summary") or {}).get("score") or 0)))  # noqa: RUF046
+    for list_key in ("strengths", "issues", "suggestions"):
+        if not isinstance(out.get(list_key), list):
+            out[list_key] = []
     return out
 
 
@@ -221,7 +228,9 @@ def review(
         return result
     except llm.LLMError as exc:
         result = _rule_review(prof, meta)
-        result["warnings"].append(f"LLM 点评失败，已降级为规则点评：{exc}")
+        result["warnings"] = [f"LLM 点评失败，已降级为规则点评：{exc}"]
+        if focus.strip():
+            result["focus"] = focus.strip()[:300]
         return result
 
 

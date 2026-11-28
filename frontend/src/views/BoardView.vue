@@ -2,34 +2,26 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
-import { Edit, OfficeBuilding, Plus, Position, Refresh, Right, Search, View } from '@element-plus/icons-vue'
+import {
+  ArrowDown,
+  Calendar,
+  Edit,
+  Location,
+  OfficeBuilding,
+  Plus,
+  Position,
+  Refresh,
+  Right,
+  Search,
+  Suitcase,
+  View,
+} from '@element-plus/icons-vue'
 
 import { api } from '../api'
+import PageHeader from '../components/PageHeader.vue'
+import { STATUS_LABELS, STATUS_ORDER, STATUS_TAG } from '../constants'
 import { toast } from '../stores/tasks'
 import BoardAppForm from './parts/BoardAppForm.vue'
-
-/* 列顺序与中文标签：硬编码自后端 app/lexicon.py 的 STATUS_ORDER / STATUS_LABELS
- *（后端没有暴露这两个常量的端点；后端若调整需同步这里）。 */
-const STATUS_ORDER = ['todo', 'applied', 'read', 'interview', 'offer', 'rejected']
-const STATUS_LABELS = {
-  todo: '待投',
-  applied: '已投',
-  read: '已读',
-  interview: '面试',
-  offer: 'Offer',
-  rejected: '已拒',
-}
-
-/* 每个阶段的视觉身份：el-tag 的 type + 列头/卡片的语义色。
- * 颜色沿用 element-theme.css 里已对齐项目令牌的 EP 语义色，不新造色值。 */
-const STATUS_TAG = {
-  todo: 'info',
-  applied: 'primary',
-  read: 'primary',
-  interview: 'warning',
-  offer: 'success',
-  rejected: 'danger',
-}
 
 const route = useRoute()
 const router = useRouter()
@@ -40,8 +32,27 @@ const resumes = ref([])
 const q = ref('')
 const resumeFilter = ref('')
 const formTarget = ref(null) // null=关闭；{}=新建；{id,…}=编辑
-const drag = reactive({ id: 0, overStatus: '' })
+const drag = reactive({ id: 0, overStatus: '', overItemId: 0 })
 let suppressClick = false // 拖拽起手到 dragend 之间屏蔽卡片 click，防止拖拽结束误跳详情
+
+function sortRecordsInPlace() {
+  records.value.sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0) || (b.id || 0) - (a.id || 0))
+}
+
+function followupBadge(item) {
+  if (!item || item.status === 'rejected' || !item.next_action_at) return null
+  const raw = String(item.next_action_at).trim().slice(0, 10)
+  const dt = new Date(raw + 'T00:00:00')
+  if (Number.isNaN(dt.getTime())) return { label: raw, type: 'info' }
+  const now = new Date()
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+  const diffDays = Math.round((dt.getTime() - today.getTime()) / 86400000)
+  const shortDate = raw.slice(5)
+  if (diffDays < 0) return { label: `已逾期 ${shortDate}`, type: 'danger' }
+  if (diffDays === 0) return { label: `今日跟进`, type: 'warning' }
+  if (diffDays <= 2) return { label: `${diffDays}天后 ${shortDate}`, type: 'warning' }
+  return { label: shortDate, type: 'info' }
+}
 
 async function load() {
   loading.value = true
@@ -70,16 +81,17 @@ async function loadResumes() {
 onMounted(() => {
   load()
   loadResumes()
-  // 旧版从诊断页跳转过来时预填新建表单（window.__QUERY__ 的 SPA 等价物）
   const qq = route.query
-  if (qq.company || qq.role) {
+  const jdId = qq.jd_id || qq.jd
+  if (qq.company || qq.role || jdId) {
     formTarget.value = {
       company: String(qq.company || ''),
       role: String(qq.role || ''),
       resume_id: qq.resume_id ? String(qq.resume_id) : '',
-      jd_id: qq.jd_id ? String(qq.jd_id) : '',
-      note: qq.score ? '来自诊断页，匹配分 ' + qq.score : '',
+      jd_id: jdId ? String(jdId) : '',
+      note: qq.score ? '匹配分 ' + qq.score : '',
     }
+    router.replace({ path: '/board', query: {} })
   }
 })
 
@@ -169,6 +181,7 @@ function onDragStart(ev, item) {
 function onDragEnd() {
   drag.id = 0
   drag.overStatus = ''
+  drag.overItemId = 0
   suppressClick = false
 }
 
@@ -179,23 +192,96 @@ function onDragOver(ev, status) {
   drag.overStatus = status
 }
 
-async function onDrop(ev, status) {
+function onCardDragOver(ev, status, targetItem) {
+  if (!drag.id) return
   ev.preventDefault()
+  ev.stopPropagation()
+  if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move'
+  drag.overStatus = status
+  drag.overItemId = targetItem && targetItem.id !== drag.id ? targetItem.id : 0
+}
+
+function onDragLeave(ev, status) {
+  if (drag.overStatus !== status) return
+  const related = ev.relatedTarget
+  if (related && ev.currentTarget && ev.currentTarget.contains(related)) return
+  drag.overStatus = ''
+  drag.overItemId = 0
+}
+
+async function moveStatus(item, status, extraBody = {}) {
+  if (!item) return
+  const statusChanged = item.status !== status
+  if (!statusChanged && extraBody.sort_order === undefined) return
+  const prevStatus = item.status
+  const prevSort = item.sort_order
+  item.status = status
+  if (extraBody.sort_order !== undefined) item.sort_order = extraBody.sort_order
+  sortRecordsInPlace()
+
+  const body = { ...extraBody }
+  if (statusChanged) body.status = status
+  const res = await api('/api/applications/' + item.id, { method: 'PUT', body })
+  if (!res.ok) {
+    item.status = prevStatus
+    item.sort_order = prevSort
+    sortRecordsInPlace()
+    toast(res.error || '更新失败', 'err')
+    return
+  }
+  if (res.data && typeof res.data === 'object') Object.assign(item, res.data)
+  sortRecordsInPlace()
+  if (statusChanged) {
+    toast('已移动至「' + (STATUS_LABELS[status] || status) + '」', 'ok')
+  }
+}
+
+function computeInsertSortOrder(colRecords, draggedId, targetId) {
+  const peers = colRecords.filter((r) => r.id !== draggedId)
+  if (!peers.length) return 0
+  const idx = targetId ? peers.findIndex((r) => r.id === targetId) : -1
+  if (idx <= 0) {
+    return Number(peers[0].sort_order || 0) - 10
+  }
+  const prevOrder = Number(peers[idx - 1].sort_order || 0)
+  const nextOrder = Number(peers[idx].sort_order || 0)
+  if (prevOrder < nextOrder) return (prevOrder + nextOrder) / 2
+  return prevOrder + 0.5
+}
+
+async function onDropOnCard(ev, col, targetItem) {
+  ev.preventDefault()
+  ev.stopPropagation()
   const id = drag.id || Number(ev.dataTransfer && ev.dataTransfer.getData('text/plain'))
   drag.overStatus = ''
+  drag.overItemId = 0
   drag.id = 0
   suppressClick = false
   const item = records.value.find((r) => r.id === id)
-  if (!item || item.status === status) return
-  const prev = item.status
-  item.status = status // 乐观更新，失败回滚
-  const res = await api('/api/applications/' + item.id, { method: 'PUT', body: { status } })
-  if (!res.ok) {
-    item.status = prev
-    toast(res.error || '状态更新失败', 'err')
-    return
-  }
-  toast('状态已更新', 'ok')
+  if (!item || (targetItem && item.id === targetItem.id && item.status === col.status)) return
+  const nextOrder = computeInsertSortOrder(col.records || [], item.id, targetItem ? targetItem.id : 0)
+  await moveStatus(item, col.status, { sort_order: nextOrder })
+}
+
+async function onDrop(ev, status) {
+  ev.preventDefault()
+  const id = drag.id || Number(ev.dataTransfer && ev.dataTransfer.getData('text/plain'))
+  const targetId = drag.overItemId
+  drag.overStatus = ''
+  drag.overItemId = 0
+  drag.id = 0
+  suppressClick = false
+  const item = records.value.find((r) => r.id === id)
+  if (!item) return
+  if (item.status === status && !targetId) return
+  const col = columns.value.find((c) => c.status === status)
+  const peers = ((col && col.records) || []).filter((r) => r.id !== item.id)
+  const nextOrder = targetId
+    ? computeInsertSortOrder((col && col.records) || [], item.id, targetId)
+    : peers.length
+      ? Number(peers[peers.length - 1].sort_order || 0) + 10
+      : 0
+  await moveStatus(item, status, { sort_order: nextOrder })
 }
 
 async function onSaved() {
@@ -206,15 +292,16 @@ async function onSaved() {
 
 <template>
   <div class="spa-page board-page">
-    <div class="spa-page-head">
-      <div>
-        <div class="spa-page-title">投递看板</div>
-        <div class="small muted">拖动卡片到其它列即可更新状态</div>
-      </div>
-      <div class="row">
+    <PageHeader
+      title="投递看板"
+      subtitle="按阶段追踪求职进度，支持拖拽或点击卡片菜单快速流转状态"
+      :icon="Suitcase"
+    >
+      <template #actions>
+        <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
         <el-button type="primary" :icon="Plus" @click="openForm(null)">新建投递记录</el-button>
-      </div>
-    </div>
+      </template>
+    </PageHeader>
 
     <el-card shadow="never" class="board-toolbar">
       <div class="row toolbar-row">
@@ -229,18 +316,21 @@ async function onSaved() {
           <el-option label="全部简历" value="" />
           <el-option v-for="r in resumes" :key="r.id" :label="r.title" :value="String(r.id)" />
         </el-select>
-        <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
         <div class="board-stats">
-          <el-statistic title="进入面试比例" :value="stats.interviewRate" suffix="%" />
-          <el-statistic title="Offer" :value="stats.offerCount" />
+          <el-statistic title="进面比例" :value="stats.interviewRate" suffix="%" class="b-stat" />
+          <el-statistic title="Offer" :value="stats.offerCount" class="b-stat is-ok" />
         </div>
       </div>
     </el-card>
 
     <BoardAppForm v-if="formTarget" :app="formTarget" @close="formTarget = null" @saved="onSaved" />
 
+    <el-card v-if="loading && !records.length" shadow="never" class="board-empty">
+      <el-skeleton :rows="5" animated />
+    </el-card>
+
     <!-- 空态：库里一条记录都没有 -->
-    <el-card v-if="!records.length" shadow="never" class="board-empty">
+    <el-card v-else-if="!records.length" shadow="never" class="board-empty">
       <el-empty description="还没有投递记录">
         <el-button type="primary" :icon="Plus" @click="openForm(null)">新建第一条投递</el-button>
       </el-empty>
@@ -259,6 +349,7 @@ async function onSaved() {
         class="board-col"
         :class="['col-' + col.status, { 'is-over': drag.overStatus === col.status }]"
         @dragover="onDragOver($event, col.status)"
+        @dragleave="onDragLeave($event, col.status)"
         @drop="onDrop($event, col.status)"
       >
         <template #header>
@@ -282,9 +373,11 @@ async function onSaved() {
             :key="item.id"
             shadow="never"
             class="board-item"
-            :class="{ 'is-dragging': drag.id === item.id }"
+            :class="{ 'is-dragging': drag.id === item.id, 'is-drop-target': drag.overItemId === item.id }"
             draggable="true"
             @dragstart="onDragStart($event, item)"
+            @dragover="onCardDragOver($event, col.status, item)"
+            @drop="onDropOnCard($event, col, item)"
             @dragend="onDragEnd"
             @click="openDetail(item)"
           >
@@ -296,24 +389,53 @@ async function onSaved() {
               <el-icon><Position /></el-icon>
               <span class="ellipsis">{{ item.role || '(未填岗位)' }}</span>
             </div>
-            <div v-if="hasScore(item) || item.version" class="item-tags">
+            <div v-if="hasScore(item) || item.version || followupBadge(item)" class="item-tags">
               <el-tag v-if="hasScore(item)" :type="scoreTagType(item.match_score)" size="small" effect="light">
                 {{ item.match_score }} 分
               </el-tag>
               <el-tag v-if="item.version" size="small" type="info" effect="plain">
                 {{ String(item.version.name || '').slice(0, 12) }}
               </el-tag>
+              <el-tag
+                v-if="followupBadge(item)"
+                size="small"
+                :type="followupBadge(item).type"
+                effect="light"
+              >
+                <el-icon><Calendar /></el-icon>
+                {{ followupBadge(item).label }}
+              </el-tag>
             </div>
-            <div v-if="item.city" class="item-meta">{{ item.city }}</div>
+            <div v-if="item.city" class="item-meta">
+              <el-icon><Location /></el-icon>
+              <span>{{ item.city }}</span>
+            </div>
             <div v-if="item.next_action" class="item-next">
               <el-icon><Right /></el-icon>
               <span class="ellipsis">{{ item.next_action }}</span>
             </div>
-            <div class="item-actions">
-              <el-button link type="primary" size="small" :icon="View" @click.stop="openDetail(item)">
+            <div class="item-actions" @click.stop>
+              <el-button link type="primary" size="small" :icon="View" @click="openDetail(item)">
                 详情
               </el-button>
-              <el-button link size="small" :icon="Edit" @click.stop="openForm(item)">编辑</el-button>
+              <el-button link size="small" :icon="Edit" @click="openForm(item)">编辑</el-button>
+              <el-dropdown trigger="click" @command="(st) => moveStatus(item, st)">
+                <el-button link size="small">
+                  移至<el-icon class="el-icon--right"><ArrowDown /></el-icon>
+                </el-button>
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item
+                      v-for="st in STATUS_ORDER"
+                      :key="st"
+                      :command="st"
+                      :disabled="item.status === st"
+                    >
+                      {{ STATUS_LABELS[st] }}
+                    </el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
             </div>
           </el-card>
 
@@ -350,33 +472,67 @@ async function onSaved() {
 
 .board-stats {
   display: flex;
-  gap: 32px;
+  gap: 20px;
   margin-left: auto;
-  padding-left: 20px;
+  padding-left: 16px;
   border-left: 1px solid var(--c-line-soft);
 }
 
-.board-stats :deep(.el-statistic__content) {
-  font-size: 22px;
-  font-variant-numeric: tabular-nums;
+.b-stat :deep(.el-statistic__head) {
+  font-size: 11.5px;
+  margin-bottom: 2px;
+}
+
+.b-stat :deep(.el-statistic__content) {
+  font-size: 18px;
+  line-height: 1.1;
+}
+
+.b-stat :deep(.el-statistic__suffix) {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.b-stat.is-ok :deep(.el-statistic__content) {
+  color: var(--c-ok);
+}
+
+@media (max-width: 760px) {
+  .board-stats {
+    margin-left: 0;
+    padding-left: 0;
+    border-left: none;
+  }
 }
 
 /* ---- 列 ---- */
 .board {
   display: flex;
-  gap: var(--sp-4);
+  gap: 10px;
   overflow-x: auto;
   padding-bottom: var(--sp-3);
   align-items: flex-start;
 }
 
 .board-col.el-card {
-  flex: 0 0 252px;
+  flex: 0 0 232px;
+  min-width: 0;
   background: var(--c-surface-3);
   border: 1px solid var(--c-line-soft);
   border-radius: var(--radius-lg);
   box-shadow: none;
   transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+@media (min-width: 1200px) {
+  .board {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    overflow-x: visible;
+  }
+  .board-col.el-card {
+    flex: initial;
+  }
 }
 
 /* 阶段色：列头底色 + 强调色（值与 element-theme.css 的 EP 语义色一致） */
@@ -475,6 +631,10 @@ async function onSaved() {
   opacity: 0.5;
 }
 
+.board-item.is-drop-target.el-card {
+  border-top: 2px solid var(--c-brand);
+}
+
 .board-item :deep(.el-card__body) {
   padding: 10px 11px;
 }
@@ -524,6 +684,9 @@ async function onSaved() {
 }
 
 .item-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   margin-top: 6px;
   font-size: var(--fs-xxs);
   color: var(--c-ink-faint);
@@ -544,6 +707,9 @@ async function onSaved() {
 
 .item-actions {
   display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
   gap: 2px;
   margin-top: 6px;
   padding-top: 6px;
@@ -551,8 +717,13 @@ async function onSaved() {
 }
 
 .item-actions :deep(.el-button) {
-  padding: 0 6px;
+  padding: 0 3px;
   height: 22px;
+  font-size: 12px;
+}
+
+.item-actions :deep(.el-button + .el-button) {
+  margin-left: 0;
 }
 
 /* ---- 空态 ---- */

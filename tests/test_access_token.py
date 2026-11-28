@@ -70,6 +70,7 @@ def test_public_paths():
     # 业务端点不能放行
     assert not security._is_public("/api/resumes")
     assert not security._is_public("/api/config")
+    assert not security._is_public("/api/jobs/clip")
     assert not security._is_public("/")
 
 

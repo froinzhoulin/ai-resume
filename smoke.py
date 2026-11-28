@@ -187,7 +187,7 @@ def main() -> int:
     check("照片失效时导出仍成功（照片可选）", broken_ok, "4 种失效输入均已降级")
 
     photo_docx = docx_render.build_docx(photo_profile, config.EXPORT_DIR / "smoke-photo.docx", template="cn_pro", lang="zh")
-    check("带照片的 Word 导出成功（照片不参与）", Path(photo_docx["path"]).exists())
+    check("带照片的 Word 导出成功（支持内嵌证件照）", Path(photo_docx["path"]).exists() and photo_docx.get("has_photo") is True)
 
     section("导出原子写：渲染失败不留半截文件")
     from app.render import pdf as _pdf_render
@@ -353,7 +353,19 @@ def main() -> int:
     check("内网/回环/链路本地地址全部被拒", rejected == len(blocked_hosts), f"{rejected}/{len(blocked_hosts)}")
     check("本机主机名被拒", photo._is_public_host("localhost") is False)
     check("私网 IP 被拒", photo._is_public_host("192.168.1.1") is False)
-    check("公网域名放行", photo._is_public_host("example.com") is True)
+    # 离线环境下 DNS 不可达，对 example.com 用确定性公网解析桩验证域名分支逻辑
+    _orig_getaddrinfo = photo.socket.getaddrinfo
+
+    def _offline_safe_getaddrinfo(host, port, *args, **kwargs):
+        if host == "example.com":
+            return [(photo.socket.AF_INET, photo.socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 0))]
+        return _orig_getaddrinfo(host, port, *args, **kwargs)
+
+    photo.socket.getaddrinfo = _offline_safe_getaddrinfo
+    try:
+        check("公网域名放行", photo._is_public_host("example.com") is True)
+    finally:
+        photo.socket.getaddrinfo = _offline_safe_getaddrinfo.__wrapped__ if hasattr(_offline_safe_getaddrinfo, "__wrapped__") else _orig_getaddrinfo
     check("公网 IP 放行", photo._is_public_host("8.8.8.8") is True)
     # 照片失效必须静默降级，绝不阻断导出
     check("失效照片仍返回 None（不阻断导出）", photo.make_flowable("http://127.0.0.1:9/x.png", 70, 85) is None)
@@ -368,7 +380,7 @@ def main() -> int:
     remaining_files = [p for p in export_dir.glob("*") if p.is_file() and not p.name.endswith(".part")]
     repository.cleanup_exports(keep=len(remaining_files))
     check("keep 足额时 .part 不影响正式导出存活", all(p.exists() for p in remaining_files) or not remaining_files)
-    check(".part 不会被当成正式导出保留", part_file.exists())
+    check(".part 残留随导出清理一并移除", not part_file.exists())
     part_file.unlink(missing_ok=True)
 
     section("3.1 删除与级联")

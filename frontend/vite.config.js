@@ -24,24 +24,48 @@ export default defineConfig({
   ],
   base: '/app/',
   resolve: {
+    preserveSymlinks: true,
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url)),
-      // 复用服务端渲染版的全部设计令牌与组件样式，保证两版 UI 视觉一致
-      '@css': fileURLToPath(new URL('../app/static', import.meta.url)),
     },
   },
   server: {
     port: 5173,
     fs: { allow: ['..'] },
     proxy: {
-      '/api': 'http://127.0.0.1:8767',
-      '/ws': { target: 'ws://127.0.0.1:8767', ws: true },
-      '/static': 'http://127.0.0.1:8767',
+      '/api': process.env.VITE_API_TARGET || 'http://127.0.0.1:8765',
+      '/ws': {
+        target: (process.env.VITE_API_TARGET || 'http://127.0.0.1:8765').replace(/^http/, 'ws'),
+        ws: true,
+      },
+      '/files': process.env.VITE_API_TARGET || 'http://127.0.0.1:8765',
+      '/backups': process.env.VITE_API_TARGET || 'http://127.0.0.1:8765',
     },
   },
   build: {
     outDir: 'dist',
     emptyOutDir: true,
-    chunkSizeWarningLimit: 900,
+    chunkSizeWarningLimit: 600,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules/dayjs/')) {
+            return 'dayjs-vendor'
+          }
+          if (
+            id.includes('node_modules/@element-plus/icons-vue/') ||
+            id.includes('node_modules/element-plus/es/hooks/') ||
+            id.includes('node_modules/element-plus/es/utils/') ||
+            id.includes('node_modules/element-plus/es/tokens/') ||
+            id.includes('node_modules/@floating-ui/') ||
+            id.includes('node_modules/lodash-es/') ||
+            id.includes('node_modules/async-validator/') ||
+            id.includes('node_modules/@ctrl/tinycolor/')
+          ) {
+            return 'ep-core'
+          }
+        },
+      },
+    },
   },
 })

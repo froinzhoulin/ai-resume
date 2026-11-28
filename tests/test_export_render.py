@@ -230,9 +230,37 @@ def test_photo_helpers_scale_and_degrade():
     assert photo_mod.make_flowable("", 70, 85) is None
 
 
-def test_photo_ssrf_guard():
+def test_photo_ssrf_guard(monkeypatch):
+    # 离线/CI 环境可能无外网 DNS，mock example.com 解析为公网示例地址以稳定验证判定逻辑
+    real_getaddrinfo = photo_mod.socket.getaddrinfo
+
+    def _fake_getaddrinfo(host, port, *args, **kwargs):
+        if host == "example.com":
+            return [(photo_mod.socket.AF_INET, photo_mod.socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(photo_mod.socket, "getaddrinfo", _fake_getaddrinfo)
     assert photo_mod._is_public_host("localhost") is False
     assert photo_mod._is_public_host("192.168.1.1") is False
     assert photo_mod._is_public_host("127.0.0.1") is False
     assert photo_mod._is_public_host("example.com") is True
     assert photo_mod._is_public_host("8.8.8.8") is True
+
+
+def test_photo_dimensions_reportlab_fallback(monkeypatch):
+    """回归：PIL 不可用时，ReportLab ImageReader 回退能正确拆包 (width, height)。"""
+    from reportlab.lib import utils as rl_utils
+
+    class _FakeImageReader:
+        def __init__(self, _stream):
+            pass
+
+        def getSize(self):
+            return (320, 240)
+
+    def _fail_open(*_args, **_kwargs):
+        raise OSError("simulate PIL unavailable")
+
+    monkeypatch.setattr(Image, "open", _fail_open)
+    monkeypatch.setattr(rl_utils, "ImageReader", _FakeImageReader)
+    assert photo_mod.image_dimensions(b"fake-image-bytes") == (320.0, 240.0)

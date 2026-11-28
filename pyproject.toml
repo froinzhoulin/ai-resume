@@ -1,6 +1,31 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "ai-resume"
+version = "1.2.0"
+description = "本地优先的 AI 求职工作台：结构化简历、多模板导出、岗位匹配、AI 模拟面试与投递看板"
+readme = "README.md"
 requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "python-multipart>=0.0.9",
+    "reportlab>=4.0",
+    "python-docx>=1.1",
+    "pymupdf>=1.24",
+]
+
+[project.optional-dependencies]
+ocr = ["pytesseract>=0.3.10", "pillow>=10.0"]
+dev = ["pytest>=8.0", "httpx>=0.27", "ruff>=0.6", "pillow>=10.0"]
+
+[project.scripts]
+ai-resume = "app.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["app*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

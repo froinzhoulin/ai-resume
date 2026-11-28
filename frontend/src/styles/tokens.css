@@ -1,0 +1,111 @@
+/* ============================================================================
+   AI 求职工作台 · 现代设计令牌层（纯净无污染）
+   仅定义 CSS 自定义属性与基础文档排版，严禁对 input / textarea / select /
+   table / th / label / em 等裸标签施加全局盒模型或边框样式，避免干扰 Element Plus。
+   ========================================================================== */
+
+:root {
+  /* 中性色阶（Slate 色系，文字层级满足 WCAG AA 对比度 >= 4.5:1） */
+  --c-ink: #0f172a;
+  --c-ink-2: #334155;
+  --c-ink-soft: #475569;
+  --c-ink-faint: #64748b;
+  --c-line: #dce3ec;
+  --c-line-soft: #e8eef5;
+  --c-surface: #ffffff;
+  --c-surface-2: #f8fafc;
+  --c-surface-3: #f1f5f9;
+  --c-bg: #f4f7fb;
+
+  /* 品牌与语义色（深海蓝主色 + 现代亮蓝辅色） */
+  --c-brand: #1f4e79;
+  --c-brand-dark: #173d61;
+  --c-brand-bright: #2563eb;
+  --c-brand-soft: #eaf2fb;
+  --c-brand-line: #c7dcf0;
+
+  --c-ok: #15803d;
+  --c-ok-soft: #ecfdf5;
+  --c-ok-line: #bbf7d0;
+
+  --c-warn: #b45309;
+  --c-warn-soft: #fffbeb;
+  --c-warn-line: #fde68a;
+
+  --c-danger: #be123c;
+  --c-danger-soft: #fff1f2;
+  --c-danger-line: #fecdd3;
+
+  /* 侧边栏深色主题 */
+  --c-nav-bg-1: #1e4a72;
+  --c-nav-bg-2: #122940;
+  --c-nav-ink: #dbe7f3;
+  --c-nav-muted: #93b0cc;
+
+  /* 间距刻度（4px 基准） */
+  --sp-1: 4px;
+  --sp-2: 6px;
+  --sp-3: 8px;
+  --sp-4: 12px;
+  --sp-5: 16px;
+  --sp-6: 20px;
+  --sp-7: 28px;
+
+  /* 字号刻度 */
+  --fs-xxs: 11px;
+  --fs-xs: 12px;
+  --fs-sm: 13px;
+  --fs-md: 14px;
+  --fs-lg: 17px;
+  --fs-xl: 22px;
+  --fs-2xl: 36px;
+
+  /* 圆角与多层次现代阴影 */
+  --radius-sm: 8px;
+  --radius: 12px;
+  --radius-lg: 16px;
+  --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04), 0 2px 6px rgba(15, 23, 42, 0.03);
+  --shadow: 0 2px 4px rgba(15, 23, 42, 0.04), 0 10px 24px -6px rgba(15, 23, 42, 0.08);
+  --shadow-lg: 0 12px 32px -4px rgba(15, 23, 42, 0.14), 0 4px 12px rgba(15, 23, 42, 0.06);
+
+  /* 布局尺寸 */
+  --sidebar-w: 240px;
+  --topbar-h: 56px;
+  --focus-ring: 0 0 0 3px rgba(31, 78, 121, 0.16);
+
+  /* 字体家族 */
+  --font: 'Inter', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --font-mono: 'Cascadia Mono', 'JetBrains Mono', Consolas, 'Courier New', monospace;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+body {
+  margin: 0;
+  font-family: var(--font);
+  background: var(--c-bg);
+  color: var(--c-ink);
+  font-size: var(--fs-md);
+  line-height: 1.55;
+}
+
+a {
+  color: var(--c-brand);
+  text-decoration: none;
+}
+
+a:hover {
+  color: var(--c-brand-bright);
+  text-decoration: underline;
+}

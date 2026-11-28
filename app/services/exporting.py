@@ -85,6 +85,18 @@ def cleanup_partials() -> int:
     return removed
 
 
+def _normalize_export_name(filename: str, expected_ext: str) -> str:
+    """规范化用户指定的导出文件名：强约束扩展名与长度，防止任意扩展名落盘。"""
+    ext = expected_ext if expected_ext.startswith(".") else f".{expected_ext}"
+    cleaned = safe_filename(filename).strip()
+    if cleaned.lower().endswith(ext.lower()):
+        stem = cleaned[: -len(ext)]
+    else:
+        stem = Path(cleaned).stem or cleaned
+    stem = stem[:80].strip(" ._") or "resume"
+    return safe_filename(f"{stem}{ext}")
+
+
 def export_pdf(
     profile: dict[str, Any],
     *,
@@ -100,7 +112,11 @@ def export_pdf(
     lang = render_base.pick_lang(prof, lang, template)
     render_cfg = config.load_config().get("render") or {}
     page_size = (page_size or render_cfg.get("page_size") or "A4").upper()
-    name = safe_filename(filename) if filename else pdf_render.default_filename(prof, template, lang, title=title)
+    name = (
+        _normalize_export_name(filename, ".pdf")
+        if filename
+        else pdf_render.default_filename(prof, template, lang, title=title)
+    )
     path = _out_path(name)
     with _atomic_output(path) as part:
         result = pdf_render.build_pdf(
@@ -126,13 +142,20 @@ def export_docx(
     *,
     template: str = "cn_pro",
     lang: str | None = None,
+    page_size: str | None = None,
     filename: str | None = None,
     title: str = "",
     custom_style: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     prof = normalize_profile(profile)
     lang = render_base.pick_lang(prof, lang, template)
-    name = safe_filename(filename) if filename else docx_render.default_filename(prof, template, lang, title=title)
+    render_cfg = config.load_config().get("render") or {}
+    effective_page_size = (page_size or render_cfg.get("page_size") or "A4").upper()
+    name = (
+        _normalize_export_name(filename, ".docx")
+        if filename
+        else docx_render.default_filename(prof, template, lang, title=title)
+    )
     path = _out_path(name)
     with _atomic_output(path) as part:
         result = docx_render.build_docx(
@@ -140,6 +163,7 @@ def export_docx(
             part,
             template=template,
             lang=lang,
+            page_size=effective_page_size,
             document_title=title,
             custom_style=custom_style,
         )
@@ -156,33 +180,35 @@ def export_both(
     *,
     template: str = "cn_pro",
     lang: str | None = None,
+    page_size: str | None = None,
     title: str = "",
     custom_style: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
-        "pdf": export_pdf(profile, template=template, lang=lang, title=title, custom_style=custom_style),
-        "docx": export_docx(profile, template=template, lang=lang, title=title, custom_style=custom_style),
+        "pdf": export_pdf(profile, template=template, lang=lang, page_size=page_size, title=title, custom_style=custom_style),
+        "docx": export_docx(profile, template=template, lang=lang, page_size=page_size, title=title, custom_style=custom_style),
     }
 
 
 def list_exports(limit: int = 50) -> list[dict[str, Any]]:
-    files = [
-        p
-        for p in config.EXPORT_DIR.glob("*")
-        if p.is_file() and p.suffix != PART_SUFFIX and not p.name.endswith(PART_SUFFIX)
-    ]
-    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    files = files[:limit]
-    out = []
-    for path in files:
-        if not path.is_file():
+    dated: list[tuple[float, int, Path]] = []
+    for p in config.EXPORT_DIR.glob("*"):
+        if p.suffix == PART_SUFFIX or p.name.endswith(PART_SUFFIX) or not p.is_file():
             continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        dated.append((st.st_mtime, st.st_size, p))
+    dated.sort(key=lambda item: item[0], reverse=True)
+    out = []
+    for mtime, size, path in dated[:limit]:
         out.append(
             {
                 "filename": path.name,
                 "kind": path.suffix.lstrip(".").lower(),
-                "size": path.stat().st_size,
-                "mtime": path.stat().st_mtime,
+                "size": size,
+                "mtime": mtime,
                 "url": _file_url(path.name),
                 "display_name": path.name.split("-", 1)[-1] if "-" in path.name else path.name,
             }
@@ -229,13 +255,15 @@ def auto_fit_custom_style(
     target_pages: int = 1,
     base_style: dict[str, Any] | None = None,
     lang: str | None = None,
-    page_size: str = "A4",
+    page_size: str | None = None,
 ) -> dict[str, Any]:
     """计算能将简历恰好排入 target_pages 页的最优自定义排版参数。"""
     prof = normalize_profile(profile)
     lang = render_base.pick_lang(prof, lang, "custom")
+    render_cfg = config.load_config().get("render") or {}
+    effective_page_size = (page_size or render_cfg.get("page_size") or "A4").upper()
     style = custom_render.normalize_custom_style(base_style)
-    tmp_path = config.EXPORT_DIR / f".probe-{uuid.uuid4().hex[:10]}.pdf"
+    tmp_path = config.EXPORT_DIR / f".probe-{uuid.uuid4().hex[:10]}.pdf{PART_SUFFIX}"
 
     def _probe_pages(test_style: dict[str, Any]) -> int:
         try:
@@ -244,7 +272,7 @@ def auto_fit_custom_style(
                 tmp_path,
                 template="custom",
                 lang=lang,
-                page_size=page_size,
+                page_size=effective_page_size,
                 custom_style=test_style,
             )
             return int(res.get("pages") or 1)
@@ -305,6 +333,7 @@ def auto_fit_custom_style(
         candidates.append(dict(style, density="compact", margin_mm=12, font_scale=scale))
 
     best_match = None
+    best_match_pages = target_pages
     min_pages_achieved = orig_pages
     best_loss_cand = candidates[-1]
 
@@ -315,6 +344,7 @@ def auto_fit_custom_style(
             best_loss_cand = cand
         if p <= target_pages:
             best_match = cand
+            best_match_pages = p
             break
 
     if best_match:
@@ -329,7 +359,7 @@ def auto_fit_custom_style(
             "fitted": True,
             "target_pages": target_pages,
             "original_pages": orig_pages,
-            "actual_pages": target_pages,
+            "actual_pages": best_match_pages,
             "custom_style": best_match,
             "changes": changes or ["微调样式适配目标页数"],
         }

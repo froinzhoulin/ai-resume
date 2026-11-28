@@ -1,84 +1,163 @@
 <script setup>
-// 应用外壳：深色侧边导航 + 顶部状态条 + 内容区 + 任务抽屉 + 全局提示。
-import { computed } from 'vue'
-import { useRoute } from 'vue-router'
+// 现代应用外壳：Element Plus ConfigProvider + Container 布局 + Breadcrumb 面包屑 + Ctrl+K 命令栏 + LLM 状态与任务中心。
+import { computed, onMounted, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import zhCn from 'element-plus/es/locale/lang/zh-cn'
+import {
+  ArrowRight,
+  CircleCheckFilled,
+  Cpu,
+  Expand,
+  HomeFilled,
+  Search,
+} from '@element-plus/icons-vue'
 
+import { api } from './api'
+import AuthLoginDialog from './components/AuthLoginDialog.vue'
+import CommandPalette from './components/CommandPalette.vue'
 import SideNav from './components/SideNav.vue'
 import TaskDrawer from './components/TaskDrawer.vue'
 import ToastHost from './components/ToastHost.vue'
-import { startTaskCenter, taskState } from './stores/tasks'
 
 const route = useRoute()
+const router = useRouter()
 
-const PAGE_TITLES = {
-  '/': ['工作台总览', '模块 1 简历生成 · 模块 2 优化分析 · 模块 3 简历管理 · 模块 4 岗位匹配'],
-  '/resumes': ['我的简历', '模块 1.1 结构化录入 · 模块 3.1 多版本管理'],
-  '/templates': ['简历模板', '选择版式 · 真实预览 · PDF / Word 导出'],
-  '/resumes/new': ['新建简历', '结构化录入：经历 / 项目 / 技能 / 教育 / 证书'],
-  '/analyze': ['要点诊断', '模块 2.3 覆盖率 · 2.4 语义 · 2.5 量化 · 2.6 空泛词 · 2.8 ATS'],
-  '/ai-analyze': ['AI 简历分析', '针对岗位的深度诊断：总评 / 优势 / 差距 / 优先行动 / 面试预判'],
-  '/agent': ['AI 智能体分析', '上传简历交给 AI 点评，并可直接对话让智能体动手修改'],
-  '/board': ['投递看板', '模块 3.3 状态看板 · 模块 3.4 时间线'],
-  '/jobs': ['岗位库', '模块 4.2 去重归一化 · 模块 4.3 匹配打分排序'],
-  '/import': ['导入 PDF', '模块 1.6 反向解析 · 模块 2.1 文本提取 · 2.2 OCR 兜底'],
-  '/search': ['全文检索', '模块 3.5 SQLite FTS5 trigram'],
-  '/settings': ['设置', '模块 5.3 LLM 接入 · 模块 5.4 数据备份'],
+const mobileNavOpen = ref(false)
+const cmdOpen = ref(false)
+const viewReloadKey = ref(0)
+const llmConfigured = ref(null)
+const llmModel = ref('')
+
+const GROUP_HOME = {
+  总览: '/',
+  简历工坊: '/resumes',
+  'AI 优化': '/ai-analyze',
+  求职管理: '/board',
+  岗位匹配: '/jobs',
+  系统: '/settings',
 }
 
-const title = computed(() => {
-  if (PAGE_TITLES[route.path]) return PAGE_TITLES[route.path]
-  if (route.path.startsWith('/resumes/')) return ['简历编辑器', '模块 1.1 结构化录入 · 1.3 JD 裁剪 · 1.2 多模板渲染']
-  if (route.path.startsWith('/applications/')) return ['投递详情', '模块 3.4 时间线 · 3.2 版本关联']
-  return ['AI 求职工作台', '']
+const crumbs = computed(() => {
+  const group = route.meta && route.meta.group ? route.meta.group : ''
+  const title = route.meta && route.meta.title ? route.meta.title : 'AI 求职工作台'
+  if (!group || group === title) return [{ label: title, to: null }]
+  return [
+    { label: group, to: GROUP_HOME[group] || '/' },
+    { label: title, to: null },
+  ]
 })
 
-startTaskCenter()
+async function loadLlmBadge() {
+  const res = await api('/api/llm/status')
+  if (res.ok && res.data) {
+    llmConfigured.value = !!res.data.configured
+    llmModel.value = res.data.model || ''
+  }
+}
+
+function onAuthenticated() {
+  viewReloadKey.value += 1
+  loadLlmBadge()
+}
+
+onMounted(loadLlmBadge)
 </script>
 
 <template>
-  <div class="shell">
-    <SideNav />
-    <div class="shell-main">
-      <header class="topbar">
-        <div class="topbar-text">
-          <h1 class="topbar-title">{{ title[0] }}</h1>
-          <div v-if="title[1]" class="topbar-sub">{{ title[1] }}</div>
-        </div>
-        <div class="topbar-right">
-          <el-tooltip :content="taskState.connected ? '实时推送已连接' : '正在重连…'" placement="bottom">
-            <span class="conn" :class="taskState.connected ? 'ok' : 'err'"></span>
-          </el-tooltip>
-          <el-tag size="small" effect="plain" type="info">本地保存 · AI 连接可选</el-tag>
-        </div>
-      </header>
-      <main class="shell-content">
-        <router-view v-slot="{ Component }">
-          <transition name="fade-slide" mode="out-in">
-            <component :is="Component" />
-          </transition>
-        </router-view>
-      </main>
-    </div>
-    <TaskDrawer />
-    <ToastHost />
-  </div>
+  <el-config-provider :locale="zhCn">
+    <el-container class="shell">
+      <SideNav v-model:mobile-open="mobileNavOpen" />
+
+      <el-container direction="vertical" class="shell-main">
+        <el-header height="56px" class="topbar">
+          <div class="topbar-left">
+            <el-button
+              class="mobile-menu-btn"
+              :icon="Expand"
+              plain
+              aria-label="打开导航菜单"
+              @click="mobileNavOpen = true"
+            />
+
+            <el-breadcrumb :separator-icon="ArrowRight" aria-label="当前位置" class="app-breadcrumb">
+              <el-breadcrumb-item :to="{ path: '/' }">
+                <span class="crumb-home">
+                  <el-icon :size="14"><HomeFilled /></el-icon>
+                </span>
+              </el-breadcrumb-item>
+              <el-breadcrumb-item
+                v-for="(item, idx) in crumbs"
+                :key="idx"
+                :to="item.to ? { path: item.to } : undefined"
+              >
+                {{ item.label }}
+              </el-breadcrumb-item>
+            </el-breadcrumb>
+          </div>
+
+          <div class="topbar-right">
+            <el-button
+              class="cmd-trigger"
+              plain
+              aria-label="打开快捷搜索与跳转"
+              @click="cmdOpen = true"
+            >
+              <el-icon :size="14"><Search /></el-icon>
+              <span class="cmd-placeholder">快速跳转或搜索简历…</span>
+              <el-tag size="small" type="info" effect="plain" class="cmd-kbd-tag">Ctrl K</el-tag>
+            </el-button>
+
+            <el-divider direction="vertical" class="topbar-divider" />
+
+            <el-tooltip
+              :content="llmConfigured ? `AI 模型已连接：${llmModel || '已配置'}（点击进入设置）` : '未配置外部大模型，当前使用本地规则引擎（点击前往配置）'"
+              placement="bottom"
+            >
+              <el-button
+                round
+                size="small"
+                :type="llmConfigured ? 'success' : 'info'"
+                plain
+                :icon="llmConfigured ? CircleCheckFilled : Cpu"
+                class="ai-status-btn"
+                :aria-label="llmConfigured ? 'AI 已接入' : '本地规则模式'"
+                @click="router.push('/settings')"
+              >
+                <span class="ai-status-label">{{ llmConfigured ? 'AI 已接入' : '本地规则模式' }}</span>
+              </el-button>
+            </el-tooltip>
+
+            <TaskDrawer />
+          </div>
+        </el-header>
+
+        <el-main class="shell-content">
+          <router-view :key="viewReloadKey" v-slot="{ Component }">
+            <transition name="fade-slide" mode="out-in">
+              <component :is="Component" />
+            </transition>
+          </router-view>
+        </el-main>
+      </el-container>
+
+      <CommandPalette v-model="cmdOpen" />
+      <AuthLoginDialog @authenticated="onAuthenticated" />
+      <ToastHost />
+    </el-container>
+  </el-config-provider>
 </template>
 
 <style scoped>
 .shell {
-  display: flex;
   min-height: 100vh;
-  background: var(--c-bg, #f4f6f9);
+  background: var(--c-bg);
 }
 
 .shell-main {
   flex: 1;
   min-width: 0;
-  display: flex;
-  flex-direction: column;
 }
 
-/* 顶部状态条 */
 .topbar {
   position: sticky;
   top: 0;
@@ -86,64 +165,117 @@ startTaskCenter()
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  padding: 12px 24px;
-  background: rgba(255, 255, 255, 0.88);
-  backdrop-filter: blur(8px);
-  border-bottom: 1px solid var(--c-line, #dde3ea);
+  gap: 12px;
+  padding: 0 24px;
+  background: rgba(255, 255, 255, 0.86);
+  backdrop-filter: blur(14px);
+  border-bottom: 1px solid var(--c-line-soft);
 }
 
-.topbar-title {
-  font-size: 17px;
-  font-weight: 650;
-  margin: 0;
-  color: var(--c-ink, #16202b);
+.topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
 }
 
-.topbar-sub {
-  font-size: 11.5px;
-  color: var(--c-ink-faint, #8b96a3);
-  margin-top: 2px;
+.mobile-menu-btn {
+  display: none;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+}
+
+.crumb-home {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: -2px;
+}
+
+.app-breadcrumb {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.app-breadcrumb :deep(.el-breadcrumb__item) {
+  float: none;
+  display: inline-flex;
+  align-items: center;
 }
 
 .topbar-right {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+  flex: none;
 }
 
-.conn {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  display: inline-block;
+.cmd-trigger {
+  height: 34px;
+  min-width: 236px;
+  padding: 0 10px 0 12px;
+  border-radius: 10px;
+  border-color: var(--c-line);
+  background: var(--c-surface-2);
+  color: var(--c-ink-faint);
+  font-size: 12.5px;
+  font-weight: 400;
 }
 
-.conn.ok {
-  background: var(--c-ok, #1c7c54);
-  box-shadow: 0 0 0 3px var(--c-ok-soft, #e6f4ee);
+.cmd-trigger :deep(> span) {
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
 }
 
-.conn.err {
-  background: var(--c-warn, #a8620a);
-  box-shadow: 0 0 0 3px var(--c-warn-soft, #fdf3e2);
+.cmd-trigger:hover {
+  border-color: var(--c-brand-line);
+  background: var(--c-surface);
+  color: var(--c-ink-2);
+}
+
+.cmd-placeholder {
+  flex: 1;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.cmd-kbd-tag {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  height: 20px;
+  padding: 0 6px;
+  border-color: var(--c-line);
+  background: var(--c-surface);
+}
+
+.topbar-divider {
+  height: 18px;
+  margin: 0 2px;
+}
+
+.ai-status-btn {
+  height: 32px;
+  font-size: 12px;
 }
 
 .shell-content {
-  flex: 1;
-  padding: 20px 24px 48px;
+  padding: 22px 26px 52px;
   min-width: 0;
+  overflow-x: hidden;
 }
 
 /* 路由切换过渡 */
 .fade-slide-enter-active,
 .fade-slide-leave-active {
-  transition: opacity 0.18s ease, transform 0.18s ease;
+  transition: opacity 0.16s ease, transform 0.16s ease;
 }
 
 .fade-slide-enter-from {
   opacity: 0;
-  transform: translateY(6px);
+  transform: translateY(5px);
 }
 
 .fade-slide-leave-to {
@@ -151,19 +283,42 @@ startTaskCenter()
   transform: translateY(-4px);
 }
 
-@media (max-width: 760px) {
-  .topbar {
-    gap: 8px;
-    padding: 10px 14px;
+@media (max-width: 1120px) {
+  .cmd-trigger {
+    min-width: auto;
+    padding: 0 10px;
   }
 
-  .topbar-sub,
-  .topbar-right .el-tag {
+  .cmd-placeholder,
+  .cmd-kbd-tag {
+    display: none;
+  }
+}
+
+@media (max-width: 768px) {
+  .mobile-menu-btn {
+    display: inline-flex;
+  }
+
+  .topbar {
+    padding: 0 14px;
+  }
+
+  .topbar-divider,
+  .ai-status-label {
     display: none;
   }
 
+  .app-breadcrumb :deep(.el-breadcrumb__item:nth-child(2):not(:last-child)) {
+    display: none;
+  }
+
+  .ai-status-btn {
+    padding: 0 9px;
+  }
+
   .shell-content {
-    padding: 14px 14px 36px;
+    padding: 16px 14px 40px;
   }
 }
 </style>

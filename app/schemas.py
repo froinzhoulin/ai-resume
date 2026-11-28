@@ -5,9 +5,13 @@
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
+from . import lexicon
 from .utils import dedupe, norm_space, truncate
+
+_QUANT_RE = re.compile("|".join(lexicon.QUANT_PATTERNS), re.IGNORECASE)
 
 LANG_CHOICES = ("zh", "en")
 TEMPLATES = ("cn_pro", "cn_modern", "cn_compact", "cn_warm", "en_min", "custom")
@@ -281,10 +285,6 @@ def collect_bullets(profile: dict[str, Any]) -> list[dict[str, Any]]:
     return items
 
 
-def bullets_to_text(profile: dict[str, Any]) -> list[str]:
-    return [b["text"] for b in collect_bullets(profile)]
-
-
 def profile_stats(profile: dict[str, Any]) -> dict[str, Any]:
     p = normalize_profile(profile)
     bullets = collect_bullets(p)
@@ -302,6 +302,8 @@ def profile_stats(profile: dict[str, Any]) -> dict[str, Any]:
         )
         if v
     )
+    quantified_bullets = sum(1 for b in bullets if _QUANT_RE.search(b["text"] or ""))
+    quantified_rate = round(quantified_bullets / len(bullets) * 100, 1) if bullets else 0.0
     return {
         "completeness": round(filled / 8 * 100, 1),
         "experience_count": len(p["experiences"]),
@@ -309,6 +311,8 @@ def profile_stats(profile: dict[str, Any]) -> dict[str, Any]:
         "education_count": len(p["education"]),
         "skill_count": sum(len(g.get("items") or []) for g in p["skills"]),
         "bullet_count": len(bullets),
+        "quantified_bullets": quantified_bullets,
+        "quantified_rate": quantified_rate,
         "char_count": len(profile_to_text(p)),
         "preview": truncate(profile_to_text(p), 120),
     }

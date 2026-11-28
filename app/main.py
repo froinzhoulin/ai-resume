@@ -1,19 +1,35 @@
-"""FastAPI 应用装配（5.1/5.2/5.3 基础设施 + 路由挂载）。"""
+"""FastAPI 应用装配（5.1/5.2/5.3 基础设施 + 统一异常信封 + 路由挂载）。"""
 from __future__ import annotations
 
+import sqlite3
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
-from fastapi.staticfiles import StaticFiles
+from fastapi import FastAPI, Request
+from fastapi.exception_handlers import http_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import config, db, security, tasks
 from .routers import api, pages
 from .seed import ensure_seed
+from .services import exporting
+
+
+def _format_validation_error(exc: RequestValidationError) -> str:
+    errs = exc.errors()
+    if not errs:
+        return "请求参数不合法"
+    first = errs[0]
+    loc = ".".join(str(x) for x in (first.get("loc") or ()) if x != "body")
+    msg = str(first.get("msg") or "参数不合法")
+    return f"{loc}: {msg}" if loc else msg
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db.init_db()
+    exporting.cleanup_partials()
     seed_result = ensure_seed()
     if seed_result.get("seeded"):
         print(f"[seed] 已注入示例数据：{seed_result}")
@@ -26,6 +42,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         await tasks.stop()
+        db.close_conn()
 
 
 def create_app() -> FastAPI:
@@ -37,18 +54,49 @@ def create_app() -> FastAPI:
         ),
         version="1.0.0",
         lifespan=lifespan,
-        # 单机工具不需要对外暴露 API 文档；开了等于把 64 个端点的参数全交代出去
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
     )
-    # 访问口令：未设置时是空操作（本机默认体验不变）
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_handler(request: Request, exc: RequestValidationError):
+        return JSONResponse(
+            status_code=422,
+            content={
+                "ok": False,
+                "error": _format_validation_error(exc),
+                "detail": exc.errors(),
+            },
+        )
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _http_exc_handler(request: Request, exc: StarletteHTTPException):
+        if request.url.path.startswith("/api/"):
+            msg = exc.detail if isinstance(exc.detail, str) else "请求失败"
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"ok": False, "error": msg, "detail": exc.detail},
+                headers=exc.headers,
+            )
+        return await http_exception_handler(request, exc)
+
+    @app.exception_handler(config.ConfigError)
+    async def _config_err_handler(request: Request, exc: config.ConfigError):
+        return JSONResponse(status_code=500, content={"ok": False, "error": str(exc)})
+
+    @app.exception_handler(sqlite3.OperationalError)
+    async def _sqlite_err_handler(request: Request, exc: sqlite3.OperationalError):
+        if request.url.path.startswith("/api/"):
+            return JSONResponse(
+                status_code=503,
+                content={"ok": False, "error": f"本地数据库繁忙或操作异常：{exc}"},
+            )
+        raise exc
+
     app.add_middleware(security.AccessTokenMiddleware)
     app.include_router(api.api)
     app.include_router(pages.pages)
-    static_dir = config.BASE_DIR / "app" / "static"
-    if static_dir.exists():
-        app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
     return app
 
 

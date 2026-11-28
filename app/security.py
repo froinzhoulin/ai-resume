@@ -29,13 +29,18 @@ from starlette.responses import JSONResponse, Response
 
 from . import config
 
-# 这些路径在未认证时也放行：页面骨架、静态资源、健康检查
+# 这些路径在未认证时也放行：SPA 空壳（不含用户数据）、静态资源、健康检查、登录/登出接口
 PUBLIC_PREFIXES = (
-    "/app/assets/",
+    "/app/",
     "/static/",
     "/favicon.ico",
 )
-PUBLIC_PATHS = {"/api/health", "/api/auth/status", "/api/auth/login", "/api/jobs/clip"}
+PUBLIC_PATHS = {"/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/logout", "/app"}
+CORS_PREFLIGHT_PATHS = {
+    "/api/jobs/clip",
+    "/api/extension/match-preview",
+    "/api/extension/autofill-profile",
+}
 
 COOKIE_NAME = "ai_resume_token"
 HEADER_NAME = "x-access-token"
@@ -112,18 +117,32 @@ class AccessTokenMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
         if _is_public(request.url.path):
             return await call_next(request)
+        # 浏览器跨域预检不会携带自定义认证头，只放行 OPTIONS；真实 POST 仍必须校验口令
+        if request.method == "OPTIONS" and request.url.path in CORS_PREFLIGHT_PATHS:
+            return await call_next(request)
         provided = _provided_token(request)
         if provided and hmac.compare_digest(provided, expected):
             return await call_next(request)
         # 页面请求给可读提示，API 请求给 JSON，前端好判断
         if request.url.path.startswith("/api/"):
+            headers = (
+                {
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+                    "Access-Control-Allow-Headers": "Content-Type, X-Access-Token",
+                    "Access-Control-Allow-Private-Network": "true",
+                }
+                if request.url.path in CORS_PREFLIGHT_PATHS
+                else None
+            )
             return JSONResponse(
                 {"ok": False, "error": "需要访问口令，请先登录", "need_auth": True},
                 status_code=401,
+                headers=headers,
             )
         return Response(
             "<meta charset='utf-8'><h2>需要访问口令</h2>"
-            "<p>这个工作台设置了访问口令。请在设置页或 <code>/api/auth/login</code> 输入口令后重试。</p>",
+            "<p>这个工作台设置了访问口令。请前往 <a href='/app/'>工作台登录页</a> 或调用 <code>/api/auth/login</code> 输入口令后重试。</p>",
             status_code=401,
             media_type="text/html",
         )

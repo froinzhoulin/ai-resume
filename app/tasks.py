@@ -30,6 +30,7 @@ _queue: asyncio.Queue[str] | None = None
 _worker: asyncio.Task | None = None
 _running: dict[str, asyncio.Task] = {}
 _MAX_HISTORY = 50
+_MAX_STORED_TASKS = 500
 
 
 def set_loop(loop: asyncio.AbstractEventLoop) -> None:
@@ -44,6 +45,15 @@ MAX_QUEUE_SIZE = 50
 async def start() -> None:
     global _queue, _worker
     set_loop(asyncio.get_running_loop())
+    # 清理上次进程异常退出残留的 queued/running 任务，避免前端永远显示执行中
+    try:
+        db.execute(
+            "UPDATE tasks SET status = 'failed', message = '已中断', error = '服务重启，上次未完成的任务已终止', updated_at = ?"
+            " WHERE status IN ('queued', 'running')",
+            (now_iso(),),
+        )
+    except Exception:  # noqa: BLE001
+        pass
     if _worker is None or _worker.done():
         _queue = asyncio.Queue(maxsize=MAX_QUEUE_SIZE)
         _worker = asyncio.create_task(_consume(), name="task-queue")
@@ -117,11 +127,23 @@ def create_task(kind: str, message: str = "", task_id: str | None = None) -> str
 
     tid = task_id or uuid.uuid4().hex[:12]
     ts = now_iso()
-    db.get_conn().execute(
+    conn = db.get_conn()
+    conn.execute(
         "INSERT OR REPLACE INTO tasks (id, kind, status, progress, message, result, error, created_at, updated_at)"
         " VALUES (?, ?, 'queued', 0, ?, '{}', '', ?, ?)",
         (tid, kind, message, ts, ts),
     )
+    try:
+        conn.execute(
+            "DELETE FROM tasks WHERE status NOT IN ('queued', 'running')"
+            " AND id NOT IN ("
+            "   SELECT id FROM tasks WHERE status NOT IN ('queued', 'running')"
+            "   ORDER BY created_at DESC LIMIT ?"
+            " )",
+            (_MAX_STORED_TASKS,),
+        )
+    except Exception:  # noqa: BLE001
+        pass
     return tid
 
 
@@ -215,14 +237,16 @@ async def run_task(
         try:
             _queue.put_nowait((task_id, kind, fn))
         except asyncio.QueueFull:
-            # 队列满：标记失败并返回，避免无界堆积（导出文件会塞满磁盘）
+            # 队列满：标记失败并广播 task.failed，避免无界堆积（导出文件会塞满磁盘）
+            err_msg = f"任务队列已满（上限 {MAX_QUEUE_SIZE} 个），请等前面的任务完成后再试"
             update_task(
                 task_id,
                 status="failed",
                 progress=100,
-                message=f"任务队列已满（上限 {MAX_QUEUE_SIZE} 个），请等前面的任务完成后再试",
+                message="队列已满",
+                error=err_msg,
             )
-            emit({"type": "task.done", "task": get_task(task_id)})
+            emit({"type": "task.failed", "task": get_task(task_id)})
     return task_id
 
 

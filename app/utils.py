@@ -116,12 +116,6 @@ def dedupe(items: Iterable[str]) -> list[str]:
     return out
 
 
-def pct(num: float, den: float, default: float = 0.0) -> float:
-    if not den:
-        return default
-    return round(num / den * 100, 1)
-
-
 def clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
 

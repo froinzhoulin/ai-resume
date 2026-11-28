@@ -1,20 +1,21 @@
 <script setup>
-// 全局提示宿主：把 toast() 的调用接到 Element Plus 的 ElMessage 上，
-// 全站提示视觉统一（视图里的 toast(...) 调用无需改动）。
-import { onMounted } from 'vue'
-import { ElMessage } from 'element-plus'
+// 全局提示宿主：同步注册 ElMessage 处理器，支持 ok / warn / err / info 四种语义。
+import { onUnmounted } from 'vue'
+import { ElMessage } from 'element-plus/es/components/message/index'
 
 import { setToastHandler } from '../stores/tasks'
 
-onMounted(() => {
-  setToastHandler((message, kind) => {
-    if (kind === 'err') ElMessage.error(message)
-    else if (kind === 'ok') ElMessage.success(message)
-    else ElMessage.info(message)
-  })
-})
+const handler = (message, kind) => {
+  if (kind === 'err' || kind === 'error') ElMessage.error(message)
+  else if (kind === 'ok' || kind === 'success') ElMessage.success(message)
+  else if (kind === 'warn' || kind === 'warning') ElMessage.warning(message)
+  else ElMessage.info(message)
+}
+
+setToastHandler(handler)
+onUnmounted(() => setToastHandler(null))
 </script>
 
 <template>
-  <div />
+  <span class="toast-host" aria-hidden="true" />
 </template>

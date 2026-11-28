@@ -119,7 +119,7 @@ def _entry(entry: dict[str, Any], styles, role_key: str = "title", is_project: b
         flow.append(bullet(item, styles))
     tags = entry.get("tags") or []
     if tags:
-        flow.append(Paragraph("技术栈：" + "、".join(tags), styles.tag))
+        flow.append(Paragraph("技术栈：" + esc("、".join(tags)), styles.tag))
     return flow
 
 
@@ -128,7 +128,7 @@ def _education(edu: dict[str, Any], styles) -> list:
     meta = " | ".join(x for x in (edu.get("period"), edu.get("location"), edu.get("gpa")) if x)
     flow: list = [spacer(2), two_col(title, styles.entry_title, meta, styles.entry_meta)]
     if edu.get("courses"):
-        flow.append(Paragraph("主修课程：" + "、".join(edu["courses"]), styles.small))
+        flow.append(Paragraph("主修课程：" + esc("、".join(edu["courses"])), styles.small))
     if edu.get("summary"):
         flow.append(Paragraph(esc(edu["summary"]), styles.small))
     return flow

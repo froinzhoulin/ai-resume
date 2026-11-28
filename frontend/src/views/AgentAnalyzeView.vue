@@ -1,23 +1,28 @@
 <script setup>
-// AI 智能体分析（独立界面）：上传简历 → AI 点评 → 对话改简历。
-// 与 /ai-analyze 的区别：这里不要求先有岗位，主打「上传即点评」，
-// 点评完可以直接在右侧对话框让智能体调用工具改简历。
-import { computed, nextTick, onMounted, ref } from 'vue'
+// AI 智能体分析与对话修改：Element Plus Card + Segmented + CheckTag + Form + Alert + 统一语义图标。
+import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   Aim,
+  ArrowRight,
+  ChatDotRound,
   CircleCheckFilled,
-  CircleCloseFilled,
   Document,
+  Files,
+  Flag,
   MagicStick,
   Refresh,
-  RefreshRight,
-  Upload,
+  Setting,
+  Tickets,
   UploadFilled,
+  WarningFilled,
 } from '@element-plus/icons-vue'
 
-import { api, streamApi } from '../api'
-import AiUndoBar from '../components/AiUndoBar.vue'
+import { api } from '../api'
+import AiChatPanel from '../components/AiChatPanel.vue'
+import PageHeader from '../components/PageHeader.vue'
+import { useAiChat } from '../composables/useAiChat'
+import { MAX_UPLOAD_BYTES, MAX_UPLOAD_MB, SUPPORTED_RESUME_ACCEPT } from '../constants'
 import { toast } from '../stores/tasks'
 
 const router = useRouter()
@@ -26,7 +31,7 @@ const llmConfigured = ref(true)
 const running = ref(false)
 const error = ref('')
 
-// 上传方式：pdf / text / library（从我的简历选）
+// 输入来源：library（我的简历）/ pdf / text
 const sourceMode = ref('library')
 const pastedText = ref('')
 const titleInput = ref('')
@@ -34,28 +39,24 @@ const saveAsResume = ref(true)
 const fileList = ref([])
 const uploadRef = ref(null)
 
+const SOURCE_OPTIONS = [
+  { label: '我的简历', value: 'library', icon: Files },
+  { label: '上传文件', value: 'pdf', icon: UploadFilled },
+  { label: '粘贴文本', value: 'text', icon: Tickets },
+]
+
 // 从简历库选择
 const resumes = ref([])
 const resumeId = ref('')
 const versions = ref([])
 const versionId = ref('')
 
-// 点评结果
+// 点评结果与会话
 const review = ref(null)
+const sessionId = ref('')
+const chatPanelRef = ref(null)
 const hasReviewed = computed(() => !!review.value)
 
-// 智能体会话
-const sessionId = ref('')
-const messages = ref([])
-const toolCalls = ref([])
-const chatInput = ref('')
-const sending = ref(false)
-const chatError = ref('')
-const chatScrollRef = ref(null)
-// 最近一轮 AI 写操作的「修改前快照」版本 id：有值就显示撤销横幅
-const lastSnapshot = ref(null)
-
-// 关注点提示词（可选）：让点评更有倾向性
 const focusInput = ref('')
 const FOCUS_PRESETS = [
   '重点看技术深度和项目含金量',
@@ -64,13 +65,6 @@ const FOCUS_PRESETS = [
   '帮我校准到外企，关注英文表达',
 ]
 
-const SEVERITY_TYPE = { high: 'danger', medium: 'warning', low: 'info' }
-const SEVERITY_LABEL = { high: '严重', medium: '中等', low: '轻微' }
-const IMPACT_LABEL = { high: '优先', medium: '建议', low: '可选' }
-const IMPACT_TYPE = { high: 'danger', medium: 'warning', low: 'info' }
-
-const scoreClass = (v) => (v >= 75 ? 'ok' : v >= 50 ? 'mid' : 'bad')
-
 const QUICK_PROMPTS = [
   '帮我改掉最严重的那几个问题',
   '把这些经历改得更有说服力',
@@ -78,33 +72,70 @@ const QUICK_PROMPTS = [
   '这份简历适合投什么岗位？',
 ]
 
-function scrollChatToBottom() {
-  nextTick(() => {
-    const el = chatScrollRef.value
-    if (el) el.scrollTop = el.scrollHeight
-  })
-}
+const SEVERITY_TYPE = { high: 'danger', medium: 'warning', low: 'info' }
+const SEVERITY_LABEL = { high: '严重', medium: '中等', low: '轻微' }
+const IMPACT_LABEL = { high: '优先', medium: '建议', low: '可选' }
+const IMPACT_TYPE = { high: 'danger', medium: 'warning', low: 'info' }
+
+const scoreClass = (v) => (v >= 75 ? 'score-good' : v >= 50 ? 'score-mid' : 'score-bad')
+
+const effectiveResumeId = computed(() => {
+  if (review.value && review.value.resume_id) return review.value.resume_id
+  return sourceMode.value === 'library' && resumeId.value ? Number(resumeId.value) : null
+})
+
+const chat = useAiChat()
 
 async function loadStatus() {
   const res = await api('/api/llm/status')
   if (res.ok && res.data) llmConfigured.value = !!res.data.configured
 }
 
+async function loadResumes() {
+  const res = await api('/api/resumes?limit=200')
+  if (res.ok) resumes.value = Array.isArray(res.data) ? res.data : []
+}
+
+async function onResumeChange() {
+  versionId.value = ''
+  versions.value = []
+  if (!resumeId.value) return
+  const res = await api('/api/resumes/' + resumeId.value + '/versions')
+  if (!res.ok) {
+    toast(res.error || '版本列表加载失败', 'err')
+    return
+  }
+  versions.value = Array.isArray(res.data) ? res.data : []
+}
+
 function onFileChange(uploadFile, files) {
+  const raw = uploadFile && uploadFile.raw
+  if (raw && raw.size > MAX_UPLOAD_BYTES) {
+    toast(`文件体积不能超过 ${MAX_UPLOAD_MB}MB`, 'err')
+    fileList.value = []
+    return
+  }
   fileList.value = files.slice(-1)
 }
 
-function clearFile() {
-  fileList.value = []
-  uploadRef.value && uploadRef.value.clearFiles()
+function onFileExceed(files) {
+  const first = files && files[0]
+  if (!first) return
+  if (first.size > MAX_UPLOAD_BYTES) {
+    toast(`文件体积不能超过 ${MAX_UPLOAD_MB}MB`, 'err')
+    return
+  }
+  fileList.value = [{ name: first.name, size: first.size, raw: first, uid: Date.now() }]
 }
 
-// 上传 PDF / 粘贴文本 / 选已有简历 → 点评
+function onFileRemove() {
+  fileList.value = []
+}
+
 async function startReview() {
   error.value = ''
-  const hasFile = fileList.value.length > 0
-  if (sourceMode.value === 'pdf' && !hasFile) {
-    toast('请先选择一份 PDF 简历', 'err')
+  if (sourceMode.value === 'pdf' && !fileList.value.length) {
+    toast('请先选择一份简历文件', 'err')
     return
   }
   if (sourceMode.value === 'text' && !pastedText.value.trim()) {
@@ -112,7 +143,7 @@ async function startReview() {
     return
   }
   if (sourceMode.value === 'library' && !resumeId.value) {
-    toast('请先选择一份我的简历', 'err')
+    toast('请先选择一份已有简历', 'err')
     return
   }
 
@@ -128,10 +159,8 @@ async function startReview() {
     form.append('focus', focus)
     res = await api('/api/agent/review/upload', { method: 'POST', body: form, timeout: 180000 })
   } else if (sourceMode.value === 'library') {
-    // 直接用库里已有的简历：可指定版本快照，点评结果也能直接对应到这份简历去改
-    const body = { use_llm: llmConfigured.value, open_session: true, focus }
+    const body = { use_llm: llmConfigured.value, open_session: true, focus, resume_id: Number(resumeId.value) }
     if (versionId.value) body.version_id = Number(versionId.value)
-    else body.resume_id = Number(resumeId.value)
     res = await api('/api/agent/review', { method: 'POST', timeout: 180000, body })
   } else {
     res = await api('/api/agent/review', {
@@ -142,7 +171,6 @@ async function startReview() {
         title: titleInput.value.trim(),
         use_llm: llmConfigured.value,
         open_session: true,
-        // 与 PDF 模式语义一致：解析出的结构是否存为简历（存了智能体才有工具可调）
         save: saveAsResume.value,
         focus,
       },
@@ -157,107 +185,50 @@ async function startReview() {
   }
   review.value = res.data
   sessionId.value = res.data.session_id || ''
-  messages.value = []
-  toolCalls.value = []
+  chat.resetLocal()
+  if (saveAsResume.value && sourceMode.value !== 'library') loadResumes()
   toast(res.data.source === 'llm' ? 'AI 点评完成' : '点评完成（规则引擎）', 'ok')
 }
 
-// ---- 从简历库选择 ----
-async function loadResumes() {
-  const res = await api('/api/resumes?limit=200')
-  if (res.ok) resumes.value = Array.isArray(res.data) ? res.data : []
-}
-
-async function onResumeChange() {
-  versionId.value = ''
-  versions.value = []
-  if (!resumeId.value) return
-  const res = await api('/api/resumes/' + resumeId.value + '/versions')
-  if (res.ok) versions.value = Array.isArray(res.data) ? res.data : []
-}
-
-async function sendChat() {
-  const text = chatInput.value.trim()
-  if (!text || sending.value) return
+async function handleSend(text) {
   if (!sessionId.value) {
-    toast('请先上传简历完成点评', 'err')
+    toast('请先完成简历点评', 'err')
     return
   }
-  sending.value = true
-  chatError.value = ''
-  messages.value.push({ id: 'local-' + Date.now(), role: 'user', content: text })
-  chatInput.value = ''
-  scrollChatToBottom()
-
-  // 占位 assistant 消息，实时接收流式 token
-  const assistantMsg = { id: 'stream-' + Date.now(), role: 'assistant', content: '', loading: true }
-  messages.value.push(assistantMsg)
-
-  const res = await streamApi('/api/ai/sessions/' + sessionId.value + '/messages/stream', {
-    body: { content: text },
-  }, (event, data) => {
-    if (event === 'chunk' && data && data.delta) {
-      assistantMsg.content += data.delta
-      scrollChatToBottom()
-    } else if (event === 'tool' && data && data.tool) {
-      toolCalls.value.push(data.tool)
-      scrollChatToBottom()
-    } else if (event === 'done' && data) {
-      assistantMsg.id = data.message?.id || assistantMsg.id
-      assistantMsg.content = data.reply || assistantMsg.content
-      lastSnapshot.value = data.snapshot_version_id || null
-      scrollChatToBottom()
-    } else if (event === 'error' && data && data.error) {
-      chatError.value = data.error
-    }
+  await chat.sendMessage(sessionId.value, text, {
+    onRestoreInput: (raw) => chatPanelRef.value && chatPanelRef.value.restoreInput(raw),
   })
-
-  assistantMsg.loading = false
-  sending.value = false
-  if (!res.ok) {
-    chatError.value = res.error || '发送失败'
-    if (!assistantMsg.content) {
-      const idx = messages.value.indexOf(assistantMsg)
-      if (idx !== -1) messages.value.splice(idx, 1)
-    }
-  }
-  scrollChatToBottom()
 }
 
-function useQuickPrompt(q) {
-  chatInput.value = q
+async function handleResetChat() {
+  chat.resetLocal()
+  if (!effectiveResumeId.value) return
+  const body = {
+    resume_id: Number(effectiveResumeId.value),
+    jd_text: focusInput.value.trim() || '综合优化简历表达与量化成果',
+    job_title: '简历智能体优化',
+  }
+  const res = await api('/api/ai/sessions', { method: 'POST', body })
+  if (res.ok && res.data) {
+    sessionId.value = res.data.id
+    toast('已开启全新对话', 'ok')
+  }
 }
 
 function resetAll() {
+  chat.resetLocal()
   review.value = null
   sessionId.value = ''
-  messages.value = []
-  toolCalls.value = []
-  lastSnapshot.value = null
-  chatInput.value = ''
   error.value = ''
   titleInput.value = ''
   pastedText.value = ''
-  clearFile()
+  fileList.value = []
+  uploadRef.value && uploadRef.value.clearFiles()
 }
 
 function gotoEditor() {
-  const rid = review.value && review.value.resume_id
-  if (rid) router.push('/resumes/' + rid)
+  if (effectiveResumeId.value) router.push('/resumes/' + effectiveResumeId.value)
   else router.push('/resumes')
-}
-
-const TOOL_LABELS = {
-  update_bullet: '改写要点',
-  add_bullet: '新增要点',
-  remove_bullet: '删除要点',
-  update_basics: '更新基本信息',
-  save_version: '保存版本',
-  get_resume_snapshot: '读取简历',
-}
-
-function toolLabel(t) {
-  return TOOL_LABELS[t.name] || t.name
 }
 
 onMounted(async () => {
@@ -267,70 +238,78 @@ onMounted(async () => {
 
 <template>
   <div class="spa-page agent-page">
-    <div class="spa-page-head">
-      <div class="head-text">
-        <div class="spa-page-title"><el-icon class="title-icon"><MagicStick /></el-icon>AI 智能体分析</div>
-        <div class="small muted">
-          上传一份简历，AI 以招聘顾问视角点评并给出修改方案；点评后可继续对话，让智能体直接动手改简历
-        </div>
-      </div>
-      <div class="head-actions">
-        <el-button v-if="hasReviewed" :icon="Refresh" @click="resetAll">重新分析</el-button>
-      </div>
-    </div>
+    <PageHeader
+      title="AI 智能体对话"
+      subtitle="选择或上传一份简历，先获取招聘顾问视角的点评报告，再直接对话让智能体帮你改写落地"
+      :icon="ChatDotRound"
+    >
+      <template #actions>
+        <el-button v-if="hasReviewed && effectiveResumeId" :icon="Document" @click="gotoEditor">
+          在编辑器中打开
+        </el-button>
+        <el-button v-if="hasReviewed" :icon="Refresh" @click="resetAll">重新选择简历</el-button>
+      </template>
+    </PageHeader>
 
     <el-alert
       v-if="!llmConfigured"
-      type="info"
+      type="warning"
       show-icon
       :closable="false"
-      class="mb-3"
-      title="尚未接入大模型，当前使用规则引擎点评"
+      class="mb-4"
     >
-      <div class="llm-guide">
-        <span class="small">接入后点评会更深入、更贴近招聘官视角，智能体也能真正调用工具改简历。</span>
-        <el-button size="small" type="primary" @click="router.push('/settings')">去接入大模型</el-button>
-      </div>
+      <template #title>
+        <span>未配置大模型连接：当前可使用规则点评，配置后将启用招聘官深度点评与智能体对话改简历。</span>
+        <el-button type="primary" link :icon="Setting" class="ml-2" @click="router.push('/settings')">
+          前往配置
+          <el-icon class="el-icon--right"><ArrowRight /></el-icon>
+        </el-button>
+      </template>
     </el-alert>
 
-    <!-- ============ 上传区 ============ -->
-    <el-card v-if="!hasReviewed" class="block-card upload-card" shadow="never">
-      <div class="upload-head">
-        <el-icon :size="30" class="upload-icon"><UploadFilled /></el-icon>
-        <div class="upload-title">上传简历，交给 AI 点评</div>
-        <div class="small muted">支持 PDF，也可以直接粘贴文本。解析后不会长期保存原始文件。</div>
+    <!-- ============ 阶段一：选择 / 上传简历 ============ -->
+    <el-card v-if="!hasReviewed" class="setup-card" shadow="never">
+      <div class="setup-hero">
+        <div class="hero-icon"><el-icon :size="24"><MagicStick /></el-icon></div>
+        <h2 class="hero-title">选择一份简历，开启 AI 顾问点评</h2>
+        <p class="hero-sub">支持直接挑选简历库版本、上传 PDF 或粘贴文本，原始上传文件解析后即自动清理</p>
       </div>
 
-      <el-segmented
-        v-model="sourceMode"
-        :options="[
-          { label: '我的简历', value: 'library' },
-          { label: '上传 PDF', value: 'pdf' },
-          { label: '粘贴文本', value: 'text' },
-        ]"
-        class="mt-3"
-      />
+      <div class="setup-body">
+        <el-segmented v-model="sourceMode" :options="SOURCE_OPTIONS">
+          <template #default="{ item }">
+            <el-icon><component :is="item.icon" /></el-icon>
+            <span>{{ item.label }}</span>
+          </template>
+        </el-segmented>
 
-      <!-- 从简历库选 -->
-      <div v-if="sourceMode === 'library'" class="mt-3">
-        <el-form label-position="top">
+        <!-- 方式 1：我的简历 -->
+        <el-form v-if="sourceMode === 'library'" label-position="top" class="mode-box">
           <el-form-item label="选择简历">
             <el-select
               v-model="resumeId"
-              class="w-full"
-              placeholder="从我的简历里选一份"
+              filterable
+              clearable
+              placeholder="请选择一份简历"
+              style="width: 100%"
               @change="onResumeChange"
             >
               <el-option
                 v-for="r in resumes"
                 :key="r.id"
-                :label="r.title + (r.owner_name ? ' · ' + r.owner_name : '')"
+                :label="`${r.title}${r.owner_name ? ' · ' + r.owner_name : ''}`"
                 :value="String(r.id)"
               />
             </el-select>
           </el-form-item>
-          <el-form-item label="版本（可选，默认用当前内容）">
-            <el-select v-model="versionId" class="w-full" placeholder="当前简历内容" clearable>
+          <el-form-item label="历史版本（可选，默认使用当前内容）" class="mb-0">
+            <el-select
+              v-model="versionId"
+              clearable
+              placeholder="使用当前简历内容"
+              :disabled="!resumeId || !versions.length"
+              style="width: 100%"
+            >
               <el-option
                 v-for="v in versions"
                 :key="v.id"
@@ -339,275 +318,235 @@ onMounted(async () => {
               />
             </el-select>
           </el-form-item>
+          <div class="small muted mt-2">
+            <template v-if="resumes.length">简历库共有 {{ resumes.length }} 份简历可选</template>
+            <template v-else>
+              简历库为空，可直接切换到「上传 PDF」或
+              <el-button link type="primary" @click="router.push('/resumes/new')">新建一份简历</el-button>
+            </template>
+          </div>
         </el-form>
-        <div class="small muted mt-1">
-          {{ resumes.length ? `共 ${resumes.length} 份简历可选` : '还没有简历，去「新建简历」或上传一份' }}
-        </div>
-      </div>
 
-      <div v-else-if="sourceMode === 'pdf'" class="mt-3">
-        <el-upload
-          ref="uploadRef"
-          drag
-          accept=".pdf"
-          :auto-upload="false"
-          :limit="1"
-          :file-list="fileList"
-          :on-change="onFileChange"
-          :on-exceed="() => toast('一次只能分析一份简历', 'err')"
-        >
-          <el-icon class="el-icon--upload"><UploadFilled /></el-icon>
-          <div class="el-upload__text">把 PDF 拖到这里，或<em>点击选择文件</em></div>
-          <template #tip>
-            <div class="small muted mt-1">单个文件不超过 12MB，页数不超过 300 页</div>
-          </template>
-        </el-upload>
-      </div>
-
-      <div v-else class="mt-3">
-        <el-input
-          v-model="pastedText"
-          type="textarea"
-          :rows="12"
-          placeholder="把简历全文粘贴到这里，AI 会先解析结构再点评"
-        />
-      </div>
-
-      <!-- 关注点：可选提示词，让点评更有倾向性 -->
-      <div class="focus-block mt-3">
-        <div class="focus-label">
-          <el-icon><Aim /></el-icon>
-          <span>想让 AI 重点关注什么？</span>
-          <span class="small muted">可选，留空按通用标准点评</span>
-        </div>
-        <el-input
-          v-model="focusInput"
-          type="textarea"
-          :rows="2"
-          resize="none"
-          maxlength="300"
-          show-word-limit
-          placeholder="例如：重点看技术深度和项目含金量 / 我是在校生，按校招标准看 / 想转管理岗"
-        />
-        <div class="focus-presets">
-          <button
-            v-for="(p, i) in FOCUS_PRESETS"
-            :key="i"
-            type="button"
-            class="focus-chip"
-            :class="{ active: focusInput === p }"
-            @click="focusInput = focusInput === p ? '' : p"
+        <!-- 方式 2：上传多格式简历文件 -->
+        <div v-else-if="sourceMode === 'pdf'" class="mode-box">
+          <el-upload
+            ref="uploadRef"
+            v-model:file-list="fileList"
+            drag
+            :auto-upload="false"
+            :limit="1"
+            :accept="SUPPORTED_RESUME_ACCEPT"
+            :on-change="onFileChange"
+            :on-exceed="onFileExceed"
+            :on-remove="onFileRemove"
           >
-            {{ p }}
-          </button>
+            <el-icon class="el-icon--upload"><UploadFilled /></el-icon>
+            <div class="el-upload__text">把简历文件拖到这里，或 <em>点击选择文件</em></div>
+            <template #tip>
+              <div class="small muted mt-1">支持 PDF / Word(.docx) / Markdown / TXT / JSON，单文件不超过 12MB</div>
+            </template>
+          </el-upload>
+        </div>
+
+        <!-- 方式 3：粘贴文本 -->
+        <div v-else class="mode-box">
+          <el-input
+            v-model="pastedText"
+            type="textarea"
+            :rows="7"
+            placeholder="把简历全文粘贴到这里（个人信息、工作经历、项目经历、技能等）…"
+          />
+        </div>
+
+        <!-- 重点关注方向 -->
+        <el-card shadow="never" class="focus-card">
+          <div class="focus-head mb-2">
+            <span class="focus-title">
+              <el-icon><Aim /></el-icon>
+              想让 AI 重点关注什么？
+            </span>
+            <span class="small muted">可选，留空按通用标准全面点评</span>
+          </div>
+          <el-input
+            v-model="focusInput"
+            type="textarea"
+            :rows="2"
+            maxlength="300"
+            show-word-limit
+            placeholder="例如：重点看架构深度与业务数据含金量 / 我是校招生按实习标准评估"
+          />
+          <el-space :size="6" wrap class="mt-2">
+            <el-check-tag
+              v-for="p in FOCUS_PRESETS"
+              :key="p"
+              :checked="focusInput === p"
+              @change="focusInput = focusInput === p ? '' : p"
+            >
+              <el-icon><MagicStick /></el-icon>
+              {{ p }}
+            </el-check-tag>
+          </el-space>
+        </el-card>
+
+        <!-- 保存选项（非简历库模式） -->
+        <div v-if="sourceMode !== 'library'" class="save-row">
+          <el-checkbox v-model="saveAsResume">同时存入我的简历库（存入后智能体可直接动手改写）</el-checkbox>
+          <el-input
+            v-if="saveAsResume"
+            v-model="titleInput"
+            placeholder="自定义简历名称（留空自动生成）"
+            style="max-width: 260px"
+          />
+        </div>
+
+        <el-alert v-if="error" :title="error" type="error" show-icon :closable="false" />
+
+        <div class="start-row">
+          <el-button type="primary" size="large" :icon="MagicStick" :loading="running" @click="startReview">
+            {{ running ? '正在深度分析中…' : '开始 AI 点评' }}
+          </el-button>
         </div>
       </div>
-
-      <div class="upload-options mt-3">
-        <template v-if="sourceMode !== 'library'">
-          <el-input v-model="titleInput" placeholder="简历名称（可选，留空自动用姓名）" class="title-input" />
-          <el-checkbox v-model="saveAsResume">同时存为我的简历</el-checkbox>
-        </template>
-        <el-button type="primary" size="large" :loading="running" :icon="MagicStick" @click="startReview">
-          {{ running ? '分析中…' : '开始 AI 点评' }}
-        </el-button>
-      </div>
-
-      <el-alert v-if="error" :title="error" type="error" show-icon :closable="false" class="mt-3" />
     </el-card>
 
-    <!-- ============ 结果区：点评 + 对话 ============ -->
-    <el-row v-else :gutter="14">
-      <!-- 左：点评 -->
-      <el-col :xs="24" :lg="14">
-        <el-card class="block-card" shadow="never">
-          <div class="score-row">
-            <div class="score-ring">
-              <span class="score-num" :class="scoreClass(review.score)">{{ review.score }}</span>
-            </div>
-            <div class="score-meta">
-              <div class="score-verdict">{{ review.verdict }}</div>
-              <div class="mt-1">
-                <el-tag :type="review.source === 'llm' ? 'success' : 'warning'" effect="light">
-                  {{ review.source === 'llm' ? 'AI 点评' : '规则引擎' }}
-                </el-tag>
-                <el-tag v-if="review.resume && review.resume.title" class="ml-1" effect="plain" size="small">
-                  {{ review.resume.title }}
-                </el-tag>
+    <!-- ============ 阶段二：左侧点评报告 + 右侧流式智能体对话 ============ -->
+    <el-row v-else :gutter="16" class="stack-row">
+      <el-col :xs="24" :lg="13">
+        <div class="report-stack">
+          <el-card shadow="never">
+            <div class="score-hero">
+              <div class="score-badge">
+                <span class="score-num" :class="scoreClass(review.score)">{{ review.score }}</span>
+                <span class="score-unit">分</span>
+              </div>
+              <div class="score-info">
+                <div class="score-verdict">{{ review.verdict }}</div>
+                <div class="row mt-1">
+                  <el-tag :type="review.source === 'llm' ? 'success' : 'warning'" effect="light" size="small">
+                    {{ review.source === 'llm' ? 'AI 深度点评' : '规则引擎点评' }}
+                  </el-tag>
+                  <el-tag v-if="review.resume && review.resume.title" effect="plain" size="small">
+                    {{ review.resume.title }}
+                  </el-tag>
+                </div>
               </div>
             </div>
-          </div>
-          <p class="impression">{{ review.impression }}</p>
-          <el-alert
-            v-for="(w, i) in review.warnings || []"
-            :key="'w' + i"
-            :title="w"
-            type="warning"
-            show-icon
-            :closable="false"
-            class="mb-1"
-          />
-          <div v-if="review.match_ready" class="match-ready">
-            <el-icon><Aim /></el-icon>
-            <span>{{ review.match_ready }}</span>
-          </div>
-        </el-card>
+            <p class="impression">{{ review.impression }}</p>
+            <el-alert
+              v-for="(w, i) in review.warnings || []"
+              :key="'w' + i"
+              :title="w"
+              type="warning"
+              show-icon
+              :closable="false"
+              class="mb-2"
+            />
+            <el-alert
+              v-if="review.match_ready"
+              :title="review.match_ready"
+              type="info"
+              show-icon
+              :closable="false"
+              class="mt-2"
+            />
+          </el-card>
 
-        <!-- 亮点 -->
-        <el-card class="block-card mt-3" shadow="never">
-          <template #header>
-            <div class="card-head"><span class="dot ok"></span><span>亮点（{{ (review.strengths || []).length }}）</span></div>
-          </template>
-          <el-empty v-if="!(review.strengths || []).length" description="暂无" :image-size="56" />
-          <div v-for="(s, i) in review.strengths || []" :key="'s' + i" class="list-item">
-            <el-tag type="success" effect="plain" size="small" class="mr-1">亮点</el-tag>
-            <span class="item-point">{{ s.point }}</span>
-            <div v-if="s.evidence" class="small muted">依据：{{ s.evidence }}</div>
-          </div>
-        </el-card>
-
-        <!-- 问题清单 -->
-        <el-card class="block-card mt-3" shadow="never">
-          <template #header>
-            <div class="card-head"><span class="dot err"></span><span>需要改进（{{ (review.issues || []).length }}）</span></div>
-          </template>
-          <el-empty v-if="!(review.issues || []).length" description="暂无" :image-size="56" />
-          <div v-for="(it, i) in review.issues || []" :key="'i' + i" class="issue-item">
-            <div class="issue-top">
-              <el-tag :type="SEVERITY_TYPE[it.severity] || 'info'" size="small" effect="light">
-                {{ SEVERITY_LABEL[it.severity] || it.severity }}
-              </el-tag>
-              <span class="issue-point">{{ it.point }}</span>
+          <el-card shadow="never">
+            <template #header>
+              <div class="card-head">
+                <el-icon style="color: var(--c-ok)"><CircleCheckFilled /></el-icon>
+                <span>核心亮点（{{ (review.strengths || []).length }}）</span>
+              </div>
+            </template>
+            <el-empty v-if="!(review.strengths || []).length" description="暂无亮点记录" :image-size="56" />
+            <div v-else class="item-list">
+              <el-card v-for="(s, i) in review.strengths || []" :key="'s' + i" shadow="never" class="review-item-card">
+                <div class="ri-head">
+                  <el-tag type="success" effect="light" size="small">亮点</el-tag>
+                  <span class="ri-title">{{ s.point }}</span>
+                </div>
+                <div v-if="s.evidence" class="small muted mt-1">依据：{{ s.evidence }}</div>
+              </el-card>
             </div>
-            <div v-if="it.why" class="issue-why small">
-              <span class="kv">为什么</span>{{ it.why }}
-            </div>
-            <div v-if="it.fix" class="issue-fix small">
-              <span class="kv">怎么改</span>{{ it.fix }}
-            </div>
-          </div>
-        </el-card>
+          </el-card>
 
-        <!-- 行动建议 -->
-        <el-card class="block-card mt-3" shadow="never">
-          <template #header>
-            <div class="card-head"><span class="dot brand"></span><span>优先动作（{{ (review.suggestions || []).length }}）</span></div>
-          </template>
-          <el-empty v-if="!(review.suggestions || []).length" description="暂无" :image-size="56" />
-          <div v-for="(sg, i) in review.suggestions || []" :key="'g' + i" class="sugg-item">
-            <el-tag :type="IMPACT_TYPE[sg.impact] || 'info'" size="small" effect="plain">
-              {{ IMPACT_LABEL[sg.impact] || sg.impact }}
-            </el-tag>
-            <span class="sugg-action">{{ sg.action }}</span>
-          </div>
-        </el-card>
+          <el-card shadow="never">
+            <template #header>
+              <div class="card-head">
+                <el-icon style="color: var(--c-danger)"><WarningFilled /></el-icon>
+                <span>需要改进（{{ (review.issues || []).length }}）</span>
+              </div>
+            </template>
+            <el-empty v-if="!(review.issues || []).length" description="暂未发现明显问题" :image-size="56" />
+            <div v-else class="item-list">
+              <el-card v-for="(it, i) in review.issues || []" :key="'i' + i" shadow="never" class="review-item-card">
+                <div class="ri-head">
+                  <el-tag :type="SEVERITY_TYPE[it.severity] || 'info'" size="small" effect="light">
+                    {{ SEVERITY_LABEL[it.severity] || it.severity }}
+                  </el-tag>
+                  <span class="ri-title">{{ it.point }}</span>
+                </div>
+                <div v-if="it.why" class="ri-detail small">
+                  <el-tag size="small" type="info" effect="plain" class="mr-1">原因</el-tag>
+                  {{ it.why }}
+                </div>
+                <div v-if="it.fix" class="ri-detail small">
+                  <el-tag size="small" type="success" effect="light" class="mr-1">建议</el-tag>
+                  {{ it.fix }}
+                </div>
+              </el-card>
+            </div>
+          </el-card>
 
-        <div v-if="review.resume_id" class="mt-3">
-          <el-button type="primary" plain :icon="Document" @click="gotoEditor">去编辑器查看这份简历</el-button>
+          <el-card shadow="never">
+            <template #header>
+              <div class="card-head">
+                <el-icon style="color: var(--c-brand)"><Flag /></el-icon>
+                <span>优先动作（{{ (review.suggestions || []).length }}）</span>
+              </div>
+            </template>
+            <el-empty v-if="!(review.suggestions || []).length" description="暂无优先动作" :image-size="56" />
+            <div v-else class="item-list">
+              <div v-for="(sg, i) in review.suggestions || []" :key="'g' + i" class="sugg-row">
+                <el-tag :type="IMPACT_TYPE[sg.impact] || 'info'" size="small" effect="light">
+                  {{ IMPACT_LABEL[sg.impact] || sg.impact }}
+                </el-tag>
+                <span class="sugg-text">{{ sg.action }}</span>
+              </div>
+            </div>
+          </el-card>
         </div>
       </el-col>
 
-      <!-- 右：智能体对话 -->
-      <el-col :xs="24" :lg="10">
-        <el-card class="block-card chat-panel" shadow="never">
+      <el-col :xs="24" :lg="11">
+        <el-card class="chat-card" shadow="never">
           <template #header>
-            <div class="chat-head">
-              <div class="card-head">
-                <el-icon class="brand-icon"><MagicStick /></el-icon>
-                <span>让智能体帮你改</span>
-              </div>
-              <el-button size="small" text :icon="RefreshRight" :disabled="sending" @click="messages = []; toolCalls = []; lastSnapshot = null">
-                清空对话
-              </el-button>
+            <div class="card-head">
+              <el-icon style="color: var(--c-brand)"><MagicStick /></el-icon>
+              <span>智能体改简历助手</span>
+              <div class="head-spacer" />
+              <el-tag v-if="effectiveResumeId" size="small" type="success" effect="light">可直写简历</el-tag>
+              <el-tag v-else size="small" type="info" effect="light">只读模式</el-tag>
             </div>
           </template>
-
-          <el-alert v-if="chatError" :title="chatError" type="error" show-icon :closable="false" class="mb-2" />
-          <el-alert
-            v-if="!sessionId"
-            type="info"
-            show-icon
-            :closable="false"
-            title="会话未就绪，请重新分析一次"
-            class="mb-2"
+          <AiChatPanel
+            ref="chatPanelRef"
+            :timeline="chat.timeline.value"
+            :sending="chat.sending.value"
+            :disabled="!llmConfigured || !sessionId"
+            :can-edit-resume="!!effectiveResumeId"
+            :resume-id="effectiveResumeId"
+            :snapshot-version-id="chat.lastSnapshot.value"
+            :chat-error="chat.chatError.value"
+            :quick-prompts="QUICK_PROMPTS"
+            empty-title="直接告诉我怎么改，我会调用工具落库"
+            empty-hint="每次改写前会自动保存快照，随时支持查看 Diff 或整轮撤销"
+            reset-label="开启新对话"
+            @send="handleSend"
+            @stop="chat.stop"
+            @reset="handleResetChat"
+            @undone="chat.lastSnapshot.value = null"
           />
-
-          <div ref="chatScrollRef" class="chat-messages">
-            <div v-if="!messages.length && !toolCalls.length" class="chat-empty">
-              <el-icon :size="24"><MagicStick /></el-icon>
-              <div class="small muted">点评看完了？直接告诉智能体你想怎么改，它会写进简历：</div>
-              <div class="quick-prompts">
-                <button
-                  v-for="(q, i) in QUICK_PROMPTS"
-                  :key="i"
-                  type="button"
-                  class="quick-prompt"
-                  :disabled="sending || !llmConfigured || !sessionId"
-                  @click="useQuickPrompt(q)"
-                >
-                  {{ q }}
-                </button>
-              </div>
-            </div>
-
-            <div v-for="(t, i) in toolCalls" :key="'t' + i" class="tool-item" :class="{ failed: !t.ok }">
-              <el-icon class="tool-icon">
-                <component :is="t.ok ? CircleCheckFilled : CircleCloseFilled" />
-              </el-icon>
-              <div class="tool-body">
-                <div class="tool-title">
-                  {{ toolLabel(t) }}
-                  <el-tag size="small" :type="t.ok ? 'success' : 'danger'" effect="plain">
-                    {{ t.ok ? '已执行' : '失败' }}
-                  </el-tag>
-                </div>
-                <div v-if="t.result && (t.result.message || t.result.error)" class="small muted">
-                  {{ t.result.message || t.result.error }}
-                </div>
-                <div v-if="t.result && t.result.new && t.result.old" class="small tool-diff">
-                  <span class="old">{{ t.result.old }}</span>
-                  <span class="arrow">↓</span>
-                  <span class="new">{{ t.result.new }}</span>
-                </div>
-              </div>
-            </div>
-
-            <div v-for="(m, i) in messages" :key="m.id || i" class="msg" :class="m.role">
-              <div class="bubble">{{ m.content }}</div>
-            </div>
-            <div v-if="sending" class="msg assistant">
-              <div class="bubble typing">思考中<span class="dots"><i></i><i></i><i></i></span></div>
-            </div>
-          </div>
-
-          <AiUndoBar
-            v-if="lastSnapshot && review && review.resume_id"
-            :resume-id="review.resume_id"
-            :version-id="lastSnapshot"
-            class="mb-2"
-            @undone="lastSnapshot = null"
-          />
-
-          <div class="chat-input">
-            <el-input
-              v-model="chatInput"
-              type="textarea"
-              :rows="3"
-              resize="none"
-              placeholder="想让 AI 怎么改？（Ctrl+Enter 发送）"
-              :disabled="!llmConfigured || !sessionId || sending"
-              @keydown.ctrl.enter="sendChat"
-            />
-            <el-button
-              type="primary"
-              :loading="sending"
-              :disabled="!llmConfigured || !sessionId || !chatInput.trim()"
-              @click="sendChat"
-            >
-              发送
-            </el-button>
-          </div>
-          <div class="small muted chat-tip">智能体会把改动直接写进简历，可在时间线查看</div>
         </el-card>
       </el-col>
     </el-row>
@@ -615,512 +554,215 @@ onMounted(async () => {
 </template>
 
 <style scoped>
-.title-icon {
-  margin-right: 6px;
-  color: var(--c-brand, #1f4e79);
+.setup-card {
+  max-width: 780px;
+  margin: 0 auto;
 }
 
-.head-actions {
+.setup-hero {
+  text-align: center;
+  padding: 8px 0 18px;
+}
+
+.hero-icon {
+  width: 52px;
+  height: 52px;
+  margin: 0 auto 12px;
+  border-radius: 16px;
+  display: grid;
+  place-items: center;
+  background: linear-gradient(135deg, var(--c-brand-soft) 0%, #d4e6f9 100%);
+  color: var(--c-brand);
+}
+
+.hero-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--c-ink);
+}
+
+.hero-sub {
+  margin: 6px 0 0;
+  font-size: 13px;
+  color: var(--c-ink-soft);
+}
+
+.setup-body {
   display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.focus-card {
+  background: var(--c-surface-2);
+}
+
+.focus-card :deep(.el-card__body) {
+  padding: 14px 16px;
+}
+
+.focus-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
-.mt-1 {
+.focus-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--c-ink);
+}
+
+.focus-title .el-icon {
+  color: var(--c-brand);
+}
+
+.save-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.start-row {
+  display: flex;
+  justify-content: flex-start;
+  padding-top: 4px;
+}
+
+.report-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.score-hero {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.score-badge {
+  width: 78px;
+  height: 78px;
+  flex: 0 0 78px;
+  border-radius: 20px;
+  display: flex;
+  align-items: baseline;
+  justify-content: center;
+  gap: 2px;
+  padding-top: 22px;
+  background: var(--c-surface-2);
+  border: 1px solid var(--c-line-soft);
+}
+
+.score-badge .score-num {
+  font-size: 30px;
+}
+
+.score-unit {
+  font-size: 12px;
+  color: var(--c-ink-faint);
+}
+
+.score-verdict {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--c-ink);
+}
+
+.impression {
+  margin: 14px 0 12px;
+  font-size: 13.5px;
+  line-height: 1.7;
+  color: var(--c-ink-2);
+}
+
+.item-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.review-item-card {
+  background: var(--c-surface-2);
+}
+
+.review-item-card :deep(.el-card__body) {
+  padding: 10px 14px;
+}
+
+.ri-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ri-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--c-ink);
+}
+
+.ri-detail {
   margin-top: 6px;
-}
-
-.mt-3 {
-  margin-top: 14px;
-}
-
-.mb-1 {
-  margin-bottom: 6px;
-}
-
-.mb-2 {
-  margin-bottom: 8px;
-}
-
-.mb-3 {
-  margin-bottom: 14px;
-}
-
-.ml-1 {
-  margin-left: 6px;
+  color: var(--c-ink-2);
+  line-height: 1.6;
 }
 
 .mr-1 {
   margin-right: 6px;
 }
 
-.llm-guide {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-  margin-top: 4px;
+.ml-2 {
+  margin-left: 8px;
 }
 
-.block-card {
-  border-radius: 12px;
-}
-
-/* 上传区 */
-.upload-card {
-  max-width: 860px;
-  margin: 0 auto;
-}
-
-.upload-head {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 6px;
-  text-align: center;
-  padding: 8px 0 4px;
-}
-
-.upload-icon {
-  color: var(--c-brand, #1f4e79);
-}
-
-.upload-title {
-  font-size: 17px;
-  font-weight: 700;
-  color: var(--c-ink, #16202b);
-}
-
-.upload-options {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.title-input {
-  max-width: 280px;
-}
-
-.w-full {
-  width: 100%;
-}
-
-/* ---- 关注点输入区 ---- */
-.focus-block {
-  padding: 14px 16px;
-  border-radius: 12px;
-  background: linear-gradient(180deg, #f8fbff 0%, #f3f7fc 100%);
-  border: 1px solid var(--c-brand-line, #cfe0f2);
-}
-
-.focus-label {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-bottom: 8px;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--c-brand, #1f4e79);
-}
-
-.focus-label .small.muted {
-  font-weight: 400;
-  margin-left: auto;
-  color: var(--c-ink-faint, #8b96a3);
-}
-
-.focus-presets {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 7px;
-  margin-top: 10px;
-}
-
-.focus-chip {
-  padding: 5px 12px;
-  border-radius: 999px;
-  border: 1px solid var(--c-line, #dde3ea);
-  background: #fff;
-  font-size: 12.5px;
-  color: var(--c-ink-2, #3d4a58);
-  cursor: pointer;
-  transition: all 0.16s ease;
-  white-space: nowrap;
-}
-
-.focus-chip:hover {
-  border-color: var(--c-brand, #1f4e79);
-  color: var(--c-brand, #1f4e79);
-  background: var(--c-brand-soft, #e8f0f8);
-  transform: translateY(-1px);
-}
-
-.focus-chip.active {
-  border-color: var(--c-brand, #1f4e79);
-  background: var(--c-brand, #1f4e79);
-  color: #fff;
-  box-shadow: 0 2px 8px rgba(31, 78, 121, 0.25);
-}
-
-/* 点评结果 */
-.card-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-weight: 650;
-}
-
-.brand-icon {
-  color: var(--c-brand, #1f4e79);
-}
-
-.score-row {
-  display: flex;
-  align-items: center;
-  gap: 18px;
-}
-
-.score-ring {
-  width: 84px;
-  height: 84px;
-  border-radius: 50%;
-  border: 3px solid var(--c-line, #dde3ea);
-  display: grid;
-  place-items: center;
-  flex: 0 0 84px;
-}
-
-.score-num {
-  font-size: 28px;
-  font-weight: 750;
-  line-height: 1;
-}
-
-.score-num.ok {
-  color: var(--c-ok, #1c7c54);
-}
-
-.score-num.mid {
-  color: var(--c-warn, #a8620a);
-}
-
-.score-num.bad {
-  color: var(--c-danger, #b3261e);
-}
-
-.score-verdict {
-  font-size: 15px;
-  font-weight: 650;
-}
-
-.impression {
-  margin: 12px 0 8px;
-  line-height: 1.8;
-  color: var(--c-ink-2, #3d4a58);
-}
-
-.match-ready {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 8px;
-  padding: 8px 12px;
-  border-radius: 8px;
-  background: var(--c-surface-2, #f7f9fc);
-  font-size: 13px;
-  color: var(--c-brand, #1f4e79);
-}
-
-.list-item {
-  padding: 6px 0;
-  border-bottom: 1px dashed var(--c-line-soft, #e8edf2);
-}
-
-.list-item:last-child {
-  border-bottom: none;
-}
-
-.item-point {
-  font-weight: 550;
-}
-
-.issue-item {
-  padding: 10px 0;
-  border-bottom: 1px dashed var(--c-line-soft, #e8edf2);
-}
-
-.issue-item:last-child {
-  border-bottom: none;
-}
-
-.issue-top {
+.sugg-row {
   display: flex;
   align-items: flex-start;
-  gap: 6px;
-}
-
-.issue-point {
-  flex: 1;
-  min-width: 0;
-  font-weight: 550;
-  font-size: 13px;
-  line-height: 1.5;
-  word-break: break-word;
-}
-
-.issue-why,
-.issue-fix {
-  margin-top: 5px;
-  line-height: 1.6;
-  color: var(--c-ink-2, #3d4a58);
-  padding-left: 2px;
-}
-
-.issue-fix {
-  color: var(--c-ok, #1c7c54);
-}
-
-.kv {
-  display: inline-block;
-  min-width: 40px;
-  font-weight: 600;
-  color: var(--c-ink-faint, #8b96a3);
-  margin-right: 4px;
-}
-
-.sugg-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 0;
-}
-
-.sugg-action {
-  font-size: 13px;
-}
-
-/* 对话区 */
-.chat-panel {
-  position: sticky;
-  top: 16px;
-}
-
-.chat-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.chat-messages {
-  height: 420px;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
   gap: 10px;
-  padding: 4px 2px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--c-line-soft);
 }
 
-.chat-empty {
+.sugg-row:last-child {
+  border-bottom: none;
+}
+
+.sugg-text {
+  font-size: 13.5px;
+  color: var(--c-ink);
+  line-height: 1.55;
+}
+
+.chat-card {
+  position: sticky;
+  top: calc(var(--topbar-h, 56px) + 16px);
+  height: calc(100vh - var(--topbar-h, 56px) - 44px);
   display: flex;
   flex-direction: column;
-  align-items: center;
-  gap: 8px;
-  padding: 18px 8px;
-  text-align: center;
-  color: var(--c-ink-faint, #8b96a3);
 }
 
-.quick-prompts {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  width: 100%;
-  margin-top: 4px;
-}
-
-.quick-prompt {
-  width: 100%;
-  text-align: left;
-  padding: 8px 12px;
-  border-radius: 8px;
-  border: 1px solid var(--c-line, #dde3ea);
-  background: #fff;
-  font-size: 12.5px;
-  color: var(--c-ink-2, #3d4a58);
-  cursor: pointer;
-  transition: border-color 0.14s ease, background 0.14s ease;
-}
-
-.quick-prompt:hover:not(:disabled) {
-  border-color: var(--c-brand, #1f4e79);
-  background: var(--c-surface-2, #f7f9fc);
-}
-
-.quick-prompt:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-.msg {
-  display: flex;
-}
-
-.msg.user {
-  justify-content: flex-end;
-}
-
-.msg .bubble {
-  max-width: 88%;
-  padding: 8px 12px;
-  border-radius: 12px;
-  line-height: 1.7;
-  font-size: 13px;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.msg.user .bubble {
-  background: var(--c-brand, #1f4e79);
-  color: #fff;
-  border-bottom-right-radius: 4px;
-}
-
-.msg.assistant .bubble {
-  background: var(--c-surface-3, #f2f5f8);
-  border-bottom-left-radius: 4px;
-}
-
-.msg .bubble.typing {
-  color: var(--c-ink-faint, #8b96a3);
-}
-
-.dots {
-  display: inline-flex;
-  gap: 3px;
-  margin-left: 4px;
-}
-
-.dots i {
-  width: 4px;
-  height: 4px;
-  border-radius: 50%;
-  background: currentColor;
-  animation: blink 1s infinite ease-in-out;
-}
-
-.dots i:nth-child(2) {
-  animation-delay: 0.15s;
-}
-
-.dots i:nth-child(3) {
-  animation-delay: 0.3s;
-}
-
-@keyframes blink {
-  0%,
-  80%,
-  100% {
-    opacity: 0.25;
-  }
-  40% {
-    opacity: 1;
-  }
-}
-
-.tool-item {
-  display: flex;
-  gap: 8px;
-  padding: 8px 10px;
-  border-radius: 10px;
-  background: var(--c-ok-soft, #e6f4ee);
-  border: 1px solid var(--c-ok-line, #c4e3d5);
-}
-
-.tool-item.failed {
-  background: var(--c-danger-soft, #fbeaea);
-  border-color: var(--c-danger-line, #f0c9c6);
-}
-
-.tool-icon {
-  color: var(--c-ok, #1c7c54);
-  flex: none;
-  margin-top: 1px;
-}
-
-.tool-item.failed .tool-icon {
-  color: var(--c-danger, #b3261e);
-}
-
-.tool-body {
-  min-width: 0;
+.chat-card :deep(.el-card__body) {
   flex: 1;
-}
-
-.tool-title {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--c-ink-2, #3d4a58);
-}
-
-.tool-diff {
-  margin-top: 3px;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
 }
 
-.tool-diff .old {
-  color: var(--c-ink-faint, #8b96a3);
-  text-decoration: line-through;
-}
-
-.tool-diff .arrow {
-  color: var(--c-ink-faint, #8b96a3);
-}
-
-.tool-diff .new {
-  color: var(--c-ink, #16202b);
-  font-weight: 500;
-}
-
-.chat-input {
-  display: flex;
-  align-items: flex-end;
-  gap: 8px;
-  margin-top: 10px;
-}
-
-.chat-tip {
-  margin-top: 6px;
-}
-
-.dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  display: inline-block;
-}
-
-.dot.ok {
-  background: var(--c-ok, #1c7c54);
-}
-
-.dot.err {
-  background: var(--c-danger, #b3261e);
-}
-
-.dot.brand {
-  background: var(--c-brand, #1f4e79);
-}
-
-@media (max-width: 1200px) {
-  .chat-panel {
+@media (max-width: 992px) {
+  .chat-card {
     position: static;
-    margin-top: 14px;
+    height: 620px;
   }
 }
 </style>

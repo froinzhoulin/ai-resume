@@ -9,7 +9,6 @@ import json
 import math
 import threading
 import time
-from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -29,7 +28,7 @@ class SemanticSession:
     """一次分析或排序的 Embedding 生命周期与故障快速回退边界。"""
 
     cfg: dict[str, Any] | None = None
-    budget_seconds: float = DEFAULT_BUDGET_SECONDS
+    budget_seconds: float | None = None
     started: float = field(default_factory=time.monotonic)
     remote_enabled: bool = field(init=False)
     remote_failed: bool = False
@@ -51,18 +50,20 @@ class SemanticSession:
         llm_cfg = self.cfg.get("llm") or {}
         self.base_url = str(emb.get("base_url") or llm_cfg.get("base_url") or "").strip()
         self.api_key = str(emb.get("api_key") or llm_cfg.get("api_key") or "").strip()
-        configured_budget = emb.get("budget_seconds", DEFAULT_BUDGET_SECONDS)
+        raw_budget = emb.get("budget_seconds", DEFAULT_BUDGET_SECONDS) if self.budget_seconds is None else self.budget_seconds
         try:
-            self.budget_seconds = clamp(float(configured_budget), 5.0, 600.0)
+            self.budget_seconds = clamp(float(raw_budget), 5.0, 600.0)
         except (TypeError, ValueError):
             self.budget_seconds = DEFAULT_BUDGET_SECONDS
 
     def similarity(self, resume_text: str, jd_text: str) -> tuple[float, dict[str, Any]]:
         cos_sim: float | None = None
+        used_remote = False
         if self.remote_enabled and not self.remote_failed and resume_text.strip() and jd_text.strip():
             try:
                 left, right = self._vector(resume_text), self._vector(jd_text)
                 cos_sim = llm.cosine_embedding(left, right)
+                used_remote = True
             except Exception as exc:  # noqa: BLE001 - 可选增强失败统一降级
                 self.remote_failed = True
                 self.fallback_reason = str(exc)[:240]
@@ -80,7 +81,6 @@ class SemanticSession:
         }
         skill_ratio = len(hit) / len(jd_terms) if jd_terms else 0.0
         score = round(clamp((0.55 * cos_sim + 0.45 * skill_ratio) * 100 * 1.35, 0, 100), 1)
-        used_remote = self.remote_enabled and not self.remote_failed
         details = {
             "semantic_mode": "embedding" if used_remote else "tfidf",
             "embedding_model": self.model if used_remote else "",
@@ -169,14 +169,6 @@ def semantic_similarity_details(resume_text: str, jd_text: str) -> tuple[float, 
     return SemanticSession().similarity(resume_text, jd_text)
 
 
-def persistent_vectors(texts: Iterable[str], session: SemanticSession) -> None:
-    """可选预热入口：复用会话的缓存与故障边界。"""
-    for text in texts:
-        if session.remote_failed:
-            return
-        session._vector(text)
-
-
 def _load_persistent(cache_key: str, text_hash: str) -> list[float] | None:
     with _CACHE_LOCK:
         row = db.query_one("SELECT vector, text_hash FROM embedding_cache WHERE cache_key = ?", (cache_key,))
@@ -196,7 +188,8 @@ def _save_persistent(cache_key: str, provider: str, model: str, text_hash: str, 
     with _CACHE_LOCK:
         db.execute(
             "INSERT INTO embedding_cache (cache_key, provider, model, text_hash, vector, created_at, accessed_at)"
-            " VALUES (?,?,?,?,?,?,?) ON CONFLICT(cache_key) DO UPDATE SET accessed_at=excluded.accessed_at",
+            " VALUES (?,?,?,?,?,?,?) ON CONFLICT(cache_key) DO UPDATE SET"
+            " vector=excluded.vector, text_hash=excluded.text_hash, accessed_at=excluded.accessed_at",
             (cache_key, provider, model, text_hash, json.dumps(vector), ts, ts),
         )
         count = db.query_one("SELECT COUNT(*) AS c FROM embedding_cache")["c"]

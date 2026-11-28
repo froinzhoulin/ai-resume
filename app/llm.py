@@ -5,9 +5,11 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -18,9 +20,33 @@ from typing import Any
 from . import config, db
 from .utils import now_iso
 
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+_METADATA_HOSTS = {"169.254.169.254", "100.100.100.200", "metadata.google.internal", "metadata.goog"}
+_VERSIONED_ROOT_RE = re.compile(r"/v\d+(?:beta\d*|alpha\d*)?(?:/openai)?$", re.IGNORECASE)
+_EMBEDDING_LOCK = threading.Lock()
+
 
 class LLMError(RuntimeError):
     pass
+
+
+def _read_limited(resp: Any, limit: int = MAX_RESPONSE_BYTES) -> bytes:
+    """安全读取响应体并限制上限；兼容测试中无参 read() mock。"""
+    try:
+        data = resp.read(limit + 1)
+    except TypeError:
+        data = resp.read()
+    if len(data) > limit:
+        raise LLMError("远端响应体超过大小上限")
+    return data
+
+
+def _read_error_body(exc: urllib.error.HTTPError, limit: int = 4096) -> str:
+    try:
+        raw = exc.read(limit)
+    except TypeError:
+        raw = exc.read()
+    return raw.decode("utf-8", "replace")
 
 
 def llm_settings() -> dict[str, Any]:
@@ -32,19 +58,32 @@ def is_configured() -> bool:
     return bool((cfg.get("base_url") or "").strip() and (cfg.get("model") or "").strip())
 
 
+def _origin_key(url: str) -> tuple[str, str, int] | None:
+    raw = (url or "").strip()
+    if not raw:
+        return None
+    parts = urllib.parse.urlsplit(raw)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return None
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    return (parts.scheme.lower(), parts.hostname.lower(), port)
+
+
 def _normalize_base(base_url: str) -> str:
     base = (base_url or "").strip().rstrip("/")
     if not base:
         raise LLMError("未配置 Base URL")
     # urlopen 会照单全收 file:// 等 scheme，等于把本地文件读回来当响应。
     parts = urllib.parse.urlsplit(base)
-    if parts.scheme not in ("http", "https") or not parts.netloc or parts.query or parts.fragment:
+    if parts.scheme not in ("http", "https") or not parts.netloc or not parts.hostname or parts.query or parts.fragment:
         raise LLMError(f"Base URL 仅支持不带查询参数的 http/https 地址：{base}")
+    if parts.hostname.lower() in _METADATA_HOSTS:
+        raise LLMError(f"Base URL 不允许指向云元数据地址：{base}")
     return base
 
 
 def _api_root(base_url: str) -> str:
-    """统一剥离已知端点；/v1 后的兼容路径截到 /v1，避免重复拼接。"""
+    """统一剥离已知端点；保留 /v1、/v3、/v4、/v1beta/openai 等版本化前缀。"""
     base = _normalize_base(base_url)
     for suffix in ("/chat/completions", "/completions", "/models", "/embeddings"):
         if base.endswith(suffix):
@@ -57,7 +96,8 @@ def _api_root(base_url: str) -> str:
 
 def _service_endpoint(base_url: str, endpoint: str) -> str:
     root = _api_root(base_url)
-    if root.endswith("/v1") or "/v1/" in root:
+    path = urllib.parse.urlsplit(root).path.rstrip("/")
+    if _VERSIONED_ROOT_RE.search(path):
         return f"{root}/{endpoint}"
     return f"{root}/v1/{endpoint}"
 
@@ -66,12 +106,21 @@ def _endpoint(base_url: str) -> str:
     return _service_endpoint(base_url, "chat/completions")
 
 
+_MAX_AUDIT_ROWS = 2000
+
+
 def _audit(scene: str, model: str, ok: bool, duration_ms: int, error: str = "") -> None:
     try:
-        db.execute(
+        cur = db.execute(
             "INSERT INTO llm_calls (scene, model, ok, duration_ms, error, created_at) VALUES (?,?,?,?,?,?)",
             (scene, model, 1 if ok else 0, duration_ms, error[:400], now_iso()),
         )
+        row_id = int(cur.lastrowid or 0)
+        if row_id and row_id % 50 == 0:
+            db.execute(
+                "DELETE FROM llm_calls WHERE id <= (SELECT id FROM llm_calls ORDER BY id DESC LIMIT 1 OFFSET ?)",
+                (_MAX_AUDIT_ROWS,),
+            )
     except Exception:  # noqa: BLE001
         pass
 
@@ -94,6 +143,7 @@ def stream_chat(
     *,
     scene: str = "generic",
     max_tokens: int = 1200,
+    tools: list[dict[str, Any]] | None = None,
     timeout: float | None = None,
 ) -> Iterator[str]:
     """流式调用 OpenAI 兼容接口，逐 chunk 产生文本。"""
@@ -107,6 +157,9 @@ def stream_chat(
         "max_tokens": max_tokens,
         "stream": True,
     }
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     if cfg.get("api_key"):
@@ -118,7 +171,7 @@ def stream_chat(
     try:
         resp = urllib.request.urlopen(request, timeout=effective_timeout)
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")[:300]
+        detail = _read_error_body(exc)[:300]
         _audit(scene, str(cfg.get("model")), False, int((time.perf_counter() - started) * 1000), f"HTTP {exc.code}: {detail}")
         raise LLMError(f"LLM 返回 HTTP {exc.code}：{detail}") from exc
     except Exception as exc:
@@ -126,27 +179,33 @@ def stream_chat(
         raise LLMError(f"LLM 调用失败：{exc}") from exc
 
     full_chunks: list[str] = []
-    with resp:
-        for raw_line in resp:
-            line = raw_line.decode("utf-8", "replace").strip()
-            if not line:
-                continue
-            if line.startswith("data:"):
-                payload_str = line[5:].strip()
-                if payload_str == "[DONE]":
-                    break
-                try:
-                    chunk_data = json.loads(payload_str)
-                    choices = chunk_data.get("choices") or []
-                    if not choices:
-                        continue
-                    delta = choices[0].get("delta", {})
-                    content_piece = delta.get("content") or ""
-                    if content_piece:
-                        full_chunks.append(content_piece)
-                        yield content_piece
-                except (json.JSONDecodeError, KeyError, IndexError, TypeError):
+    try:
+        with resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", "replace").strip()
+                if not line:
                     continue
+                if line.startswith("data:"):
+                    payload_str = line[5:].strip()
+                    if payload_str == "[DONE]":
+                        break
+                    try:
+                        chunk_data = json.loads(payload_str)
+                        choices = chunk_data.get("choices") or []
+                        if not choices or not isinstance(choices[0], dict):
+                            continue
+                        delta = choices[0].get("delta") or {}
+                        if not isinstance(delta, dict):
+                            continue
+                        content_piece = delta.get("content") or ""
+                        if content_piece:
+                            full_chunks.append(content_piece)
+                            yield content_piece
+                    except (json.JSONDecodeError, KeyError, IndexError, TypeError, AttributeError):
+                        continue
+    except Exception as exc:
+        _audit(scene, str(cfg.get("model")), False, int((time.perf_counter() - started) * 1000), str(exc))
+        raise LLMError(f"LLM 流式读取失败：{exc}") from exc
 
     _audit(scene, str(cfg.get("model")), True, int((time.perf_counter() - started) * 1000))
 
@@ -192,9 +251,9 @@ def chat_with_tools(
     try:
         effective_timeout = float(timeout) if timeout is not None else float(cfg.get("timeout") or 60)
         with urllib.request.urlopen(request, timeout=effective_timeout) as resp:
-            body = json.loads(resp.read().decode("utf-8", "replace"))
+            body = json.loads(_read_limited(resp).decode("utf-8", "replace"))
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")[:300]
+        detail = _read_error_body(exc)[:300]
         _audit(scene, str(cfg.get("model")), False, int((time.perf_counter() - started) * 1000), f"HTTP {exc.code}: {detail}")
         raise LLMError(f"LLM 返回 HTTP {exc.code}：{detail}") from exc
     except Exception as exc:
@@ -320,12 +379,23 @@ def list_models(
     - 按 id 排序，优先把常见对话模型排在前面
     """
     cfg = llm_settings()
-    base = (base_url or cfg.get("base_url") or "").strip()
-    key = (api_key or cfg.get("api_key") or "").strip()
+    saved_base = (cfg.get("base_url") or "").strip()
+    saved_key = (cfg.get("api_key") or "").strip()
+    req_base = (base_url or "").strip()
+    base = req_base or saved_base
     if not base:
         raise LLMError("请先填写 Base URL")
 
     url = _models_endpoint(base)
+    raw_key = (api_key or "").strip()
+    if raw_key and not raw_key.startswith("*"):
+        key = raw_key
+    else:
+        # 仅在未更换目标主机（或未传 base_url 使用默认配置）时回退已保存的 API Key，
+        # 防止任意传入第三方 base_url 窃取已保存的密钥。
+        same_origin = (not req_base) or (bool(saved_base) and _origin_key(base) == _origin_key(saved_base))
+        key = saved_key if same_origin else ""
+
     headers = {"Accept": "application/json"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
@@ -334,9 +404,9 @@ def list_models(
     started = time.perf_counter()
     try:
         with urllib.request.urlopen(request, timeout=timeout) as resp:
-            payload = json.loads(resp.read().decode("utf-8", "replace"))
+            payload = json.loads(_read_limited(resp).decode("utf-8", "replace"))
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")[:200]
+        detail = _read_error_body(exc)[:200]
         _audit("list_models", "-", False, int((time.perf_counter() - started) * 1000), f"HTTP {exc.code}: {detail}")
         if exc.code in (401, 403):
             raise LLMError(f"认证失败（HTTP {exc.code}）：请检查 API Key 是否正确") from exc
@@ -412,15 +482,17 @@ def cosine_embedding(v1: list[float], v2: list[float]) -> float:
 _EMBEDDING_CACHE: dict[tuple[str, str, str, str], list[float]] = {}
 
 
+def clear_embedding_cache() -> None:
+    with _EMBEDDING_LOCK:
+        _EMBEDDING_CACHE.clear()
+
+
 def embedding_cache_key(text: str, *, model: str, base_url: str, api_key: str = "") -> tuple[str, str, str, str]:
     """内存缓存隔离服务端点、模型、账户和文本；Key 仅存不可逆摘要。"""
-    import hashlib
-
     endpoint = _embeddings_endpoint(base_url).lower()
     account = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16] if api_key else "anonymous"
     text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
     return endpoint, model, account, text_hash
-
 
 
 def get_embedding(
@@ -453,9 +525,9 @@ def get_embedding(
     req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read()
+            body = _read_limited(resp)
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")[:200]
+        detail = _read_error_body(exc)[:200]
         _audit(
             "embedding",
             effective_model,
@@ -490,11 +562,29 @@ def cached_embedding(
     timeout: float = 15,
 ) -> list[float]:
     """内存缓存的向量生成；密钥只参与摘要，不作为缓存内容保存。"""
-    cache_key = embedding_cache_key(text, model=model, base_url=base_url, api_key=api_key)
-    if cache_key in _EMBEDDING_CACHE:
-        return _EMBEDDING_CACHE[cache_key]
-    vec = get_embedding(text, model=model, base_url=base_url, api_key=api_key, timeout=timeout)
-    if len(_EMBEDDING_CACHE) >= 1000:
-        _EMBEDDING_CACHE.clear()
-    _EMBEDDING_CACHE[cache_key] = vec
+    cfg = llm_settings()
+    effective_base = (base_url or cfg.get("base_url") or "").strip()
+    effective_key = (api_key or cfg.get("api_key") or "").strip()
+    effective_model = (model or "text-embedding-3-small").strip()
+    cache_key = embedding_cache_key(
+        text,
+        model=effective_model,
+        base_url=effective_base,
+        api_key=effective_key,
+    )
+    with _EMBEDDING_LOCK:
+        cached = _EMBEDDING_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    vec = get_embedding(
+        text,
+        model=effective_model,
+        base_url=effective_base,
+        api_key=effective_key,
+        timeout=timeout,
+    )
+    with _EMBEDDING_LOCK:
+        if len(_EMBEDDING_CACHE) >= 1000:
+            _EMBEDDING_CACHE.clear()
+        _EMBEDDING_CACHE[cache_key] = vec
     return vec

@@ -1,0 +1,48 @@
+{
+  "manifest_version": 3,
+  "name": "AI 求职工作台助手",
+  "version": "1.0.0",
+  "description": "本地优先的求职浏览器助手：绕过 CSP 抓取招聘 JD、侧边实时测算简历匹配分、北森/Moka/Workday 网申表单半自动一键填充。",
+  "permissions": [
+    "activeTab",
+    "storage",
+    "scripting"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "optional_host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "AI 求职工作台助手",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "*://*.zhipin.com/*",
+        "*://*.liepin.com/*",
+        "*://*.zhaopin.com/*",
+        "*://*.lagou.com/*",
+        "*://*.51job.com/*",
+        "*://*.nowcoder.com/*",
+        "*://*.mokahr.com/*",
+        "*://*.italent.cn/*",
+        "*://*.zhiye.com/*",
+        "*://*.myworkdayjobs.com/*",
+        "*://*.greenhouse.io/*",
+        "*://*.lever.co/*",
+        "*://*.linkedin.com/jobs/*"
+      ],
+      "css": ["content.css"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

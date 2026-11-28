@@ -11,7 +11,6 @@
 # Web framework and server (module 5.2 task queue + WebSocket)
 fastapi>=0.115
 uvicorn[standard]>=0.30
-jinja2>=3.1
 python-multipart>=0.0.9
 
 # Modules 1.2/1.4 PDF rendering and Word export

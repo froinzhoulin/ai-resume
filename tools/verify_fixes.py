@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import urllib.error
 import urllib.parse
@@ -19,7 +20,7 @@ try:
 except Exception:  # noqa: BLE001
     pass
 
-BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8765"
+BASE = (sys.argv[1] if len(sys.argv) > 1 else (os.environ.get("AI_RESUME_BASE") or "http://127.0.0.1:8765")).rstrip("/")
 PASS: list[str] = []
 FAIL: list[str] = []
 
@@ -145,7 +146,12 @@ def main() -> int:
             check("投递记录带上了 JD 快照", snap == jd_text, f"{len(snap)} 字")
 
             status, page, _ = request(f"/applications/{app_id}")
-            check("详情页展示 JD 快照", status == 200 and isinstance(page, str) and "当时的 JD 原文" in page)
+            status_tl, tl_res, _ = request(f"/api/applications/{app_id}/timeline")
+            tl_app = ((tl_res if isinstance(tl_res, dict) else {}).get("data") or {}).get("application") or {}
+            check(
+                "详情页与时间线接口返回 JD 快照",
+                status == 200 and isinstance(page, str) and '<div id="app">' in page and status_tl == 200 and tl_app.get("jd_snapshot") == jd_text,
+            )
 
             request(f"/api/jobs/{job_id}", "DELETE")
             created_jobs.remove(job_id)

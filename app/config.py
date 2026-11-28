@@ -8,7 +8,17 @@ from pathlib import Path
 from typing import Any
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-DATA_DIR = Path(os.environ.get("AI_RESUME_DATA", BASE_DIR / "data"))
+
+
+def _default_data_dir() -> Path:
+    """源码目录运行时使用项目下 data/；打包安装至 site-packages 时自动切到用户数据目录。"""
+    if "site-packages" in {p.lower() for p in BASE_DIR.parts}:
+        user_root = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / ".local" / "share"))
+        return user_root / "ai-resume" / "data"
+    return BASE_DIR / "data"
+
+
+DATA_DIR = Path(os.environ.get("AI_RESUME_DATA") or _default_data_dir())
 DB_PATH = DATA_DIR / "app.db"
 CONFIG_PATH = DATA_DIR / "config.json"
 EXPORT_DIR = DATA_DIR / "exports"
@@ -26,10 +36,11 @@ class ConfigError(RuntimeError):
 
 DEFAULT_CONFIG: dict[str, Any] = {
     # 5.3 LLM 接入：OpenAI 兼容接口；留空则全部走规则引擎降级
+    # 注意：环境变量 AI_RESUME_LLM_* 在 load_config() 读取时动态兜底，绝不把环境变量里的 API Key 落盘写进 config.json
     "llm": {
-        "base_url": os.environ.get("AI_RESUME_LLM_BASE_URL", ""),
-        "api_key": os.environ.get("AI_RESUME_LLM_API_KEY", ""),
-        "model": os.environ.get("AI_RESUME_LLM_MODEL", "gpt-4o-mini"),
+        "base_url": "",
+        "api_key": "",
+        "model": "gpt-4o-mini",
         "timeout": 60,
         "temperature": 0.3,
     },
@@ -82,7 +93,8 @@ def _deep_merge(base: dict, override: dict) -> dict:
     return out
 
 
-def load_config() -> dict[str, Any]:
+def _load_persisted_config() -> dict[str, Any]:
+    """读取落盘配置（与 DEFAULT_CONFIG 合并），不混入运行时环境变量密钥。"""
     with _lock:
         if not CONFIG_PATH.exists():
             save_config(DEFAULT_CONFIG)
@@ -96,17 +108,38 @@ def load_config() -> dict[str, Any]:
         return _deep_merge(DEFAULT_CONFIG, raw)
 
 
+def _apply_env_fallbacks(cfg: dict[str, Any]) -> dict[str, Any]:
+    """把环境变量作为空字段的运行时兜底，避免把敏感环境变量持久化到磁盘。"""
+    out = _deep_merge({}, cfg)
+    llm_cfg = dict(out.get("llm") or {})
+    if not llm_cfg.get("base_url") and os.environ.get("AI_RESUME_LLM_BASE_URL"):
+        llm_cfg["base_url"] = os.environ["AI_RESUME_LLM_BASE_URL"]
+    if not llm_cfg.get("api_key") and os.environ.get("AI_RESUME_LLM_API_KEY"):
+        llm_cfg["api_key"] = os.environ["AI_RESUME_LLM_API_KEY"]
+    if (not llm_cfg.get("model") or llm_cfg.get("model") == DEFAULT_CONFIG["llm"]["model"]) and os.environ.get(
+        "AI_RESUME_LLM_MODEL"
+    ):
+        llm_cfg["model"] = os.environ["AI_RESUME_LLM_MODEL"]
+    out["llm"] = llm_cfg
+    return out
+
+
+def load_config() -> dict[str, Any]:
+    return _apply_env_fallbacks(_load_persisted_config())
+
+
 def save_config(cfg: dict[str, Any]) -> dict[str, Any]:
     with _lock:
         merged = _deep_merge(DEFAULT_CONFIG, cfg or {})
         tmp = CONFIG_PATH.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(CONFIG_PATH)
-        return merged
+        return _apply_env_fallbacks(merged)
 
 
 def update_config(patch: dict[str, Any]) -> dict[str, Any]:
-    return save_config(_deep_merge(load_config(), patch or {}))
+    with _lock:
+        return save_config(_deep_merge(_load_persisted_config(), patch or {}))
 
 
 def public_config() -> dict[str, Any]:

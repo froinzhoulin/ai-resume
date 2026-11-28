@@ -136,3 +136,54 @@ def test_post_clip_job_empty_fails_gracefully():
     assert data is not None
     assert data["ok"] is False
     assert "至少填写一个" in data["error"]
+
+
+def test_clip_job_requires_access_token_when_enabled(monkeypatch):
+    """回归：启用访问口令后，OPTIONS 预检放行，但 POST /api/jobs/clip 必须携带有效口令。"""
+    monkeypatch.setenv("AI_RESUME_ACCESS_TOKEN", "clip-secret-token")
+
+    opt_status, opt_headers, _, _ = asyncio.run(_asgi_call("OPTIONS", "/api/jobs/clip"))
+    assert opt_status == 204
+    assert opt_headers.get(b"access-control-allow-origin") == b"*"
+    assert opt_headers.get(b"access-control-allow-private-network") == b"true"
+
+    payload = {
+        "company": "口令测试公司",
+        "title": "安全工程师",
+        "url": "https://example.com/job/1",
+        "raw_text": "负责安全防护",
+    }
+    status_no_token, headers_no_token, data_no_token, _ = asyncio.run(
+        _asgi_call("POST", "/api/jobs/clip", headers={"Origin": "https://www.zhipin.com"}, json_data=payload)
+    )
+    assert status_no_token == 401
+    assert headers_no_token.get(b"access-control-allow-origin") == b"*"
+    assert data_no_token and data_no_token["ok"] is False
+
+    status_ok, headers_ok, data_ok, _ = asyncio.run(
+        _asgi_call(
+            "POST",
+            "/api/jobs/clip",
+            headers={"Origin": "https://www.zhipin.com", "X-Access-Token": "clip-secret-token"},
+            json_data=payload,
+        )
+    )
+    assert status_ok == 200
+    assert headers_ok.get(b"access-control-allow-origin") == b"*"
+    assert data_ok and data_ok["ok"] is True
+
+
+def test_clip_job_sanitizes_non_http_url():
+    """回归：拒绝 javascript:/data: 等非法协议写入岗位 url。"""
+    payload = {
+        "company": "链接过滤测试公司",
+        "title": "前端工程师",
+        "url": "javascript:alert(1)",
+        "raw_text": "熟悉 Vue3",
+    }
+    status, _, data, _ = asyncio.run(
+        _asgi_call("POST", "/api/jobs/clip", headers={"Origin": "https://www.zhipin.com"}, json_data=payload)
+    )
+    assert status == 200
+    assert data and data["ok"] is True
+    assert data["data"]["url"] == ""

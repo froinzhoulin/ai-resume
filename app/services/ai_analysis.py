@@ -59,8 +59,8 @@ def analyze_for_job(
 
 
 def _rule_report(prof: dict[str, Any], jd: str, *, job_title: str = "") -> dict[str, Any]:
-    match = analysis.match_resume_to_jd(prof, jd) if jd else _empty_match(prof)
     diag = analysis.analyze_resume(prof, jd) if jd else analysis.analyze_resume(prof)
+    match = (diag.get("match") or analysis.match_resume_to_jd(prof, jd)) if jd else _empty_match(prof)
     coverage = match.get("coverage") or {}
     quant = match.get("quantification") or {}
     summary_info = diag.get("summary") or {}
@@ -275,8 +275,9 @@ def _merge(base: dict[str, Any], data: dict[str, Any]) -> dict[str, Any]:
     out = dict(base)
     for key in ("summary", "strengths", "gaps", "priority_actions", "interview_questions"):
         value = data.get(key)
-        if key == "summary" and isinstance(value, str) and value.strip():
-            out[key] = value.strip()
+        if key == "summary":
+            if isinstance(value, str) and value.strip():
+                out[key] = value.strip()
         elif isinstance(value, list) and value:
             out[key] = value
     return out

@@ -1,15 +1,4 @@
-"""工作总览分析（模块 3.6+）：把散在各表里的数据聚合成一屏可读的「工作分析」。
-
-设计思路
--------
-总览页不该只放几个数字卡片，用户真正想知道的是：
-1. 我的简历池健康吗？（完整度、量化率、更新时间分布）
-2. 投递效率如何？（转化漏斗、各环节耗时、进面率趋势）
-3. 最近在忙什么？（工作日志：生成/修改/投递/分析的时间线）
-4. 下一步该做什么？（基于规则推导的行动建议，不是空话）
-
-所有分析都基于真实数据计算，没有数据时返回空结构而不是伪造。
-"""
+"""工作总览分析（模块 3.6+）：把散在各表里的数据聚合成一屏可读的「工作分析」。"""
 from __future__ import annotations
 
 from collections import Counter
@@ -59,7 +48,7 @@ def resume_pool() -> dict[str, Any]:
     items: list[dict[str, Any]] = []
     completeness_scores: list[float] = []
     quant_rates: list[float] = []
-    stale_count = 0  # 超过 30 天没更新
+    stale_count = 0
     for row in rows:
         prof = normalize_profile(repository.jloads(row["profile"], {}))
         stats = profile_stats(prof)
@@ -85,9 +74,10 @@ def resume_pool() -> dict[str, Any]:
             }
         )
     n = len(items)
+    archived_row = db.query_one("SELECT COUNT(*) c FROM resumes WHERE is_archived = 1")
     return {
         "total": n,
-        "archived": db.query_one("SELECT COUNT(*) c FROM resumes WHERE is_archived = 1")["c"],
+        "archived": int((archived_row or {"c": 0})["c"]),
         "avg_completeness": round(sum(completeness_scores) / n, 1) if n else 0,
         "avg_quant_rate": round(sum(quant_rates) / n, 1) if n else 0,
         "stale_count": stale_count,
@@ -118,7 +108,6 @@ def application_funnel() -> dict[str, Any]:
         for s in STATUS_ORDER
     ]
 
-    # 转化率：投出去之后走到各环节的比例
     submitted = total - counter.get("todo", 0)
     reached_interview = counter.get("interview", 0) + counter.get("offer", 0)
     conversion = {
@@ -128,7 +117,6 @@ def application_funnel() -> dict[str, Any]:
         "reject_rate": round(counter.get("rejected", 0) / submitted * 100, 1) if submitted else 0,
     }
 
-    # 平均待推进时长（按状态算：那条记录在该状态停留多久 → 用 updated_at - applied_at 粗估）
     dwell: dict[str, float] = {}
     for row in rows:
         if row["status"] == "todo":
@@ -148,6 +136,49 @@ def application_funnel() -> dict[str, Any]:
         "conversion": conversion,
         "avg_dwell_days": dwell,
     }
+
+
+# ------------------------------------------------------------------ 待办跟进与面试提醒
+
+
+def upcoming_followups(limit: int = 8) -> list[dict[str, Any]]:
+    """查询设置了跟进动作或跟进日期、且未淘汰的投递记录，按紧急程度排序。"""
+    from ..lexicon import STATUS_LABELS
+
+    rows = db.query(
+        "SELECT id, company, role, status, city, next_action, next_action_at, updated_at"
+        " FROM applications"
+        " WHERE status != 'rejected' AND (next_action != '' OR (next_action_at IS NOT NULL AND next_action_at != ''))"
+        " ORDER BY CASE WHEN next_action_at IS NULL OR next_action_at = '' THEN 1 ELSE 0 END ASC,"
+        " next_action_at ASC, updated_at DESC LIMIT ?",
+        (max(1, min(limit, 50)),),
+    )
+    today = datetime.now().date()
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        dt = _parse_date(row["next_action_at"])
+        days_until = (dt.date() - today).days if dt else None
+        urgency = "normal"
+        if days_until is not None:
+            if days_until < 0:
+                urgency = "overdue"
+            elif days_until <= 2:
+                urgency = "soon"
+        items.append(
+            {
+                "id": int(row["id"]),
+                "company": row["company"] or "未命名公司",
+                "role": row["role"] or "",
+                "status": row["status"],
+                "status_label": STATUS_LABELS.get(row["status"], row["status"]),
+                "city": row["city"] or "",
+                "next_action": row["next_action"] or "跟进投递进度",
+                "next_action_at": row["next_action_at"] or "",
+                "days_until": days_until,
+                "urgency": urgency,
+            }
+        )
+    return items
 
 
 # ------------------------------------------------------------------ 趋势
@@ -190,6 +221,9 @@ KIND_META = {
     "version": {"label": "版本", "type": "info", "icon": "Files"},
     "rewrite": {"label": "改写", "type": "warning", "icon": "Edit"},
     "ai_edit": {"label": "AI 修改", "type": "warning", "icon": "MagicStick"},
+    "ai_undo": {"label": "AI 回滚", "type": "info", "icon": "RefreshLeft"},
+    "translate": {"label": "中英互译", "type": "primary", "icon": "Switch"},
+    "interview": {"label": "模拟面试", "type": "success", "icon": "Microphone"},
     "status": {"label": "投递", "type": "primary", "icon": "Position"},
     "note": {"label": "备注", "type": "info", "icon": "ChatLineSquare"},
     "delete": {"label": "删除", "type": "danger", "icon": "Delete"},
@@ -200,12 +234,7 @@ KIND_META = {
 
 
 def work_log(limit: int = 30, *, include_deletes: bool = False) -> list[dict[str, Any]]:
-    """工作日志：把 timeline_events 翻译成可读的操作记录（带分类与关联对象）。
-
-    默认过滤 delete 类事件：删除简历后会留下 join 不上的孤儿记录
-    （resume_title 为空），批量删测试数据时会瞬间刷屏，把真正的工作记录挤掉。
-    需要完整记录时传 include_deletes=True。
-    """
+    """工作日志：把 timeline_events 翻译成可读的操作记录（带分类与关联对象）。"""
     where = "" if include_deletes else "WHERE e.kind != 'delete'"
     rows = db.query(
         "SELECT e.*, r.title AS resume_title, a.company AS company, a.role AS role"
@@ -240,11 +269,7 @@ def work_log(limit: int = 30, *, include_deletes: bool = False) -> list[dict[str
 
 
 def kind_summary() -> list[dict[str, Any]]:
-    """日志类型分布：让用户一眼看到最近主要在做什么。
-
-    与 work_log 一致，默认排除 delete：批量删除测试数据会把分布图撑歪，
-    让用户误以为「删除」是自己最主要的工作。
-    """
+    """日志类型分布：默认排除 delete。"""
     rows = db.query(
         "SELECT kind, COUNT(*) n FROM timeline_events WHERE kind != 'delete' GROUP BY kind ORDER BY n DESC"
     )
@@ -259,12 +284,34 @@ def kind_summary() -> list[dict[str, Any]]:
 # ------------------------------------------------------------------ 行动建议
 
 
-def next_actions() -> list[dict[str, str]]:
-    """基于真实数据推导「下一步该做什么」——只提有依据的建议。"""
+def next_actions(
+    *,
+    pool: dict[str, Any] | None = None,
+    funnel: dict[str, Any] | None = None,
+    followups: list[dict[str, Any]] | None = None,
+) -> list[dict[str, str]]:
+    """基于真实数据推导「下一步该做什么」——支持复用外层已计算的统计避免重复查询。"""
     actions: list[dict[str, str]] = []
 
-    pool = resume_pool()
-    funnel = application_funnel()
+    if pool is None:
+        pool = resume_pool()
+    if funnel is None:
+        funnel = application_funnel()
+    if followups is None:
+        followups = upcoming_followups(limit=5)
+
+    urgent = [f for f in followups if f.get("urgency") in ("overdue", "soon")]
+    if urgent:
+        first = urgent[0]
+        due_desc = "已逾期" if first["urgency"] == "overdue" else "近期到期"
+        actions.append(
+            {
+                "action": f"跟进「{first['company']}」：{first['next_action']}",
+                "why": f"共有 {len(urgent)} 条投递待办{due_desc}（{first['next_action_at'] or '待处理'}）",
+                "to": f"/applications/{first['id']}",
+                "impact": "high",
+            }
+        )
 
     if pool["total"] == 0:
         actions.append(
@@ -317,14 +364,13 @@ def next_actions() -> list[dict[str, str]]:
     elif conversion["submitted"] and conversion["interview_rate"] >= 20:
         actions.append(
             {
-                "action": "准备面试复盘",
-                "why": f"进面率 {conversion['interview_rate']}% 不错，把面试问题沉淀下来能放大优势",
-                "to": "/analyze",
+                "action": "进行 AI 模拟面试演练",
+                "why": f"进面率 {conversion['interview_rate']}% 表现良好，提前演练高频追问可提升通过率",
+                "to": "/interview",
                 "impact": "low",
             }
         )
 
-    # 配置提示
     try:
         from .. import llm
 
@@ -332,7 +378,7 @@ def next_actions() -> list[dict[str, str]]:
             actions.append(
                 {
                     "action": "接入大模型解锁 AI 分析",
-                    "why": "当前只有规则引擎，接入后可获得更深入的岗位匹配分析",
+                    "why": "当前只有规则引擎，接入后可获得更深入的岗位匹配分析与模拟面试",
                     "to": "/settings",
                     "impact": "low",
                 }
@@ -346,21 +392,30 @@ def next_actions() -> list[dict[str, str]]:
 # ------------------------------------------------------------------ 汇总
 
 
-def overview() -> dict[str, Any]:
-    """总览页数据总入口。"""
-    counts = {
-        "resumes": db.query_one("SELECT COUNT(*) c FROM resumes WHERE is_archived = 0")["c"],
-        "versions": db.query_one("SELECT COUNT(*) c FROM versions")["c"],
-        "applications": db.query_one("SELECT COUNT(*) c FROM applications")["c"],
-        "jobs": db.query_one("SELECT COUNT(*) c FROM job_descriptions")["c"],
-        "timeline": db.query_one("SELECT COUNT(*) c FROM timeline_events")["c"],
-    }
+def overview(days: int = 30, log_limit: int = 20) -> dict[str, Any]:
+    """总览页数据总入口（单次快照读取，消除重复计算）。"""
+    with db.read_snapshot():
+        counts = {
+            "resumes": int((db.query_one("SELECT COUNT(*) c FROM resumes WHERE is_archived = 0") or {"c": 0})["c"]),
+            "versions": int((db.query_one("SELECT COUNT(*) c FROM versions") or {"c": 0})["c"]),
+            "applications": int((db.query_one("SELECT COUNT(*) c FROM applications") or {"c": 0})["c"]),
+            "jobs": int((db.query_one("SELECT COUNT(*) c FROM job_descriptions") or {"c": 0})["c"]),
+            "timeline": int((db.query_one("SELECT COUNT(*) c FROM timeline_events") or {"c": 0})["c"]),
+        }
+        pool = resume_pool()
+        funnel = application_funnel()
+        followups = upcoming_followups(limit=8)
+        trend = activity_trend(days)
+        log = work_log(limit=log_limit)
+        summary = kind_summary()
+    actions = next_actions(pool=pool, funnel=funnel, followups=followups)
     return {
         "counts": counts,
-        "pool": resume_pool(),
-        "funnel": application_funnel(),
-        "trend": activity_trend(30),
-        "log": work_log(limit=20),
-        "kind_summary": kind_summary(),
-        "actions": next_actions(),
+        "pool": pool,
+        "funnel": funnel,
+        "followups": followups,
+        "trend": trend,
+        "log": log,
+        "kind_summary": summary,
+        "actions": actions,
     }

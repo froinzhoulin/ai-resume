@@ -22,7 +22,36 @@ MAX_TEXT_LEN = 600
 
 # 会改动简历内容的工具（save_version 只存版本不改本体，get_resume_snapshot 只读）。
 # ai_chat 据此在每轮首次写操作前自动存快照，供「一键撤销」回退。
-WRITE_TOOLS = frozenset({"update_bullet", "add_bullet", "remove_bullet", "update_basics"})
+WRITE_TOOLS = frozenset(
+    {
+        "update_bullet",
+        "add_bullet",
+        "remove_bullet",
+        "update_basics",
+        "update_summary",
+        "update_skills",
+        "reorder_bullets",
+        "add_project",
+    }
+)
+
+TOOL_LABELS: dict[str, str] = {
+    "update_bullet": "改写要点",
+    "add_bullet": "新增要点",
+    "remove_bullet": "删除要点",
+    "update_basics": "更新基本信息",
+    "update_summary": "更新个人总结",
+    "update_skills": "更新技能清单",
+    "reorder_bullets": "重排要点顺序",
+    "add_project": "新增项目经历",
+    "save_version": "保存版本",
+    "get_resume_snapshot": "读取简历",
+}
+
+
+def tool_label(name: str) -> str:
+    """工具的中文展示名，未知工具回退原始名称。"""
+    return TOOL_LABELS.get(name, name)
 
 # 允许 AI 修改的 basics 字段（白名单，避免 AI 乱改姓名/照片）。
 # 注意：必须是 schemas.normalize_profile 会保留的真实字段；
@@ -101,6 +130,83 @@ def tool_schemas(resume_id: int) -> list[dict[str, Any]]:
                         "value": {"type": "string", "description": "新的字段值"},
                     },
                     "required": ["field", "value"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "update_summary",
+                "description": "更新简历顶部的个人简介/职业优势总结（summary）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "text": {"type": "string", "description": "新的个人简介正文（建议 60-200 字，突出年限、核心栈与代表成果）"},
+                    },
+                    "required": ["text"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "update_skills",
+                "description": "整体更新简历的专业技能分组列表（skills）。会替换原有技能列表，请先读取快照保留候选人原有真实技能。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "skills": {
+                            "type": "array",
+                            "description": "技能分组数组，如 [{'group': '后端开发', 'items': ['Python', 'Redis']}]",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "group": {"type": "string"},
+                                    "items": {"type": "array", "items": {"type": "string"}},
+                                },
+                                "required": ["group", "items"],
+                            },
+                        },
+                    },
+                    "required": ["skills"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "reorder_bullets",
+                "description": "调整某段工作或项目经历下各要点的先后顺序（例如把最契合 JD 的要点排到最前）。order 必须是 0..N-1 的完整排列。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "如 experiences.0 或 projects.0"},
+                        "order": {
+                            "type": "array",
+                            "items": {"type": "integer"},
+                            "description": "新顺序对应的原要点下标完整排列，例如 [2, 0, 1]",
+                        },
+                    },
+                    "required": ["path", "order"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "add_project",
+                "description": "向简历新增一段真实的项目经历（仅在候选人提供了真实项目信息并要求添加时调用）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "项目名称"},
+                        "role": {"type": "string", "description": "担任角色，如核心研发 / 负责人"},
+                        "period": {"type": "string", "description": "起止时间，如 2024.03 - 2024.09"},
+                        "summary": {"type": "string", "description": "一句话项目背景或简介"},
+                        "bullets": {"type": "array", "items": {"type": "string"}, "description": "项目核心贡献与量化结果列表"},
+                        "tags": {"type": "array", "items": {"type": "string"}, "description": "技术栈标签"},
+                    },
+                    "required": ["name", "bullets"],
                 },
             },
         },
@@ -223,7 +329,7 @@ def tool_add_bullet(resume_id: int, args: dict[str, Any]) -> dict[str, Any]:
 
 def tool_remove_bullet(resume_id: int, args: dict[str, Any]) -> dict[str, Any]:
     path = str(args.get("path") or "")
-    if not args.get("confirm"):
+    if args.get("confirm") is not True:
         raise ToolError("删除要点前必须先向用户确认，并传入 confirm=true")
     bucket, idx, bidx = _parse_bullet_path(path)
     profile = _load_profile(resume_id)
@@ -245,6 +351,86 @@ def tool_update_basics(resume_id: int, args: dict[str, Any]) -> dict[str, Any]:
     profile["basics"][field] = value
     _save_profile(resume_id, profile, f"AI 更新基本信息 [{field}]：{old[:20]}… → {value[:20]}…")
     return {"ok": True, "field": field, "old": old, "new": value, "message": f"已更新 {field}"}
+
+
+def tool_update_summary(resume_id: int, args: dict[str, Any]) -> dict[str, Any]:
+    raw = str(args.get("text") or "").strip()
+    if not raw:
+        raise ToolError("个人总结内容不能为空")
+    text = raw[:800]
+    profile = _load_profile(resume_id)
+    old = profile.get("summary") or ""
+    profile["summary"] = text
+    _save_profile(resume_id, profile, f"AI 更新个人总结：{text[:36]}…")
+    return {"ok": True, "old": old, "new": text, "message": "已更新个人总结"}
+
+
+def tool_update_skills(resume_id: int, args: dict[str, Any]) -> dict[str, Any]:
+    raw_skills = args.get("skills")
+    if not isinstance(raw_skills, list) or not raw_skills:
+        raise ToolError("skills 必须是非空分组数组")
+    normalized = normalize_profile({"skills": raw_skills})["skills"]
+    if not normalized:
+        raise ToolError("解析后的技能列表为空，请提供有效的 group 与 items")
+    profile = _load_profile(resume_id)
+    old = profile.get("skills") or []
+    profile["skills"] = normalized
+    total_items = sum(len(g.get("items") or []) for g in normalized)
+    _save_profile(resume_id, profile, f"AI 更新技能清单（共 {len(normalized)} 组 / {total_items} 项）")
+    return {"ok": True, "old": old, "skills": normalized, "message": f"已更新 {len(normalized)} 个技能分组"}
+
+
+def tool_reorder_bullets(resume_id: int, args: dict[str, Any]) -> dict[str, Any]:
+    path = str(args.get("path") or "")
+    bucket, idx = _parse_entry_path(path)
+    order = args.get("order")
+    if not isinstance(order, list) or not all(isinstance(x, int) and not isinstance(x, bool) for x in order):
+        raise ToolError("order 必须是整数下标数组")
+    profile = _load_profile(resume_id)
+    try:
+        entry = profile[bucket][idx]
+    except (IndexError, KeyError, TypeError) as exc:
+        raise ToolError(f"path 指向的经历不存在：{path}") from exc
+    bullets = list(entry.get("bullets") or [])
+    if len(order) != len(bullets) or sorted(order) != list(range(len(bullets))):
+        raise ToolError(f"order 必须是 0..{max(len(bullets) - 1, 0)} 的完整无重复排列，当前共 {len(bullets)} 条要点")
+    reordered = [bullets[i] for i in order]
+    entry["bullets"] = reordered
+    _save_profile(resume_id, profile, f"AI 重排要点顺序 [{path}]：{order}")
+    return {"ok": True, "path": path, "order": order, "bullets": reordered, "message": f"已重排 {path} 的 {len(reordered)} 条要点"}
+
+
+def tool_add_project(resume_id: int, args: dict[str, Any]) -> dict[str, Any]:
+    name = str(args.get("name") or args.get("company") or args.get("title") or "").strip()[:120]
+    if not name:
+        raise ToolError("新增项目必须提供项目名称 name")
+    raw_bullets = args.get("bullets")
+    if not isinstance(raw_bullets, list) or not [str(x).strip() for x in raw_bullets if str(x or "").strip()]:
+        raise ToolError("新增项目至少需要提供一条非空要点 bullets")
+    proj_raw = {
+        "company": name,
+        "role": str(args.get("role") or "").strip()[:80],
+        "title": str(args.get("role") or name).strip()[:80],
+        "period": str(args.get("period") or "").strip()[:60],
+        "summary": str(args.get("summary") or "").strip()[:300],
+        "bullets": [_clean_text(b) for b in raw_bullets if str(b or "").strip()][:10],
+        "tags": [str(t).strip()[:40] for t in (args.get("tags") or []) if str(t or "").strip()][:15]
+        if isinstance(args.get("tags"), list)
+        else [],
+    }
+    normalized_proj = normalize_profile({"projects": [proj_raw]})["projects"]
+    if not normalized_proj:
+        raise ToolError("项目内容校验未通过")
+    profile = _load_profile(resume_id)
+    profile.setdefault("projects", []).append(normalized_proj[0])
+    new_idx = len(profile["projects"]) - 1
+    _save_profile(resume_id, profile, f"AI 新增项目经历「{name}」")
+    return {
+        "ok": True,
+        "path": f"projects.{new_idx}",
+        "project": normalized_proj[0],
+        "message": f"已新增项目经历「{name}」",
+    }
 
 
 def tool_save_version(resume_id: int, args: dict[str, Any]) -> dict[str, Any]:
@@ -271,7 +457,14 @@ def tool_get_resume_snapshot(resume_id: int, args: dict[str, Any]) -> dict[str, 
                     }
                 )
     basics = {k: v for k, v in (profile.get("basics") or {}).items() if k in BASICS_FIELDS}
-    return {"ok": True, "basics": basics, "bullets": items, "message": f"共 {len(items)} 条要点"}
+    return {
+        "ok": True,
+        "basics": basics,
+        "summary": profile.get("summary") or "",
+        "skills": profile.get("skills") or [],
+        "bullets": items,
+        "message": f"共 {len(items)} 条要点",
+    }
 
 
 TOOL_IMPL: dict[str, Callable[[int, dict[str, Any]], dict[str, Any]]] = {
@@ -279,6 +472,10 @@ TOOL_IMPL: dict[str, Callable[[int, dict[str, Any]], dict[str, Any]]] = {
     "add_bullet": tool_add_bullet,
     "remove_bullet": tool_remove_bullet,
     "update_basics": tool_update_basics,
+    "update_summary": tool_update_summary,
+    "update_skills": tool_update_skills,
+    "reorder_bullets": tool_reorder_bullets,
+    "add_project": tool_add_project,
     "save_version": tool_save_version,
     "get_resume_snapshot": tool_get_resume_snapshot,
 }
