@@ -133,17 +133,20 @@ def main() -> int:
         ):
             check(name, needle in js_blob)
         for name, needle in (
-            ("品牌主题色生效", "--el-color-primary: #1f4e79"),
-            ("圆角令牌生效", "--el-border-radius-base: 8px"),
-            ("侧栏深色渐变", "linear-gradient(180deg,#1e4a72"),
+            ("品牌主题色跟随强调色令牌", "--el-color-primary: var(--accent)"),
+            ("圆角令牌生效", "--el-border-radius-base: var(--radius-control)"),
+            ("毛玻璃面板令牌生效", "--bg-panel: rgba(255, 255, 255, .86)"),
+            ("深色模式令牌生效", "--bg: #080a0f"),
+            ("双轴强调色令牌生效", "--accent: #4f46e5"),
+            ("内嵌圆角画布令牌生效", "--radius-canvas: 16px"),
             ("菜单激活态样式", "el-menu-item.is-active"),
             # 回归：折叠态必须隐藏 el-sub-menu 的文字与箭头，
             # 否则 64px 宽度里会溢出（导航伸缩的真实 bug 防护）。
             # 注意构建压缩会去掉选择器空格，这里匹配压缩后的形式。
             ("折叠态隐藏子菜单文字", "is-collapsed .side-menu .el-sub-menu__title>span"),
             ("折叠态隐藏展开箭头", "is-collapsed .side-menu .el-sub-menu__icon-arrow"),
-            # 回归：手风琴子菜单区必须跟随深色主题（Element Plus 默认白底）
-            ("手风琴子菜单深色背景", "el-menu--inline"),
+            # 回归：手风琴子菜单区必须透明跟随侧栏主题（Element Plus 默认白底）
+            ("手风琴子菜单背景跟随主题", "el-menu--inline"),
         ):
             check(name, needle in css_blob)
 

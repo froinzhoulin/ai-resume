@@ -250,7 +250,7 @@ function isActivePalette(palette) {
 
 .layout-card {
   cursor: pointer;
-  background: #ffffff;
+  background: var(--bg-panel-solid);
 }
 
 .layout-card :deep(.el-card__body) {
@@ -299,19 +299,19 @@ function isActivePalette(palette) {
   width: 22px;
   height: 28px;
   padding: 4px;
-  border: 1px solid #bfd0dd;
+  border: 1px solid var(--border-strong);
   border-radius: 4px;
-  background: #fff;
+  background: var(--bg-panel-solid);
 }
 
 .layout-glyph i {
   height: 3px;
-  background: #98b0c2;
+  background: var(--fg-muted);
 }
 
 .glyph-banner i:first-child {
   height: 7px;
-  background: #476a88;
+  background: var(--accent);
 }
 
 .glyph-columns {

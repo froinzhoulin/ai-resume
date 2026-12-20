@@ -115,8 +115,8 @@ function onExportIcs(row) {
 }
 
 .followup-item:hover {
-  border-color: var(--c-brand-line);
-  background: #f5f9fe;
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--border));
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg-panel));
   transform: translateY(-1px);
 }
 

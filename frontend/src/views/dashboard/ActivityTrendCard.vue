@@ -94,12 +94,12 @@ const bars = computed(() => {
   width: 100%;
   max-width: 20px;
   border-radius: 5px 5px 2px 2px;
-  background: linear-gradient(180deg, #3b82f6 0%, #1f4e79 100%);
+  background: linear-gradient(180deg, var(--accent-2) 0%, var(--accent) 100%);
   transition: transform 0.16s ease, filter 0.16s ease;
 }
 
 .trend-bar.is-empty {
-  background: var(--c-surface-3);
+  background: var(--bg-subtle);
 }
 
 .trend-col:hover .trend-bar:not(.is-empty) {

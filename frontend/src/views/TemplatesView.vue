@@ -790,7 +790,7 @@ onMounted(() => {
 
 .preview-canvas {
   padding: 18px;
-  background: #e8edf1;
+  background: var(--bg-subtle);
   text-align: center;
 }
 

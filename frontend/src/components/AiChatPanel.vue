@@ -528,8 +528,8 @@ defineExpose({ scrollToBottom, restoreInput })
 }
 
 .user-avatar {
-  background: #dbeafe;
-  color: #1d4ed8;
+  background: var(--accent-weak);
+  color: var(--accent-fg);
 }
 
 .bubble {
@@ -542,11 +542,11 @@ defineExpose({ scrollToBottom, restoreInput })
 }
 
 .user-bubble {
-  background: linear-gradient(135deg, #255f94 0%, #1f4e79 100%);
+  background: linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 76%, var(--accent-2)));
   color: #ffffff;
   border-top-right-radius: 4px;
   white-space: pre-wrap;
-  box-shadow: 0 2px 8px rgba(31, 78, 121, 0.2);
+  box-shadow: 0 4px 14px var(--glow-1);
 }
 
 .assistant-bubble {

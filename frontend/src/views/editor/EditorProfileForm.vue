@@ -507,8 +507,8 @@ function removeCustom(i) {
     transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
   }
   .mobile-seg-btn.is-active {
-    background: #ffffff;
-    color: var(--c-brand);
+    background: var(--bg-panel-solid);
+    color: var(--accent-fg);
     font-weight: 600;
     box-shadow: 0 1px 4px rgba(15, 23, 42, 0.1);
   }

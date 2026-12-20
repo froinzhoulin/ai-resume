@@ -50,16 +50,16 @@ defineProps({
 }
 
 .ph-icon {
-  width: 42px;
-  height: 42px;
-  flex: 0 0 42px;
-  border-radius: 12px;
+  width: 40px;
+  height: 40px;
+  flex: 0 0 40px;
+  border-radius: var(--radius-nav);
   display: grid;
   place-items: center;
-  background: linear-gradient(135deg, var(--c-brand-soft) 0%, #dceaf8 100%);
-  color: var(--c-brand);
-  border: 1px solid var(--c-brand-line);
-  box-shadow: 0 2px 6px rgba(31, 78, 121, 0.08);
+  background: var(--accent-weak);
+  color: var(--accent-fg);
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, transparent);
+  box-shadow: var(--inner-glow);
 }
 
 .ph-copy {

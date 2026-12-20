@@ -144,6 +144,7 @@ onMounted(refreshAll)
         :sub="`${counts.versions || 0} 个历史版本快照`"
         :icon="Document"
         tone="brand"
+        hero
         clickable
         @click="goto('/resumes')"
       />
@@ -253,14 +254,15 @@ onMounted(refreshAll)
 </template>
 
 <style scoped>
+/* 不对称 Bento KPI：主卡 1.45fr + 三张等宽卡 */
 .kpi-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 14px;
+  grid-template-columns: 1.45fr 1fr 1fr 1fr;
+  gap: 12px;
 }
 
 .quick-card :deep(.el-card__body) {
-  padding: 12px 16px;
+  padding: 11px 14px;
 }
 
 .quick-bar {
@@ -273,25 +275,27 @@ onMounted(refreshAll)
 .quick-title {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  font-size: 12.5px;
+  gap: 6px;
+  font-size: 11px;
   font-weight: 600;
-  color: var(--c-ink-soft);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--fg-muted);
   padding-right: 4px;
 }
 
 .quick-title .el-icon {
-  color: var(--c-brand);
-  font-size: 15px;
+  color: var(--accent-fg);
+  font-size: 14px;
 }
 
-@media (max-width: 1024px) {
+@media (max-width: 1040px) {
   .kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
-@media (max-width: 520px) {
+@media (max-width: 580px) {
   .kpi-grid {
     grid-template-columns: 1fr;
   }

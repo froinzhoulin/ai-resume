@@ -501,30 +501,30 @@ async function onSaved() {
   }
 }
 
-/* 阶段色：列头底色 + 强调色（值与 element-theme.css 的 EP 语义色一致） */
+/* 阶段色：跟随双轴主题的强调色与语义色 */
 .col-todo {
-  --col-accent: #5b6875;
-  --col-soft: #eef1f4;
+  --col-accent: var(--fg-muted);
+  --col-soft: color-mix(in srgb, var(--fg-muted) 10%, var(--bg-panel));
 }
 .col-applied {
-  --col-accent: #1f4e79;
-  --col-soft: #e8f0f8;
+  --col-accent: var(--accent-fg);
+  --col-soft: var(--accent-weak);
 }
 .col-read {
-  --col-accent: #4d7799;
-  --col-soft: #edf3f8;
+  --col-accent: var(--accent-2);
+  --col-soft: color-mix(in srgb, var(--accent-2) 12%, transparent);
 }
 .col-interview {
-  --col-accent: #a8620a;
-  --col-soft: #fdf3e2;
+  --col-accent: var(--warn);
+  --col-soft: var(--warn-bg);
 }
 .col-offer {
-  --col-accent: #1c7c54;
-  --col-soft: #e6f4ee;
+  --col-accent: var(--ok);
+  --col-soft: var(--ok-bg);
 }
 .col-rejected {
-  --col-accent: #b3261e;
-  --col-soft: #fbeaea;
+  --col-accent: var(--danger);
+  --col-soft: var(--error-bg);
 }
 
 .board-col :deep(.el-card__header) {

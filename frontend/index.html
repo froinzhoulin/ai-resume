@@ -1,9 +1,20 @@
 <!doctype html>
-<html lang="zh">
+<html lang="zh" data-theme="light" data-accent="indigo">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>AI 求职工作台</title>
+    <script>
+      // 在样式加载前恢复双轴主题，避免首屏闪烁（与 src/utils/theme.js 共用存储键）
+      ;(function () {
+        try {
+          var t = localStorage.getItem('ai-resume-theme')
+          var a = localStorage.getItem('ai-resume-accent')
+          if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t
+          if (a === 'indigo' || a === 'emerald' || a === 'violet') document.documentElement.dataset.accent = a
+        } catch (e) {}
+      })()
+    </script>
   </head>
   <body>
     <div id="app"></div>

@@ -10,11 +10,11 @@ defineProps({
 const emit = defineEmits(['view-board'])
 
 const BAR_COLORS = [
-  '#1f4e79',
-  '#2563eb',
-  '#0284c7',
-  '#d97706',
-  '#15803d',
+  '#6366f1',
+  '#0ea5e9',
+  '#10b981',
+  '#f59e0b',
+  '#a855f7',
   '#64748b',
 ]
 

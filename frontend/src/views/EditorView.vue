@@ -1141,11 +1141,12 @@ const headerSub = computed(() => {
   z-index: 20;
   margin-top: 18px;
   padding: 12px 18px;
-  border-radius: 14px;
-  background: rgba(255, 255, 255, 0.92);
-  backdrop-filter: blur(10px);
-  border: 1px solid var(--c-line);
-  box-shadow: var(--shadow);
+  border-radius: var(--radius-panel);
+  background: color-mix(in srgb, var(--bg-canvas) 82%, transparent);
+  backdrop-filter: blur(var(--blur-panel)) saturate(150%);
+  -webkit-backdrop-filter: blur(var(--blur-panel)) saturate(150%);
+  border: 1px solid var(--border);
+  box-shadow: var(--inner-glow), var(--shadow);
   display: flex;
   align-items: center;
   justify-content: space-between;

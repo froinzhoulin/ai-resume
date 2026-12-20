@@ -664,8 +664,8 @@ onMounted(async () => {
 }
 
 .turn-bubble.is-candidate {
-  background: #eff6ff;
-  border: 1px solid #bfdbfe;
+  background: var(--accent-weak);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
 }
 
 .turn-role {
@@ -685,8 +685,8 @@ onMounted(async () => {
   margin-top: 10px;
   padding: 10px 12px;
   border-radius: 8px;
-  background: #ffffff;
-  border: 1px dashed #93c5fd;
+  background: var(--bg-panel-solid);
+  border: 1px dashed color-mix(in srgb, var(--accent) 45%, transparent);
 }
 
 .eval-top {
@@ -706,8 +706,8 @@ onMounted(async () => {
 .sample-text {
   padding: 8px;
   border-radius: 6px;
-  background: #f8fafc;
-  color: var(--c-ink-2);
+  background: var(--bg-subtle);
+  color: var(--fg-secondary);
 }
 
 .verdict-line {

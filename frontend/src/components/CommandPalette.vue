@@ -324,8 +324,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKey))
 }
 
 .cmd-item.is-active .cmd-icon {
-  background: #ffffff;
-  color: var(--c-brand);
+  background: var(--bg-panel-solid);
+  color: var(--accent-fg);
   box-shadow: var(--shadow-xs);
 }
 
@@ -360,8 +360,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKey))
 
 .cmd-item.is-active .cmd-group {
   border-color: var(--c-brand-line);
-  background: #ffffff;
-  color: var(--c-brand);
+  background: var(--bg-panel-solid);
+  color: var(--accent-fg);
 }
 
 .cmd-enter-icon {
@@ -388,9 +388,9 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKey))
   padding: 1px 5px;
   margin-right: 3px;
   border-radius: 4px;
-  background: #ffffff;
-  border: 1px solid var(--c-line);
-  color: var(--c-ink-2);
+  background: var(--bg-panel-solid);
+  border: 1px solid var(--border);
+  color: var(--fg-secondary);
 }
 </style>
 
