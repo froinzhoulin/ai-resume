@@ -69,6 +69,7 @@ class MatchRequest(LooseModel):
 class TailorRequest(LooseModel):
     jd_text: str = ""
     job_id: int | None = None
+    version_id: int | None = Field(default=None, ge=1)
     profile: dict[str, Any] | None = None
     keep_ratio: float = Field(default=0.7, ge=0, le=1)
     max_bullets: int = Field(default=3, ge=1, le=20)
@@ -851,14 +852,23 @@ async def tailor(resume_id: int, req: TailorRequest) -> Any:
             return fail(str(exc), status=404)
     if not jd_text.strip():
         return fail("请提供 jd_text 或 job_id")
+    source = None
     try:
-        if data.get("profile"):
-            profile = normalize_profile(data.get("profile"))
+        if req.version_id is not None:
+            if resume_id <= 0:
+                return fail("简历不存在", status=404)
+            source = await asyncio.to_thread(repository.resolve_resume_material, resume_id, req.version_id)
+        if req.profile:
+            profile = normalize_profile(req.profile)
+        elif source:
+            profile = source["profile"]
         else:
             resume_row = await asyncio.to_thread(repository.get_resume, resume_id)
             profile = resume_row["profile"]
     except KeyError as exc:
         return fail(str(exc), status=404)
+    except ValueError as exc:
+        return fail(str(exc), status=400)
 
     def _compute_tailor() -> dict[str, Any]:
         out = tailor_profile(profile, jd_text, data["keep_ratio"], data["max_bullets"])
@@ -870,8 +880,9 @@ async def tailor(resume_id: int, req: TailorRequest) -> Any:
             out["version"] = repository.create_version(
                 resume_id,
                 name=str(data.get("version_name") or f"裁剪版 {now_iso()[:16]}"),
-                template=str(data.get("template") or "cn_pro"),
-                lang=str(data.get("lang") or "zh"),
+                template=req.template or (source["template"] if source else "cn_pro"),
+                lang=req.lang or (source["lang"] if source else "zh"),
+                custom_style=source["custom_style"] if source else None,
                 profile=out["profile"],
                 note=f"按 JD 裁剪，匹配分 {out['match_before']} → {out['match_after']}",
                 jd_id=data.get("job_id"),

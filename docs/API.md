@@ -175,7 +175,7 @@
 | `POST` | `/api/analyze` | 简历来源 + 可选 `jd_text`；返回完整度、量化明细、空泛词、逐条要点问题与 ATS 检查 |
 | `POST` | `/api/match` | 简历来源 + `jd_text` 或 `job_id`（可选 `save_job=true`）；返回四维匹配总分、命中/缺失词与建议 |
 | `POST` | `/api/coverage` | 简历来源 + `jd_text`；返回关键词覆盖率与语义相似度详情 |
-| `POST` | `/api/resumes/{resume_id}/tailor` | `jd_text` 或 `job_id`、`keep_ratio`（0.2–1.0）、`max_bullets`、`save_version`；按 JD 相关性裁剪重排要点 |
+| `POST` | `/api/resumes/{resume_id}/tailor` | 简历来源（`profile` / `version_id` / `resume_id`）+ `jd_text` 或 `job_id`、`keep_ratio`（0.2–1.0）、`max_bullets`、`save_version`；按 JD 相关性裁剪重排要点。`profile` 草稿优先于 `version_id`；另存新版本时继承来源版本的 `template / lang / custom_style`，不修改主简历 |
 | `POST` | `/api/rewrite` | `mode`（`bullets` \| `summary` \| `followups`）+ 简历来源 + `jd_text` + `use_llm`；生成要点改写、简介润色或 HR 追问。基于主简历生成要点改写时会附带 `source_resume_id` 与 `resume_revision` |
 | `POST` | `/api/resumes/{resume_id}/apply-rewrite` | `{ "path": "experiences.0.bullets.1", "text": "...", "expected_text": "原要点", "expected_revision": 3 }` 将单条改写写回简历；修订或原要点已变化时返回 `409 revision_conflict` |
 | `POST` | `/api/ai/analyze` | 简历来源 + `jd_text` 或 `job_id` + `use_llm`；产出结构化岗位竞争力诊断报告 |

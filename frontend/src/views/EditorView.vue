@@ -32,6 +32,8 @@ const nextUid = () => `u-${Date.now()}-${uidSeed++}`
 const loading = ref(false)
 const saving = ref(false)
 const savingVersion = ref(false)
+const analyzeDialog = ref(false)
+const preparingAnalysis = ref(false)
 const aiStaleVisible = ref(false)
 const revisionConflict = ref(false)
 const currentId = ref(null)
@@ -45,6 +47,10 @@ const activeTab = ref('basics')
 const isDirty = ref(false)
 const jsonUnapplied = ref(false)
 const hasDraft = computed(() => isDirty.value || jsonUnapplied.value)
+const hasMetaChanges = computed(() => {
+  const original = resumeMeta.value
+  return form.title !== original.title || form.lang !== original.lang || form.tags !== (original.tags || []).join('，')
+})
 let suppressDirty = false
 let editSequence = 0
 let loadSequence = 0
@@ -362,6 +368,10 @@ function resetToNew() {
 
 async function loadResume(id, { versionId = null } = {}) {
   const sequence = ++loadSequence
+  analyzeDialog.value = false
+  tailorResult.value = null
+  exportResult.value = null
+  saveHint.value = ''
   loading.value = true
   const res = await api('/api/resumes/' + encodeURIComponent(id))
   if (sequence !== loadSequence) return false
@@ -378,7 +388,10 @@ async function loadResume(id, { versionId = null } = {}) {
     if (snapshot.ok && snapshot.data.resume_id === item.id) {
       version = snapshot.data
     } else {
-      toast(snapshot.error || '该版本不属于当前简历', 'err')
+      toast((snapshot.error || '该版本不属于当前简历') + '，已返回主简历', 'err')
+      loading.value = false
+      await router.replace({ query: { ...route.query, version: undefined } })
+      return false
     }
   }
   loading.value = false
@@ -396,14 +409,14 @@ async function loadResume(id, { versionId = null } = {}) {
   const vs = Array.isArray(item.versions) ? item.versions : null
   if (vs) {
     versions.value = vs
-    const def = vs.find((v) => v.is_default) || vs[0]
-    if (def) {
-      expTemplate.value = def.template || 'cn_pro'
-      expLang.value = def.lang || form.lang
-    }
   } else {
     await loadVersions()
   }
+  const def = version || versions.value.find((v) => v.is_default) || versions.value[0]
+  expTemplate.value = def?.template || 'cn_pro'
+  expLang.value = def?.lang || form.lang
+  verTemplate.value = version?.template || 'cn_pro'
+  verLang.value = version?.lang || form.lang
   loadEvents()
   isDirty.value = false
 
@@ -427,16 +440,22 @@ async function loadEvents() {
   if (res.ok) events.value = Array.isArray(res.data) ? res.data : []
 }
 
-async function save({ silent = false } = {}) {
-  if (saving.value || loading.value) return null
+function canUseDraft() {
+  if (saving.value || savingVersion.value || loading.value) return false
   if (jsonUnapplied.value) {
     toast('请先将 JSON 修改应用到表单', 'err')
-    return null
+    return false
   }
   if (route.params.id && String(currentId.value) !== String(route.params.id)) {
     toast('当前简历尚未成功载入', 'err')
-    return null
+    return false
   }
+  return true
+}
+
+async function save({ silent = false } = {}) {
+  if (!canUseDraft()) return null
+  versionLoadSequence += 1
   saving.value = true
   const payload = cleanProfilePayload()
   await nextTick()
@@ -482,58 +501,60 @@ async function save({ silent = false } = {}) {
   return item
 }
 
-async function saveVersion() {
-  savingVersion.value = true
-  const saved = await save({ silent: true })
-  if (!saved) {
-    savingVersion.value = false
-    return
-  }
-  const id = saved.id
+// 版本只保存正文和版式。主简历的名称、语言和标签仍需单独保存。
+async function saveVersion({ conflict = false } = {}) {
+  if (!currentId.value || !canUseDraft()) return null
+  const id = currentId.value
+  const sequence = editSequence
+  versionLoadSequence += 1
   const body = {
-    name: versionName.value.trim() || '版本 ' + new Date().toLocaleString(),
+    name: conflict ? '冲突草稿 ' + new Date().toLocaleString() : versionName.value.trim() || '版本 ' + new Date().toLocaleString(),
     template: verTemplate.value,
     lang: verLang.value,
-    profile: cleanProfilePayload(),
+    profile: serializeProfilePayload(),
+    custom_style: verTemplate.value === 'custom' ? loadedVersion.value?.custom_style : undefined,
   }
+  savingVersion.value = true
   const res = await api('/api/resumes/' + id + '/versions', { method: 'POST', body })
   savingVersion.value = false
   if (!res.ok) {
     toast(res.error || '版本保存失败', 'err')
-    return
+    return null
   }
-  versionName.value = ''
-  toast('版本已保存', 'ok')
+  if (!conflict) versionName.value = ''
   loadVersions()
   loadEvents()
+  if (sequence !== editSequence || jsonUnapplied.value || id !== currentId.value) {
+    toast('版本已保存，之后的修改仍在编辑器中，请核对后继续', 'info')
+    return null
+  }
+  toast('已另存版本「' + res.data.name + '」，主简历未更改', 'ok')
+  if (!conflict && !hasMetaChanges.value) {
+    isDirty.value = false
+    await selectVersion(res.data)
+  }
+  return res.data
 }
 
+// 冲突时把当前正文另存为草稿版本，不覆盖主简历。
 async function keepDraftAsVersion() {
-  if (!currentId.value || savingVersion.value) return
-  if (jsonUnapplied.value) {
-    toast('请先将 JSON 修改应用到表单', 'err')
-    return
+  await saveVersion({ conflict: true })
+}
+
+async function selectVersion(version) {
+  loadedVersion.value = version
+  expTemplate.value = verTemplate.value = version.template || 'cn_pro'
+  expLang.value = verLang.value = version.lang || form.lang
+  saveHint.value = ''
+  exportResult.value = null
+  tailorResult.value = null
+  if (String(route.query.version) !== String(version.id)) {
+    await router.replace({ query: { ...route.query, version: String(version.id) } })
   }
-  savingVersion.value = true
-  const res = await api('/api/resumes/' + currentId.value + '/versions', {
-    method: 'POST',
-    body: {
-      name: '冲突草稿 ' + new Date().toLocaleString(),
-      template: verTemplate.value,
-      lang: verLang.value,
-      profile: serializeProfilePayload(),
-    },
-  })
-  savingVersion.value = false
-  if (!res.ok) {
-    toast(res.error || '草稿版本保存失败', 'err')
-    return
-  }
-  toast('简历正文已另存为草稿版本', 'ok')
-  loadVersions()
 }
 
 async function loadVersionById(vid) {
+  if (loading.value || saving.value || savingVersion.value || preparingAnalysis.value) return
   if (hasDraft.value) {
     try {
       await ElMessageBox.confirm('当前编辑器有未保存修改，载入历史版本将覆盖当前表单内容，确定继续？', '载入版本', {
@@ -565,8 +586,12 @@ async function loadVersionById(vid) {
     toast('该版本不属于当前简历', 'err')
     return
   }
-  loadedVersion.value = v
-  applyProfile(v.profile || {}, { markDirty: true })
+  applyProfile(v.profile || {})
+  form.title = resumeMeta.value.title || ''
+  form.lang = resumeMeta.value.lang || 'zh'
+  form.tags = (resumeMeta.value.tags || []).join('，')
+  isDirty.value = false
+  await selectVersion(v)
   toast(`已载入版本「${v.name || '#' + vid}」`, 'ok')
 }
 
@@ -621,7 +646,7 @@ async function doTranslate(targetLang) {
     method: 'POST',
     body: {
       target_lang: targetLang,
-      profile: cleanProfilePayload(),
+      profile: serializeProfilePayload(),
       save_version: true,
       use_llm: true,
     },
@@ -663,9 +688,10 @@ async function doExport(kind) {
   }
   const body = {
     resume_id: currentId.value,
-    profile: cleanProfilePayload(),
+    profile: serializeProfilePayload(),
     template: expTemplate.value,
     lang: expLang.value,
+    custom_style: expTemplate.value === 'custom' ? loadedVersion.value?.custom_style : undefined,
   }
   if (saveOnExport.value) {
     body.save_version = true
@@ -691,18 +717,24 @@ async function doTailor() {
     toast('请先粘贴岗位 JD', 'err')
     return
   }
-  const saved = await save({ silent: true })
-  const id = currentId.value || (saved && saved.id)
+  let id = currentId.value
+  if (!id) {
+    const saved = await save({ silent: true })
+    id = saved && saved.id
+  }
   if (!id) {
     toast('请先保存简历', 'err')
     return
   }
+  if (!canUseDraft()) return
   const keep = Math.min(1, Math.max(0.3, Number(keepRatio.value) || 0.7))
+  const sequence = editSequence
   tailoring.value = true
   tailorResult.value = null
+  // 直接使用当前编辑器内容（含草稿 / 预览版本），不先覆盖主简历。
   const res = await api('/api/resumes/' + id + '/tailor', {
     method: 'POST',
-    body: { jd_text: jd, keep_ratio: keep, profile: cleanProfilePayload() },
+    body: { jd_text: jd, keep_ratio: keep, profile: serializeProfilePayload() },
   })
   tailoring.value = false
   if (!res.ok) {
@@ -712,17 +744,76 @@ async function doTailor() {
   tailorResult.value = res.data
   toast(`匹配分 ${res.data.match_before} → ${res.data.match_after}`, 'ok')
   if (tailorApply.value) {
+    if (sequence !== editSequence) {
+      toast('裁剪期间草稿又有修改，请核对后再应用裁剪结果', 'info')
+      return
+    }
     applyProfile(res.data.profile || {}, { markDirty: true })
     toast('裁剪结果已回填到编辑器，保存后生效', 'ok')
   }
 }
 
-async function goAnalyze() {
-  const saved = await save({ silent: true })
-  const id = currentId.value || (saved && saved.id)
-  if (!id) return
+async function navigateToAnalyze(versionId = '') {
   if (jdText.value.trim()) sessionStorage.setItem('pendingJd', jdText.value.trim())
-  router.push({ path: '/analyze', query: { resume_id: id } })
+  const query = { resume_id: currentId.value }
+  if (versionId) query.version_id = String(versionId)
+  navigatingAfterSave = true
+  try {
+    await router.push({ path: '/analyze', query })
+  } finally {
+    navigatingAfterSave = false
+  }
+}
+
+async function goAnalyze() {
+  if (preparingAnalysis.value || saving.value) return
+  if (!currentId.value) {
+    const saved = await save({ silent: true })
+    if (!saved) return
+    if (jdText.value.trim()) sessionStorage.setItem('pendingJd', jdText.value.trim())
+    router.push({ path: '/analyze', query: { resume_id: saved.id } })
+    return
+  }
+  if (hasDraft.value) {
+    // 有未保存修改时不直接覆盖主简历，让用户选择用哪份内容诊断。
+    analyzeDialog.value = true
+    return
+  }
+  await navigateToAnalyze(loadedVersion.value?.id || '')
+}
+
+async function analyzeWithDraftVersion() {
+  if (preparingAnalysis.value || !currentId.value) return
+  if (!canUseDraft()) return
+  preparingAnalysis.value = true
+  const body = {
+    name: '诊断快照 ' + new Date().toLocaleString(),
+    template: verTemplate.value,
+    lang: verLang.value,
+    profile: serializeProfilePayload(),
+  }
+  const style = verTemplate.value === 'custom' ? loadedVersion.value?.custom_style : undefined
+  if (style) body.custom_style = style
+  const res = await api('/api/resumes/' + currentId.value + '/versions', { method: 'POST', body })
+  preparingAnalysis.value = false
+  if (!res.ok) {
+    toast(res.error || '保存诊断版本失败', 'err')
+    return
+  }
+  analyzeDialog.value = false
+  await loadVersions()
+  loadEvents()
+  toast('已将当前内容另存为版本，主简历未更改', 'ok')
+  await navigateToAnalyze(res.data.id)
+}
+
+async function analyzeAfterSaveMain() {
+  if (saving.value) return
+  analyzeDialog.value = false
+  const saved = await save({ silent: true })
+  if (!saved) return
+  if (jdText.value.trim()) sessionStorage.setItem('pendingJd', jdText.value.trim())
+  router.push({ path: '/analyze', query: { resume_id: saved.id } })
 }
 
 /* ---------------- 快捷键 & 离开守卫 & AI 更新提醒 ---------------- */
@@ -1000,6 +1091,18 @@ const headerSub = computed(() => {
       :initial-left="diffInitialLeft"
       @merge-section="onMergeDiffSection"
     />
+
+    <el-dialog v-model="analyzeDialog" title="选择用于诊断的内容" width="min(500px, 94vw)" append-to-body>
+      <p class="small">主简历不会被修改。</p>
+      <p class="small muted mt-2">
+        当前编辑器有{{ loadedVersion ? '预览中的历史版本「' + loadedVersion.name + '」' : '' }}{{ loadedVersion && hasDraft ? '和' : '' }}{{ hasDraft ? '未保存的修改' : '' }}。请选择诊断使用的内容：
+      </p>
+      <template #footer>
+        <el-button @click="analyzeDialog = false">取消</el-button>
+        <el-button :loading="preparingAnalysis" @click="analyzeWithDraftVersion">另存为版本并诊断</el-button>
+        <el-button type="primary" :loading="saving" @click="analyzeAfterSaveMain">保存到主简历并诊断</el-button>
+      </template>
+    </el-dialog>
 
     <!-- 吸底保存操作栏 -->
     <div class="sticky-save-bar">

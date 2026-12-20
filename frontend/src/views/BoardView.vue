@@ -116,12 +116,17 @@ onMounted(() => {
   loadResumes()
   const qq = route.query
   const jdId = qq.jd_id || qq.jd
-  if (qq.company || qq.role || jdId) {
+  // 诊断页未存入岗位库的临时 JD：仅用于本次新建投递的 JD 快照。
+  const pendingJd = sessionStorage.getItem('pendingBoardJd') || ''
+  if (pendingJd) sessionStorage.removeItem('pendingBoardJd')
+  if (qq.company || qq.role || jdId || qq.resume_id) {
     formTarget.value = {
       company: String(qq.company || ''),
       role: String(qq.role || ''),
       resume_id: qq.resume_id ? String(qq.resume_id) : '',
+      version_id: qq.version_id ? String(qq.version_id) : '',
       jd_id: jdId ? String(jdId) : '',
+      jd_snapshot: jdId ? '' : pendingJd,
       note: qq.score ? '匹配分 ' + qq.score : '',
     }
     router.replace({ path: '/board', query: {} })

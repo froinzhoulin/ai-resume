@@ -55,6 +55,30 @@ const actionNote = ref('分析后这里会显示可执行的下一步（保存�
 
 const resultTab = ref('overview')
 
+// 分析结果必须与当前输入一致：JD / 简历 / 版本 / 公司 / 岗位任一变化都作废旧结果，
+// 避免把旧匹配分、旧岗位 ID 带进投递表单或版本快照。
+const resultInputs = computed(() =>
+  [jdText.value.trim(), resumeId.value, versionId.value, company.value.trim(), jobTitle.value.trim()].join('\u0000'),
+)
+let analysisSeq = 0
+
+function clearResults(message = '') {
+  analysisSeq += 1
+  matchResult.value = null
+  analyzeResult.value = null
+  rewriteResult.value = null
+  followups.value = null
+  tailorResult.value = null
+  if (message) actionNote.value = message
+}
+
+watch(resultInputs, () => {
+  if (!matchResult.value && !analyzeResult.value && !rewriteResult.value && !followups.value && !tailorResult.value) {
+    return
+  }
+  clearResults('目标岗位或简历已变更，请重新点击「开始分析」后再生成投递记录或保存版本。')
+})
+
 const scoreTagType = computed(() => {
   const v = (matchResult.value && matchResult.value.score) || 0
   return v >= 75 ? 'success' : v >= 50 ? 'warning' : 'danger'
@@ -109,22 +133,36 @@ async function run() {
     toast('请先粘贴 JD', 'err')
     return
   }
+  const seq = ++analysisSeq
+  const key = resultInputs.value
   running.value = true
   matchResult.value = null
   analyzeResult.value = null
+  rewriteResult.value = null
+  followups.value = null
+  tailorResult.value = null
   const matchBody = { ...body }
-  if (saveJob.value) {
+  const canSaveJob = !!(company.value.trim() || jobTitle.value.trim())
+  if (saveJob.value && canSaveJob) {
     matchBody.save_job = true
-    matchBody.company = company.value
-    matchBody.title = jobTitle.value
+    matchBody.company = company.value.trim()
+    matchBody.title = jobTitle.value.trim()
+  } else if (saveJob.value) {
+    // 公司/岗位是可选字段，留空不应拦住分析；JD 仍会随投递记录保存。
+    toast('未填写公司或岗位名称，本次不存入岗位库；JD 将随投递记录保存', 'info')
   }
   const res = await api('/api/match', { method: 'POST', body: matchBody })
+  if (seq !== analysisSeq || key !== resultInputs.value) {
+    running.value = false
+    return
+  }
   if (!res.ok) {
     running.value = false
     toast(res.error || '匹配打分失败', 'err')
     return
   }
   matchResult.value = res.data
+  actionNote.value = '分析完成：可保存为版本，或生成投递记录（JD、所选版本会一并带入）。'
   toast('分析完成：匹配分 ' + res.data.score, 'ok')
 
   // /api/analyze 不重复传 jd_text 以避免二次触发远端 Embedding 匹配
@@ -132,6 +170,10 @@ async function run() {
   if (body.version_id) diagBody.version_id = body.version_id
   else if (body.resume_id) diagBody.resume_id = body.resume_id
   const analyzeRes = await api('/api/analyze', { method: 'POST', body: diagBody })
+  if (seq !== analysisSeq || key !== resultInputs.value) {
+    running.value = false
+    return
+  }
   running.value = false
   if (analyzeRes.ok) {
     analyzeResult.value = analyzeRes.data
@@ -140,40 +182,88 @@ async function run() {
   }
 }
 
+// 读取当前诊断所用的内容源：选中的历史版本，否则主简历。
+async function loadAnalysisSource() {
+  if (versionId.value) {
+    const res = await api('/api/versions/' + versionId.value)
+    if (!res.ok) {
+      toast(res.error || '版本加载失败', 'err')
+      return null
+    }
+    if (String(res.data.resume_id) !== String(resumeId.value)) {
+      toast('所选版本不属于当前简历', 'err')
+      return null
+    }
+    return res.data
+  }
+  const res = await api('/api/resumes/' + resumeId.value)
+  if (!res.ok) {
+    toast(res.error || '简历加载失败', 'err')
+    return null
+  }
+  return res.data
+}
+
 async function saveVersion() {
   if (!resumeId.value) {
     toast('请先选择一份具体简历', 'err')
     return
   }
-  const res = await api('/api/resumes/' + resumeId.value + '/versions', {
-    method: 'POST',
-    body: {
-      name: 'JD 定制版 ' + new Date().toLocaleString(),
-      profile: null,
-      note: '来自诊断页，匹配分 ' + (matchResult.value ? matchResult.value.score : ''),
-    },
-  })
+  if (!matchResult.value) {
+    toast('请先完成分析', 'err')
+    return
+  }
+  const source = await loadAnalysisSource()
+  if (!source) return
+  const fallback = versions.value.find((v) => v.is_default) || versions.value[0]
+  const body = {
+    name: 'JD 定制版 ' + new Date().toLocaleString(),
+    profile: source.profile,
+    template: source.template || fallback?.template || 'cn_pro',
+    lang: source.lang || fallback?.lang || 'zh',
+    note: '来自诊断页，匹配分 ' + matchResult.value.score,
+  }
+  const customStyle = source.custom_style || fallback?.custom_style
+  if (customStyle) body.custom_style = customStyle
+  if (matchResult.value.job && matchResult.value.job.id) body.jd_id = matchResult.value.job.id
+  const res = await api('/api/resumes/' + resumeId.value + '/versions', { method: 'POST', body })
   if (!res.ok) {
     toast(res.error || '保存版本失败', 'err')
     return
   }
-  toast('已保存版本', 'ok')
+  toast(versionId.value ? '已基于所选版本保存新版本，主简历未更改' : '已保存版本', 'ok')
   loadVersions()
 }
 
 function toBoard() {
-  const params = {
-    company: company.value || '（未填公司）',
-    role: jobTitle.value || '（未填岗位）',
-    resume_id: resumeId.value || '',
-    score: matchResult.value ? matchResult.value.score : '',
+  if (!matchResult.value) {
+    toast('请先完成分析', 'err')
+    return
   }
-  if (matchResult.value && matchResult.value.job && matchResult.value.job.id) params.jd_id = matchResult.value.job.id
+  const params = {
+    company: company.value.trim(),
+    role: jobTitle.value.trim(),
+    resume_id: resumeId.value || '',
+    version_id: versionId.value || '',
+    score: matchResult.value.score,
+  }
+  sessionStorage.removeItem('pendingBoardJd')
+  if (matchResult.value.job && matchResult.value.job.id) {
+    params.jd_id = matchResult.value.job.id
+  } else if (jdText.value.trim()) {
+    // 未存入岗位库时，把本次粘贴的 JD 临时带到投递表单作为 JD 快照。
+    sessionStorage.setItem('pendingBoardJd', jdText.value.trim())
+  }
   router.push({ path: '/board', query: params })
 }
 
 async function rewrite(paths) {
   const body = payloadBase()
+  if (!body.jd_text) {
+    toast('请先粘贴 JD', 'err')
+    return
+  }
+  const key = resultInputs.value
   body.mode = 'bullets'
   body.paths = paths || null
   body.use_llm = useLlm.value
@@ -181,6 +271,10 @@ async function rewrite(paths) {
   rewriteResult.value = null
   const res = await api('/api/rewrite', { method: 'POST', body })
   rewriting.value = false
+  if (key !== resultInputs.value) {
+    toast('岗位或简历已变更，请重新生成改写建议', 'info')
+    return
+  }
   if (!res.ok) {
     toast(res.error || '改写建议生成失败', 'err')
     return
@@ -191,12 +285,21 @@ async function rewrite(paths) {
 
 async function runFollowups() {
   const body = payloadBase()
+  if (!body.jd_text) {
+    toast('请先粘贴 JD', 'err')
+    return
+  }
+  const key = resultInputs.value
   body.mode = 'followups'
   body.use_llm = useLlm.value
   rewriting.value = true
   followups.value = null
   const res = await api('/api/rewrite', { method: 'POST', body })
   rewriting.value = false
+  if (key !== resultInputs.value) {
+    toast('岗位或简历已变更，请重新生成 HR 追问', 'info')
+    return
+  }
   if (!res.ok) {
     toast(res.error || 'HR 追问生成失败', 'err')
     return
@@ -238,13 +341,21 @@ async function tailor() {
     toast('裁剪需要先选择一份具体简历', 'err')
     return
   }
+  const key = resultInputs.value
   tailoring.value = true
   tailorResult.value = null
-  const res = await api('/api/resumes/' + resumeId.value + '/tailor', {
-    method: 'POST',
-    body: { jd_text: jdText.value.trim(), save_version: true, version_name: '裁剪版 ' + new Date().toLocaleString() },
-  })
+  const body = {
+    jd_text: jdText.value.trim(),
+    save_version: true,
+    version_name: '裁剪版 ' + new Date().toLocaleString(),
+  }
+  if (versionId.value) body.version_id = Number(versionId.value)
+  const res = await api('/api/resumes/' + resumeId.value + '/tailor', { method: 'POST', body })
   tailoring.value = false
+  if (key !== resultInputs.value) {
+    toast('岗位或简历已变更，请重新裁剪', 'info')
+    return
+  }
   if (!res.ok) {
     toast(res.error || '裁剪失败', 'err')
     return
@@ -338,7 +449,7 @@ onMounted(async () => {
             </el-row>
           </el-form>
 
-          <el-checkbox v-model="saveJob">存入岗位库（自动去重，投递时可留存 JD 快照）</el-checkbox>
+          <el-checkbox v-model="saveJob">存入岗位库（填写公司或岗位名称后生效，自动去重）</el-checkbox>
           <el-checkbox v-model="useLlm">改写建议使用 LLM（未配置则自动用规则）</el-checkbox>
 
           <div class="row mt-3">

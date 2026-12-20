@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import {
@@ -72,6 +72,9 @@ const adding = ref(false)
 const linkingId = ref(0)
 const nextDialog = ref(false) // 「编辑下一步」弹窗
 const pitchOpen = ref(false)
+const unlinkVersion = computed(() =>
+  app.value?.version_id && String(form.resume_id || '') !== String(app.value.resume_id || ''),
+)
 
 /* 一次请求同时拿详情与时间线（GET /api/applications/{id}/timeline 返回 {application, events}） */
 async function load() {
@@ -150,6 +153,7 @@ async function save() {
       next_action_at: String(form.next_action_at || '').trim() || null,
       url: form.url.trim(),
       resume_id: Number.isInteger(resumeNum) && resumeNum > 0 ? resumeNum : null,
+      ...(unlinkVersion.value ? { version_id: null } : {}),
       jd_id: Number.isInteger(jdNum) && jdNum > 0 ? jdNum : null,
       note: form.note,
     },
@@ -240,7 +244,10 @@ function eventType(kind) {
 
 function exportCalendarIcs() {
   if (!app.value) return
-  downloadFollowupIcs(app.value)
+  if ((form.next_action_at || '') !== (app.value.next_action_at || '') || !downloadFollowupIcs(app.value)) {
+    toast('请先填写并保存有效的「下一步时间」，再加入日历', 'warn')
+    return
+  }
   toast('已下载日历提醒 (.ics)，可导入系统日历或 Outlook', 'ok')
 }
 
@@ -382,6 +389,7 @@ onMounted(() => {
                   <el-select v-model="form.resume_id" clearable filterable placeholder="不关联" style="width: 100%">
                     <el-option v-for="r in resumes" :key="r.id" :label="r.title" :value="String(r.id)" />
                   </el-select>
+                  <span v-if="unlinkVersion" role="status" class="small muted">保存后将解除原版本关联，保留历史投递快照。</span>
                 </el-form-item>
               </el-col>
               <el-col :xs="24" :sm="12">

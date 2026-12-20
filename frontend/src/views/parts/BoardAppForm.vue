@@ -38,8 +38,10 @@ const saving = ref(false)
 
 async function loadVersions() {
   versionOptions.value = []
-  if (!form.resume_id) return
-  const res = await api('/api/resumes/' + form.resume_id + '/versions')
+  const id = form.resume_id
+  if (!id) return
+  const res = await api('/api/resumes/' + id + '/versions')
+  if (form.resume_id !== id) return
   if (!res.ok) {
     toast(res.error || '版本列表加载失败', 'err')
     return
@@ -77,7 +79,11 @@ onMounted(async () => {
   if (form.resume_id) await loadVersions()
 })
 
+// 从诊断页带来的临时 JD 只随这条投递保存。另选岗位时由服务端读取该岗位的正文。
+const draftJd = computed(() => !isEdit.value && !form.jd_id ? props.app?.jd_snapshot : '')
+
 async function save() {
+  if (saving.value) return
   const body = {
     company: form.company.trim(),
     role: form.role.trim(),
@@ -92,6 +98,7 @@ async function save() {
     resume_id: form.resume_id ? Number(form.resume_id) : null,
     version_id: form.version_id ? Number(form.version_id) : null,
     jd_id: form.jd_id ? Number(form.jd_id) : null,
+    ...(draftJd.value ? { jd_snapshot: draftJd.value } : {}),
     auto_match: form.auto_match,
   }
   if (!body.company && !body.role) {
@@ -179,7 +186,7 @@ function onClosed() {
             <el-select
               v-model="form.version_id"
               clearable
-              placeholder="不关联"
+              :placeholder="form.resume_id ? '主简历（当前内容）' : '不关联'"
               :disabled="!form.resume_id"
               style="width: 100%"
             >
@@ -199,11 +206,12 @@ function onClosed() {
               <el-option
                 v-for="j in jobs"
                 :key="j.id"
-                :label="`${j.company} · ${j.title}${j.city ? '（' + j.city + '）' : ''}`"
+                :label="[j.company, j.title].filter(Boolean).join(' · ') + (j.city ? '（' + j.city + '）' : '')"
                 :value="String(j.id)"
               />
             </el-select>
           </el-form-item>
+          <p v-if="draftJd" class="small muted" role="status">本次诊断的 JD 将随投递记录保存。选择库中岗位可改用该岗位的 JD。</p>
         </el-col>
 
         <el-col :xs="24" :sm="12">

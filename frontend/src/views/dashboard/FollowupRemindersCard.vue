@@ -22,7 +22,10 @@ function dueBadge(row) {
 }
 
 function onExportIcs(row) {
-  downloadFollowupIcs(row)
+  if (!downloadFollowupIcs(row)) {
+    toast('请先在投递详情中设置有效的「下一步时间」', 'warn')
+    return
+  }
   toast('已生成日历提醒 (.ics)，双击即可导入系统日历', 'ok')
 }
 </script>
@@ -59,10 +62,25 @@ function onExportIcs(row) {
           <el-tag size="small" :type="dueBadge(item).type" effect="light">
             {{ dueBadge(item).text }}
           </el-tag>
-          <el-tooltip content="导出 .ics 日历提醒" placement="top">
-            <el-button size="small" text :icon="Calendar" @click="onExportIcs(item)" />
+          <el-tooltip v-if="item.next_action_at" content="导出 .ics 日历提醒" placement="top">
+            <el-button
+              size="small"
+              text
+              :icon="Calendar"
+              :aria-label="`导出 ${item.company} ${item.role} 的日历提醒`"
+              @click="onExportIcs(item)"
+            />
           </el-tooltip>
-          <el-button size="small" text type="primary" :icon="Right" @click="emit('open', item.id)" />
+          <el-tooltip :content="item.next_action_at ? '查看投递详情' : '前往投递详情设置提醒日期'" placement="top">
+            <el-button
+              size="small"
+              text
+              type="primary"
+              :icon="Right"
+              :aria-label="`查看 ${item.company} ${item.role} 的投递详情`"
+              @click="emit('open', item.id)"
+            />
+          </el-tooltip>
         </div>
       </div>
     </div>

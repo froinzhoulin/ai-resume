@@ -14,22 +14,14 @@ function toUtcStamp(date = new Date()) {
 
 function parseActionDate(raw) {
   const s = String(raw || '').trim()
-  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}):(\d{2}))?/)
-  if (!m) {
-    const tomorrow = new Date(Date.now() + 86400000)
-    const pad = (n) => String(n).padStart(2, '0')
-    return {
-      allDay: true,
-      dateCompact: `${tomorrow.getFullYear()}${pad(tomorrow.getMonth() + 1)}${pad(tomorrow.getDate())}`,
-      nextDayCompact: (() => {
-        const d2 = new Date(tomorrow.getTime() + 86400000)
-        return `${d2.getFullYear()}${pad(d2.getMonth() + 1)}${pad(d2.getDate())}`
-      })(),
-    }
-  }
-  const [, y, mo, d, hh, mm] = m
-  if (hh !== undefined && mm !== undefined) {
-    const start = new Date(Number(y), Number(mo) - 1, Number(d), Number(hh), Number(mm), 0)
+  const m = s.match(/^(\d{4}-\d{2}-\d{2})(?:[T ]([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/)
+  if (!m) return null
+  const day = new Date(m[1])
+  // 避免无效日期（如 2 月 30 日）被自动推到下一月。
+  if (Number.isNaN(day.getTime()) || day.toISOString().slice(0, 10) !== m[1]) return null
+  if (m[2]) {
+    const start = new Date(s.replace(' ', 'T'))
+    if (Number.isNaN(start.getTime())) return null
     const end = new Date(start.getTime() + 60 * 60 * 1000)
     return {
       allDay: false,
@@ -37,17 +29,17 @@ function parseActionDate(raw) {
       dtEnd: toUtcStamp(end),
     }
   }
-  const startDay = new Date(Number(y), Number(mo) - 1, Number(d))
-  const nextDay = new Date(startDay.getTime() + 86400000)
-  const pad = (n) => String(n).padStart(2, '0')
+  day.setUTCDate(day.getUTCDate() + 1)
   return {
     allDay: true,
-    dateCompact: `${y}${mo}${d}`,
-    nextDayCompact: `${nextDay.getFullYear()}${pad(nextDay.getMonth() + 1)}${pad(nextDay.getDate())}`,
+    dateCompact: m[1].replace(/-/g, ''),
+    nextDayCompact: day.toISOString().slice(0, 10).replace(/-/g, ''),
   }
 }
 
 export function downloadFollowupIcs(item) {
+  const parsed = parseActionDate(item.next_action_at)
+  if (!parsed) return false
   const company = item.company || '目标公司'
   const role = item.role || '目标岗位'
   const action = item.next_action || '跟进求职进展'
@@ -62,7 +54,6 @@ export function downloadFollowupIcs(item) {
   if (item.url) descParts.push(`链接：${item.url}`)
   if (item.note) descParts.push(`备注：${item.note}`)
 
-  const parsed = parseActionDate(item.next_action_at)
   const lines = [
     'BEGIN:VCALENDAR',
     'VERSION:2.0',
@@ -101,4 +92,5 @@ export function downloadFollowupIcs(item) {
   a.click()
   document.body.removeChild(a)
   setTimeout(() => URL.revokeObjectURL(url), 1000)
+  return true
 }
