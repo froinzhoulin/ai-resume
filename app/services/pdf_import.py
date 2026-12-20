@@ -15,6 +15,7 @@ from typing import Any
 from .. import config, llm
 from ..schemas import empty_profile, normalize_profile, profile_to_text
 from ..utils import dedupe, norm_space, split_sentences
+from .resume_text import PERSONAL_FIELDS, redact_model_text
 
 SUPPORTED_IMPORT_SUFFIXES = (".pdf", ".docx", ".md", ".markdown", ".txt", ".json")
 
@@ -294,6 +295,10 @@ def parse_resume_text(text: str) -> dict[str, Any]:
 
     # 姓名：首个较短的非联系方式行
     for ln in head_lines[:5]:
+        prefix = re.match(r"^([\u3400-\u9fff]{2,4})(?:\s+|[|：:·-]\s*)(.+)$", ln)
+        if prefix and (PHONE_RE.match(prefix[2]) or EMAIL_RE.match(prefix[2])):
+            basics["name"] = prefix[1]
+            break
         cleaned = EMAIL_RE.sub("", PHONE_RE.sub("", ln)).strip(" |·-/")
         if 1 < len(cleaned) <= 20 and not re.search(r"\d", cleaned) and "：" not in cleaned:
             basics["name"] = re.sub(r"\s{2,}.*$", "", cleaned)
@@ -632,7 +637,7 @@ def _confidence(profile: dict[str, Any], recognized: int, total_lines: int, has_
 LLM_PARSE_SYSTEM = (
     "你是高精度简历结构化提取引擎。请把输入的原始简历文本还原为指定 JSON 结构。\n"
     "铁律：\n"
-    "1. 只提取文本中真实存在的姓名、联系方式、经历、时间、项目要点与技能，严禁凭空编造或扩写。\n"
+    "1. 只提取文本中真实存在的经历、时间、项目要点与技能，严禁凭空编造或扩写。个人联系方式由本地解析。\n"
     "2. 输出 JSON 键名固定为：basics({name,headline,email,phone,city,links:[{label,url}],extra:[]}), "
     "summary, experiences([{company,title,location,period,summary,bullets:[],tags:[]}]), "
     "projects([{company,role,period,link,summary,bullets:[],tags:[]}]), "
@@ -671,10 +676,12 @@ def parse_resume_smart(
         return heuristic
 
     try:
+        h_basics = heuristic["profile"]["basics"]
+        outbound_text = redact_model_text(text, heuristic["profile"])[:9000]
         raw_obj = llm.chat_json(
             [
                 {"role": "system", "content": LLM_PARSE_SYSTEM},
-                {"role": "user", "content": f"请提取以下简历文本为结构化 JSON：\n\n{(text or '')[:9000]}"},
+                {"role": "user", "content": f"请提取以下简历文本为结构化 JSON：\n\n{outbound_text}"},
             ],
             scene="parse_resume",
             max_tokens=2600,
@@ -682,11 +689,9 @@ def parse_resume_smart(
         )
         if isinstance(raw_obj, dict):
             llm_prof = normalize_profile(raw_obj)
-            # 用正则提取结果兜底补齐可能漏掉的邮箱/手机号
-            h_basics = heuristic["profile"]["basics"]
-            for k in ("email", "phone", "name", "city"):
-                if not llm_prof["basics"].get(k) and h_basics.get(k):
-                    llm_prof["basics"][k] = h_basics[k]
+            llm_prof["basics"].update({key: h_basics[key] for key in PERSONAL_FIELDS})
+            if not llm_prof["basics"].get("city"):
+                llm_prof["basics"]["city"] = h_basics["city"]
             has_content = any(
                 llm_prof.get(k) for k in ("experiences", "projects", "education", "skills", "summary")
             ) or bool(llm_prof["basics"].get("name"))

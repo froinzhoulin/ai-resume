@@ -19,8 +19,14 @@ from typing import Any
 from .. import analysis, db, llm
 from ..schemas import normalize_profile
 from ..utils import now_iso
-from . import ai_tools
-from .resume_text import fit_resume_text
+from . import ai_changes, ai_tools, repository
+from .resume_text import (
+    MODEL_SAFE_PREFIX,
+    fit_resume_text,
+    likely_legacy_name,
+    redact_legacy_model_text,
+    redact_model_text,
+)
 
 # 单次请求携带的历史消息条数（一轮问答 = 2 条；20 条 ≈ 最近 10 轮）
 HISTORY_WINDOW = 20
@@ -108,10 +114,10 @@ def create_session(
 
 def _profile_digest(profile: dict[str, Any]) -> str:
     prof = normalize_profile(profile)
-    return fit_resume_text(prof, MAX_RESUME_CHARS)
+    return MODEL_SAFE_PREFIX + fit_resume_text(prof, MAX_RESUME_CHARS - len(MODEL_SAFE_PREFIX))
 
 
-def get_session(session_id: str) -> dict[str, Any]:
+def get_session(session_id: str, *, include_changes: bool = True) -> dict[str, Any]:
     row = db.query_one("SELECT * FROM ai_sessions WHERE id = ?", (session_id,))
     if not row:
         raise ChatError(f"会话 {session_id} 不存在")
@@ -124,7 +130,7 @@ def get_session(session_id: str) -> dict[str, Any]:
         }
         for m in db.query("SELECT * FROM ai_messages WHERE session_id = ? ORDER BY id", (session_id,))
     ]
-    return {
+    result = {
         "id": row["id"],
         "resume_id": row["resume_id"],
         "version_id": row["version_id"],
@@ -136,6 +142,9 @@ def get_session(session_id: str) -> dict[str, Any]:
         # role=context 的内部快照不返回给前端；role=tool 的工具调用记录会返回
         "messages": [m for m in messages if m["role"] != "context"],
     }
+    if include_changes:
+        result["proposals"], result["snapshot_version_id"] = ai_changes.session_changes(session_id)
+    return result
 
 
 def list_sessions(limit: int = 20) -> list[dict[str, Any]]:
@@ -158,11 +167,13 @@ def list_sessions(limit: int = 20) -> list[dict[str, Any]]:
 
 
 def delete_session(session_id: str) -> bool:
-    row = db.query_one("SELECT id FROM ai_sessions WHERE id = ?", (session_id,))
-    if not row:
-        return False
-    db.get_conn().execute("DELETE FROM ai_messages WHERE session_id = ?", (session_id,))
-    db.get_conn().execute("DELETE FROM ai_sessions WHERE id = ?", (session_id,))
+    with db.tx():
+        row = db.query_one("SELECT id FROM ai_sessions WHERE id = ?", (session_id,))
+        if not row:
+            return False
+        db.execute("DELETE FROM ai_resume_changes WHERE session_id = ? AND state = 'pending'", (session_id,))
+        db.execute("DELETE FROM ai_messages WHERE session_id = ?", (session_id,))
+        db.execute("DELETE FROM ai_sessions WHERE id = ?", (session_id,))
     with _locks_guard:
         _session_locks.pop(session_id, None)
     return True
@@ -200,17 +211,6 @@ def _compact_tool_payload(item: dict[str, Any]) -> str:
     return json.dumps(fallback, ensure_ascii=False)[:MAX_MESSAGE_CHARS]
 
 
-def _fetch_resume_profile(resume_id: int | None) -> dict[str, Any] | None:
-    if not resume_id:
-        return None
-    from . import repository
-
-    try:
-        return repository.get_resume(int(resume_id))["profile"]
-    except KeyError:
-        return None
-
-
 def _session_resume_id(session: dict[str, Any]) -> int | None:
     """解析会话可调用工具的目标 resume_id：优先显式 resume_id，其次从 version_id 反查所属简历。"""
     rid = session.get("resume_id")
@@ -242,78 +242,151 @@ def append_message(session_id: str, role: str, content: str) -> dict[str, Any]:
 # ------------------------------------------------------------------ 对话
 
 
-def chat(session_id: str, user_message: str, *, use_llm: bool = True) -> dict[str, Any]:
-    """追加一轮对话并返回 AI 回复（同步阻塞，调用方放线程池）。
-
-    支持工具调用：模型请求修改简历时，智能体执行 update_bullet / add_bullet 等工具，
-    把执行结果回传给模型继续对话，直到模型给出最终文字回复。
-    同一会话内串行执行（会话级锁），避免并发消息串上下文。
-    """
-    if not use_llm or not llm.is_configured():
-        raise llm.LLMError("对话式分析需要配置大模型（设置页「快速接入」可一键填入常见厂商）")
-    # 先截到落库上限再往下传：append_message 里还会截一次，
-    # 否则超长消息传给 _history_messages 的 current 与库里截断后的内容不一致，
-    # 去重判断失效，当前消息会在 LLM 上下文里出现两遍。
-    message = (user_message or "").strip()[:MAX_MESSAGE_CHARS]
-    if not message:
-        raise ChatError("消息不能为空")
-    lock = _session_lock(session_id)
-    # 不无限等待：拿不到锁说明该会话已有一轮在跑，直接告诉用户稍后重试
-    if not lock.acquire(timeout=90):
-        raise ChatError("这个会话正在处理上一条消息，请稍候再发")
-    try:
-        return _chat_locked(session_id, message)
-    finally:
-        lock.release()
+def _draft_for(resume_id: int | None) -> ai_changes.Draft | None:
+    if resume_id:
+        try:
+            return ai_changes.Draft(repository.get_resume(resume_id))
+        except KeyError:
+            return None
+    return None
 
 
-def _chat_locked(session_id: str, message: str) -> dict[str, Any]:
-    session = get_session(session_id)
-    user_message = append_message(session_id, "user", message)
+def _legacy_context_redaction_profile(session_id: str) -> dict[str, Any] | None:
+    row = db.query_one(
+        "SELECT content FROM ai_messages WHERE session_id = ? AND role = 'context' ORDER BY id LIMIT 1",
+        (session_id,),
+    )
+    if not row:
+        return None
+    stored = row["content"]
+    if stored.startswith(MODEL_SAFE_PREFIX):
+        return None
+    name = likely_legacy_name(stored)
+    return {"basics": {"name": name}} if name else None
 
-    history = _history_messages(session, message)
-    resume_id = _session_resume_id(session)
-    tools = ai_tools.tool_schemas(int(resume_id)) if resume_id else None
 
-    tool_log: list[dict[str, Any]] = []
-    # convo 累积本次工具往返（function calling 需要把 tool 结果回传给模型）
-    convo: list[dict[str, Any]] = [{"role": "system", "content": _system_prompt(session)}, *history]
-    turn_state: dict[str, Any] = {"mutated": False, "tool_msg_ids": [], "snapshot_version_id": None}
+def _start_turn(
+    session_id: str, user_message: str, *, stage_writes: bool
+) -> tuple[dict[str, Any], ai_changes.Draft | None, list[dict[str, Any]], list[dict[str, Any]] | None]:
+    session = get_session(session_id, include_changes=False)
+    draft = _draft_for(_session_resume_id(session))
+    resume_id = draft.resume["id"] if draft else None
+    profile = _session_profile(session) if session.get("version_id") or not draft else draft.profile
+    system = _system_prompt(session, profile)
+    if draft and session.get("version_id"):
+        system += "\n当前讨论的材料是历史版本。修改提案会针对当前主简历，修改前用 get_resume_snapshot 核对主简历中的要点。"
+    if stage_writes:
+        system += "\n所有工具修改都只形成提案，必须由用户在界面确认。请明确说明内容尚未写入。"
+    message = append_message(session_id, "user", user_message)
+    history = _history_messages(session, user_message)
+    redaction_profile = profile or _legacy_context_redaction_profile(session_id)
+    for item in history:
+        item["content"] = redact_model_text(item["content"], redaction_profile)
+        if draft and session.get("version_id"):
+            item["content"] = redact_model_text(item["content"], draft.resume["profile"])
+    convo = [{"role": "system", "content": system}, *history]
+    return message, draft, convo, ai_tools.tool_schemas(resume_id) if resume_id else None
 
-    try:
-        reply, snapshot_version_id = _run_tool_loop(
-            session_id, convo, tools, resume_id, tool_log, turn_state=turn_state
-        )
-    except Exception as exc:
-        # 失败清理策略：
-        # - 尚未产生任何持久化写入 → 回滚本轮 user 与只读 tool 消息，会话回到「未发送」
-        # - 已执行过写工具 → 保留上下文并落一条 assistant 说明，附加快照 ID 方便撤销
-        if not turn_state["mutated"]:
-            for mid in turn_state["tool_msg_ids"]:
-                _delete_message(session_id, mid)
-            _delete_message(session_id, user_message["id"])
+
+def _outbound(value: Any, profile: dict[str, Any] | None) -> Any:
+    if isinstance(value, str):
+        return redact_model_text(value, profile)
+    if isinstance(value, list):
+        return [_outbound(item, profile) for item in value]
+    if isinstance(value, dict):
+        return {key: _outbound(item, profile) for key, item in value.items()}
+    return value
+
+
+def _execute_tools(
+    session_id: str,
+    convo: list[dict[str, Any]],
+    response: dict[str, Any],
+    draft: ai_changes.Draft | None,
+    tool_records: list[dict[str, Any]],
+    message_ids: list[int],
+    cancelled,
+) -> Iterator[dict[str, Any]]:
+    calls = response["tool_calls"]
+    profile = draft.resume["profile"] if draft else _legacy_context_redaction_profile(session_id)
+    convo.append(
+        {
+            "role": "assistant",
+            "content": redact_model_text(response.get("content") or "", profile),
+            "tool_calls": [
+                {
+                    "id": call.get("id") or "",
+                    "type": "function",
+                    "function": {
+                        "name": call.get("name") or "",
+                        "arguments": json.dumps(_outbound(call.get("arguments") or {}, profile), ensure_ascii=False),
+                    },
+                }
+                for call in calls
+            ],
+        }
+    )
+    for call in calls:
+        if cancelled():
+            return
+        name, args = call.get("name") or "", call.get("arguments") or {}
+        if draft is not None:
+            result = ai_tools.run_tool(draft.resume["id"], name, args, draft=draft)
         else:
-            append_message(
-                session_id,
-                "assistant",
-                f"（处理这条消息时模型调用中断，但此前的 {len(tool_log)} 次工具操作已执行，可在时间线核对。）",
-            )
-            if turn_state["snapshot_version_id"] is not None:
-                try:
-                    exc.snapshot_version_id = turn_state["snapshot_version_id"]  # type: ignore[attr-defined]
-                except Exception:  # noqa: BLE001
-                    pass
-        raise
+            result = {"ok": False, "error": "当前会话未绑定简历，无法执行工具"}
+        tool = {
+            "name": name,
+            "label": ai_tools.tool_label(name),
+            "arguments": args,
+            "result": result,
+            "ok": bool(result.get("ok")),
+        }
+        tool_records.append(tool)
+        message = append_message(session_id, "tool", _compact_tool_payload(tool))
+        message_ids.append(message["id"])
+        convo.append(
+            {
+                "role": "tool",
+                "tool_call_id": call.get("id") or "",
+                "name": name,
+                "content": json.dumps(_outbound(result, profile), ensure_ascii=False),
+            }
+        )
+        yield tool
 
-    ai_message = append_message(session_id, "assistant", reply.strip() or "（无回复内容）")
+
+def _finish_turn(
+    session_id: str,
+    reply: str,
+    draft: ai_changes.Draft | None,
+    tools: list[dict[str, Any]],
+    *,
+    stage_writes: bool,
+) -> dict[str, Any]:
+    change = ai_changes.finish(draft, session_id=session_id, stage=stage_writes) if draft and draft.changed else {}
+    assistant = append_message(session_id, "assistant", reply.strip() or "（无回复内容）")
     return {
         "session_id": session_id,
-        "reply": ai_message["content"],
-        "message": ai_message,
-        "tools": tool_log,
-        # 本轮有写操作时非空：前端据此显示「查看改动 / 撤销本轮修改」
-        "snapshot_version_id": snapshot_version_id,
+        "reply": assistant["content"],
+        "message": assistant,
+        "tools": tools,
+        "snapshot_version_id": change.get("snapshot_version_id"),
+        "proposal": change if stage_writes and change else None,
     }
+
+
+def chat(
+    session_id: str, user_message: str, *, use_llm: bool = True, stage_writes: bool = False
+) -> dict[str, Any]:
+    """Generate a reply and finish one revision-checked editing turn."""
+    events = stream_chat(session_id, user_message, use_llm=use_llm, stage_writes=stage_writes, stream_reply=False)
+    result = None
+    for event in events:
+        if event["event"] == "done":
+            result = {key: value for key, value in event.items() if key != "event"}
+    if result is None:
+        raise ChatError("会话未完成")
+    return result
 
 
 def stream_chat(
@@ -321,9 +394,11 @@ def stream_chat(
     user_message: str,
     *,
     use_llm: bool = True,
+    stage_writes: bool = False,
     cancel_event: threading.Event | None = None,
+    stream_reply: bool = True,
 ) -> Iterator[dict[str, Any]]:
-    """流式会话问答：获取锁、持久化用户消息、执行工具循环，最后流式输出回复文本并落库。"""
+    """Stage an AI editing turn locally and emit its final proposal or committed revision."""
     if not use_llm or not llm.is_configured():
         raise llm.LLMError("对话式分析需要配置大模型（设置页「快速接入」可一键填入常见厂商）")
     message = (user_message or "").strip()[:MAX_MESSAGE_CHARS]
@@ -333,7 +408,7 @@ def stream_chat(
     if not lock.acquire(timeout=90):
         raise ChatError("这个会话正在处理上一条消息，请稍候再发")
     try:
-        yield from _stream_chat_locked(session_id, message, cancel_event=cancel_event)
+        yield from _stream_chat_locked(session_id, message, stage_writes, cancel_event, stream_reply)
     finally:
         lock.release()
 
@@ -341,305 +416,82 @@ def stream_chat(
 def _stream_chat_locked(
     session_id: str,
     message: str,
-    *,
-    cancel_event: threading.Event | None = None,
+    stage_writes: bool,
+    cancel_event: threading.Event | None,
+    stream_reply: bool,
 ) -> Iterator[dict[str, Any]]:
-    session = get_session(session_id)
-    user_msg = append_message(session_id, "user", message)
-    history = _history_messages(session, message)
-    resume_id = _session_resume_id(session)
-    tools = ai_tools.tool_schemas(int(resume_id)) if resume_id else None
+    user, draft, convo, tools = _start_turn(session_id, message, stage_writes=stage_writes)
+    tool_records: list[dict[str, Any]] = []
+    tool_message_ids: list[int] = []
+    chunks: list[str] = []
 
-    tool_log: list[dict[str, Any]] = []
-    tool_msg_ids: list[int] = []
-    mutated = False
-    convo: list[dict[str, Any]] = [{"role": "system", "content": _system_prompt(session)}, *history]
+    def cancelled() -> bool:
+        return cancel_event is not None and cancel_event.is_set()
 
-    yield {"event": "start", "session_id": session_id, "user_message_id": user_msg["id"]}
+    def remove_tools() -> None:
+        for message_id in tool_message_ids:
+            _delete_message(session_id, message_id)
 
-    snapshot_version_id: int | None = None
-    pre_profile: dict[str, Any] | None = None
-    direct_reply = ""
-    got_direct_reply = False
-    emitted_parts: list[str] = []
-
-    def _is_cancelled() -> bool:
-        return bool(cancel_event is not None and cancel_event.is_set())
-
+    completed = False
     try:
-        edited_resume = False
-        for _ in range(MAX_TOOL_ROUNDS):
-            if _is_cancelled():
-                break
-            if not tools:
-                break
-            resp = llm.chat_with_tools(convo, scene="ai_chat", max_tokens=1200, tools=tools)
-            if _is_cancelled():
-                break
-            calls = resp.get("tool_calls") or []
-            if not calls:
-                # 已经拿到最终回复（即使正文为空）时直接复用，避免再发起一次重复的 stream_chat 调用
-                direct_reply = resp.get("content") or ""
-                got_direct_reply = True
-                break
-            convo.append(
-                {
-                    "role": "assistant",
-                    "content": resp.get("content") or "",
-                    "tool_calls": [
-                        {
-                            "id": c.get("id") or "",
-                            "type": "function",
-                            "function": {
-                                "name": c.get("name") or "",
-                                "arguments": json.dumps(c.get("arguments") or {}, ensure_ascii=False),
-                            },
-                        }
-                        for c in calls
-                    ],
-                }
-            )
-            for call in calls:
-                if _is_cancelled():
+        yield {"event": "start", "session_id": session_id, "user_message_id": user["id"]}
+        reply = ""
+        if tools is not None or not stream_reply:
+            for _ in range(MAX_TOOL_ROUNDS):
+                if cancelled():
+                    return
+                response = llm.chat_with_tools(convo, scene="ai_chat", max_tokens=1200, tools=tools)
+                if cancelled():
+                    return
+                if not response.get("tool_calls"):
+                    reply = response.get("content") or ""
                     break
-                name = call.get("name") or ""
-                args = call.get("arguments") or {}
-                # 在首次真正写简历之前实时抓取当前简历作为撤销快照，避免快照过期
-                if resume_id and name in ai_tools.WRITE_TOOLS and pre_profile is None:
-                    pre_profile = _fetch_resume_profile(int(resume_id))
-                result = (
-                    ai_tools.run_tool(int(resume_id), name, args)
-                    if resume_id
-                    else {"ok": False, "error": "当前会话未绑定简历，无法执行工具"}
-                )
-                if result.get("ok") and name in ai_tools.WRITE_TOOLS:
-                    mutated = True
-                    edited_resume = True
-                    if snapshot_version_id is None and pre_profile is not None:
-                        snapshot_version_id = _snapshot_before_ai_edit(int(resume_id), pre_profile)
-                elif result.get("ok") and name != "get_resume_snapshot":
-                    mutated = True
-                item = {
-                    "name": name,
-                    "label": ai_tools.tool_label(name),
-                    "arguments": args,
-                    "result": result,
-                    "ok": bool(result.get("ok")),
-                }
-                tool_log.append(item)
-                # 工具调用同步落库（安全压缩，保证仍是合法 JSON），刷新页面后仍能还原工具卡片
-                t_msg = append_message(session_id, "tool", _compact_tool_payload(item))
-                tool_msg_ids.append(int(t_msg["id"]))
-                yield {"event": "tool", "tool": item}
-                convo.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call.get("id") or "",
-                        "name": name,
-                        "content": json.dumps(result, ensure_ascii=False),
-                    }
-                )
-            if edited_resume:
-                fresh_session = get_session(session_id)
-                convo[0] = {"role": "system", "content": _system_prompt(fresh_session)}
-                edited_resume = False
-
-        if _is_cancelled():
-            if not mutated:
-                for mid in tool_msg_ids:
-                    _delete_message(session_id, mid)
-                _delete_message(session_id, user_msg["id"])
+                for tool in _execute_tools(session_id, convo, response, draft, tool_records, tool_message_ids, cancelled):
+                    yield {"event": "tool", "tool": tool}
+                if draft is not None and draft.changed:
+                    convo[0]["content"] = _system_prompt(get_session(session_id, include_changes=False), draft.profile)
+                    if stage_writes:
+                        convo[0]["content"] += "\n当前内容仅为待用户确认的草稿，尚未写入简历。"
             else:
-                append_message(
-                    session_id,
-                    "assistant",
-                    f"（已停止生成；此前的 {len(tool_log)} 次工具操作已执行，可在时间线核对或一键撤销。）",
-                )
-            return
+                reply = "已达到本轮工具调用上限。"
 
-        if got_direct_reply:
-            # 复用 chat_with_tools 的正文按小块吐出，兼顾前端流式体验且不重复消耗 token
-            step = 24
-            for i in range(0, len(direct_reply), step):
-                if _is_cancelled():
-                    break
-                piece = direct_reply[i : i + step]
-                emitted_parts.append(piece)
-                yield {"event": "chunk", "delta": piece}
-            reply_text = ("".join(emitted_parts) if _is_cancelled() else direct_reply).strip() or "（无回复内容）"
-        else:
-            stream_kwargs: dict[str, Any] = {"scene": "ai_chat", "max_tokens": 1500}
-            if tools and tool_log:
-                stream_kwargs["tools"] = tools
-            for chunk in llm.stream_chat(convo, **stream_kwargs):
-                if _is_cancelled():
-                    break
-                emitted_parts.append(chunk)
+        if cancelled():
+            return
+        if stream_reply:
+            parts = (
+                llm.stream_chat(convo, scene="ai_chat", max_tokens=1500)
+                if tools is None
+                else (reply[i : i + 24] for i in range(0, len(reply), 24))
+            )
+            for chunk in parts:
+                if cancelled():
+                    return
+                chunks.append(chunk)
                 yield {"event": "chunk", "delta": chunk}
-            reply_text = "".join(emitted_parts).strip() or "（无回复内容）"
+            reply = "".join(chunks)
 
-        if _is_cancelled():
-            partial = "".join(emitted_parts).strip()
-            if partial:
-                append_message(session_id, "assistant", partial + "\n\n（已停止生成）")
-            elif not mutated:
-                for mid in tool_msg_ids:
-                    _delete_message(session_id, mid)
-                _delete_message(session_id, user_msg["id"])
-            else:
-                append_message(
-                    session_id,
-                    "assistant",
-                    f"（已停止生成；此前的 {len(tool_log)} 次工具操作已执行，可在时间线核对或一键撤销。）",
-                )
+        if cancelled():
             return
-
-        ai_message = append_message(session_id, "assistant", reply_text)
-        yield {
-            "event": "done",
-            "session_id": session_id,
-            "message": ai_message,
-            "reply": ai_message["content"],
-            "tools": tool_log,
-            "snapshot_version_id": snapshot_version_id,
-        }
-    except Exception as exc:
-        if not mutated:
-            for mid in tool_msg_ids:
-                _delete_message(session_id, mid)
-            _delete_message(session_id, user_msg["id"])
-        else:
+        result = _finish_turn(session_id, reply, draft, tool_records, stage_writes=stage_writes)
+        completed = True
+        yield {"event": "done", **result}
+    except llm.LLMError as exc:
+        if not stage_writes and draft is not None and draft.changed and not cancelled():
+            change = ai_changes.finish(draft, session_id=session_id, stage=False)
             append_message(
-                session_id,
-                "assistant",
-                f"（处理这条消息时模型调用中断，但此前的 {len(tool_log)} 次工具操作已执行，可在时间线核对。）",
+                session_id, "assistant", "（模型调用中断，此前的工具操作已执行，可在时间线核对。）"
             )
-            if snapshot_version_id is not None:
-                try:
-                    exc.snapshot_version_id = snapshot_version_id  # type: ignore[attr-defined]
-                except Exception:  # noqa: BLE001
-                    pass
+            exc.snapshot_version_id = change["snapshot_version_id"]
+            completed = True
         raise
-
-
-def _run_tool_loop(
-    session_id: str,
-    convo: list[dict[str, Any]],
-    tools: list[dict[str, Any]] | None,
-    resume_id: int | None,
-    tool_log: list[dict[str, Any]],
-    pre_profile: dict[str, Any] | None = None,
-    *,
-    turn_state: dict[str, Any] | None = None,
-) -> tuple[str, int | None]:
-    """执行「LLM ↔ 工具」循环直到模型给出最终文字回复。
-
-    返回 (回复文本, 本轮自动快照的版本 id)；tool_log 就地累积；
-    LLM 调用失败时向上抛 LLMError（调用方负责清理）。
-    """
-    reply = ""
-    edited_resume = False
-    snapshot_version_id: int | None = None
-    for _ in range(MAX_TOOL_ROUNDS + 1):
-        resp = llm.chat_with_tools(convo, scene="ai_chat", max_tokens=1200, tools=tools)
-        calls = resp.get("tool_calls") or []
-        if not calls:
-            # 模型不再要求调工具 → 这是最终回复
-            reply = resp.get("content") or ""
-            break
-        # 有工具调用：执行后把结果回传，进入下一轮让模型基于结果继续
-        convo.append(
-            {
-                "role": "assistant",
-                "content": resp.get("content") or "",
-                "tool_calls": [
-                    {
-                        "id": c.get("id") or "",
-                        "type": "function",
-                        "function": {
-                            "name": c.get("name") or "",
-                            "arguments": json.dumps(c.get("arguments") or {}, ensure_ascii=False),
-                        },
-                    }
-                    for c in calls
-                ],
-            }
-        )
-        for call in calls:
-            name = call.get("name") or ""
-            args = call.get("arguments") or {}
-            if resume_id and name in ai_tools.WRITE_TOOLS and pre_profile is None:
-                pre_profile = _fetch_resume_profile(int(resume_id))
-            result = (
-                ai_tools.run_tool(int(resume_id), name, args)
-                if resume_id
-                else {"ok": False, "error": "当前会话未绑定简历，无法执行工具"}
-            )
-            if result.get("ok") and name in ai_tools.WRITE_TOOLS:
-                if turn_state is not None:
-                    turn_state["mutated"] = True
-                edited_resume = True
-                if snapshot_version_id is None and pre_profile is not None:
-                    # 本轮第一次真正改简历：先把改之前的内容存成快照（撤销的回到点）
-                    snapshot_version_id = _snapshot_before_ai_edit(int(resume_id), pre_profile)
-                    if turn_state is not None:
-                        turn_state["snapshot_version_id"] = snapshot_version_id
-            elif result.get("ok") and name != "get_resume_snapshot" and turn_state is not None:
-                turn_state["mutated"] = True
-            item = {
-                "name": name,
-                "label": ai_tools.tool_label(name),
-                "arguments": args,
-                "result": result,
-                "ok": bool(result.get("ok")),
-            }
-            tool_log.append(item)
-            # 工具调用也落库，刷新页面后仍能看到 AI 改了什么
-            t_msg = append_message(session_id, "tool", _compact_tool_payload(item))
-            if turn_state is not None:
-                turn_state["tool_msg_ids"].append(int(t_msg["id"]))
-            convo.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": call.get("id") or "",
-                    "name": name,
-                    "content": json.dumps(result, ensure_ascii=False),
-                }
-            )
-        if edited_resume:
-            # 简历被本轮工具改过：用最新内容重建 system prompt（含新基线分数），
-            # 让模型下一轮看到改完后的真实状态
-            fresh_session = get_session(session_id)
-            convo[0] = {"role": "system", "content": _system_prompt(fresh_session)}
-            edited_resume = False
-    else:
-        # 连续调用工具超过上限仍未给出最终回复
-        reply = reply or "（工具调用次数已达上限，已暂停。可以让我总结一下刚才做了什么。）"
-    return reply, snapshot_version_id
-
-
-def _snapshot_before_ai_edit(resume_id: int, pre_profile: dict[str, Any]) -> int | None:
-    """把 AI 动手前的简历存成命名版本；失败不打断对话（返回 None）。"""
-    from . import repository
-
-    try:
-        base = repository.get_resume(resume_id)
-        version = repository.create_version(
-            resume_id,
-            name=f"AI 修改前快照 · {now_iso()[5:16].replace('T', ' ')}",
-            profile=pre_profile,
-            lang=base.get("lang") or "zh",
-            note="智能体修改前自动保存，可用于一键撤销",
-        )
-        repository.log_event(
-            resume_id=resume_id,
-            version_id=int(version["id"]),
-            kind="ai_snapshot",
-            message=f"AI 修改前自动快照「{version['name']}」",
-        )
-        return int(version["id"])
-    except Exception:  # noqa: BLE001 - 快照只是安全网，失败不应让整轮对话报错
-        return None
+    finally:
+        if not completed:
+            remove_tools()
+            partial = "".join(chunks).strip()
+            if partial and cancelled():
+                append_message(session_id, "assistant", partial + "\n\n（已停止生成，修改建议未写入简历）")
+            else:
+                _delete_message(session_id, user["id"])
 
 
 def _delete_message(session_id: str, message_id: int) -> None:
@@ -648,11 +500,11 @@ def _delete_message(session_id: str, message_id: int) -> None:
     )
 
 
-def _system_prompt(session: dict[str, Any]) -> str:
+def _system_prompt(session: dict[str, Any], profile: dict[str, Any] | None = None) -> str:
     # 优先用会话绑定的真实简历当前内容；简历被 AI 工具改过之后，
     # 冻结的 context 快照就过期了，继续用它模型会基于旧文本给建议。
     # 取不到绑定（会话只传了 profile / 简历已删）时退回建会话时的快照。
-    real_profile = _session_profile(session)
+    real_profile = profile if profile is not None else _session_profile(session)
     if real_profile is not None:
         resume_text = fit_resume_text(real_profile, MAX_RESUME_CHARS)
     else:
@@ -661,8 +513,14 @@ def _system_prompt(session: dict[str, Any]) -> str:
             "SELECT content FROM ai_messages WHERE session_id = ? AND role = 'context' ORDER BY id LIMIT 1",
             (session["id"],),
         ):
-            resume_text = m["content"]
-    jd = (session.get("jd_text") or "")[:MAX_JD_CHARS]
+            stored = m["content"]
+            resume_text = (
+                stored[len(MODEL_SAFE_PREFIX) :]
+                if stored.startswith(MODEL_SAFE_PREFIX)
+                else redact_legacy_model_text(stored)
+            )
+    jd = redact_model_text(session.get("jd_text") or "", real_profile)[:MAX_JD_CHARS]
+    resume_text = redact_model_text(resume_text, real_profile)
     baseline = ""
     if resume_text and jd:
         try:
@@ -677,7 +535,7 @@ def _system_prompt(session: dict[str, Any]) -> str:
             baseline = ""
     parts = [AGENT_SYSTEM]
     if session.get("job_title"):
-        parts.append(f"目标岗位：{session['job_title']}")
+        parts.append(f"目标岗位：{redact_model_text(session['job_title'], real_profile)}")
     if jd:
         parts.append(f"岗位 JD：\n{jd}")
     if resume_text:

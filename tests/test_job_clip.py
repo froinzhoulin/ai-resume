@@ -1,12 +1,19 @@
-"""浏览器书签 / 扩展一键抓取 JD（CORS + 跨域安全放行 + 实时匹配打分）测试。"""
+"""浏览器书签跨域剪藏与专属令牌回归。"""
 from __future__ import annotations
 
 import asyncio
 import json
 from typing import Any
 
+import pytest
+
 from app.main import create_app
-from app.seed import ensure_seed
+from app.services import integration_access
+
+
+def _clip_headers(origin: str) -> dict[str, str]:
+    token = integration_access.issue("bookmarklet", ["clip"])
+    return {"Origin": origin, "X-Integration-Token": token}
 
 
 async def _asgi_call(
@@ -62,10 +69,10 @@ def test_options_clip_job_cors():
     assert headers.get(b"access-control-allow-origin") == b"*"
     assert b"POST" in headers.get(b"access-control-allow-methods", b"")
     assert b"Content-Type" in headers.get(b"access-control-allow-headers", b"")
+    assert b"X-Integration-Token" in headers.get(b"access-control-allow-headers", b"")
 
 
 def test_post_clip_job_cross_origin():
-    ensure_seed()
     payload = {
         "company": "测试科技集团",
         "title": "高级 Go 后端工程师",
@@ -79,7 +86,7 @@ def test_post_clip_job_cross_origin():
         _asgi_call(
             "POST",
             "/api/jobs/clip",
-            headers={"Origin": "https://www.zhipin.com"},
+            headers=_clip_headers("https://www.zhipin.com"),
             json_data=payload,
         )
     )
@@ -90,9 +97,7 @@ def test_post_clip_job_cross_origin():
     job = data["data"]
     assert job["company"] == "测试科技集团"
     assert job["title"] == "高级 Go 后端工程师"
-    assert "match_score" in job
-    assert isinstance(job["match_score"], (int, float))
-    assert isinstance(job.get("matched_skills"), list)
+    assert set(job) == {"id", "company", "title", "url", "deduped"}
 
 
 def test_post_clip_job_deduplication():
@@ -105,7 +110,7 @@ def test_post_clip_job_deduplication():
         "raw_text": "初版 JD 描述：需要 Java 与 Spring Boot",
         "adapter": "bookmarklet",
     }
-    headers = {"Origin": "https://www.liepin.com"}
+    headers = _clip_headers("https://www.liepin.com")
     status1, _, d1, _ = asyncio.run(
         _asgi_call("POST", "/api/jobs/clip", headers=headers, json_data=payload)
     )
@@ -122,7 +127,7 @@ def test_post_clip_job_deduplication():
 
 
 def test_post_clip_job_empty_fails_gracefully():
-    headers = {"Origin": "https://www.lagou.com"}
+    headers = _clip_headers("https://www.lagou.com")
     status, headers_map, data, _ = asyncio.run(
         _asgi_call(
             "POST",
@@ -138,8 +143,7 @@ def test_post_clip_job_empty_fails_gracefully():
     assert "至少填写一个" in data["error"]
 
 
-def test_clip_job_requires_access_token_when_enabled(monkeypatch):
-    """回归：启用访问口令后，OPTIONS 预检放行，但 POST /api/jobs/clip 必须携带有效口令。"""
+def test_clip_job_requires_dedicated_token(monkeypatch):
     monkeypatch.setenv("AI_RESUME_ACCESS_TOKEN", "clip-secret-token")
 
     opt_status, opt_headers, _, _ = asyncio.run(_asgi_call("OPTIONS", "/api/jobs/clip"))
@@ -160,11 +164,15 @@ def test_clip_job_requires_access_token_when_enabled(monkeypatch):
     assert headers_no_token.get(b"access-control-allow-origin") == b"*"
     assert data_no_token and data_no_token["ok"] is False
 
+    status_old_token, _, _, _ = asyncio.run(
+        _asgi_call("POST", "/api/jobs/clip", headers={"X-Access-Token": "clip-secret-token"}, json_data=payload)
+    )
+    assert status_old_token == 401
     status_ok, headers_ok, data_ok, _ = asyncio.run(
         _asgi_call(
             "POST",
             "/api/jobs/clip",
-            headers={"Origin": "https://www.zhipin.com", "X-Access-Token": "clip-secret-token"},
+            headers=_clip_headers("https://www.zhipin.com"),
             json_data=payload,
         )
     )
@@ -182,8 +190,66 @@ def test_clip_job_sanitizes_non_http_url():
         "raw_text": "熟悉 Vue3",
     }
     status, _, data, _ = asyncio.run(
-        _asgi_call("POST", "/api/jobs/clip", headers={"Origin": "https://www.zhipin.com"}, json_data=payload)
+        _asgi_call("POST", "/api/jobs/clip", headers=_clip_headers("https://www.zhipin.com"), json_data=payload)
     )
     assert status == 200
     assert data and data["ok"] is True
     assert data["data"]["url"] == ""
+
+
+def test_integration_tokens_are_client_bound_and_revocable():
+    clip_token = integration_access.issue("bookmarklet", ["clip"])
+    extension_token = integration_access.issue("extension", ["clip"])
+    try:
+        status, _, _, _ = asyncio.run(
+            _asgi_call(
+                "POST",
+                "/api/extension/match-preview",
+                headers={"X-Integration-Token": clip_token},
+                json_data={"title": "后端开发"},
+            )
+        )
+        assert status == 401
+
+        status, _, _, _ = asyncio.run(
+            _asgi_call(
+                "POST",
+                "/api/jobs/clip",
+                headers={
+                    "Origin": "https://www.zhipin.com",
+                    "X-Integration-Token": extension_token,
+                },
+                json_data={"company": "越权测试公司", "title": "后端开发"},
+            )
+        )
+        assert status == 401
+
+        integration_access.revoke("bookmarklet")
+        status, _, _, _ = asyncio.run(
+            _asgi_call(
+                "POST",
+                "/api/jobs/clip",
+                headers={
+                    "Origin": "https://www.zhipin.com",
+                    "X-Integration-Token": clip_token,
+                },
+                json_data={"company": "撤销测试公司", "title": "后端开发"},
+            )
+        )
+        assert status == 401
+    finally:
+        integration_access.revoke("bookmarklet")
+        integration_access.revoke("extension")
+
+
+def test_integration_token_reissue_replaces_old_scopes():
+    old = integration_access.issue("extension", ["match", "autofill"])
+    assert integration_access.granted_scopes("extension", old) == frozenset({"match", "autofill"})
+    new = integration_access.issue("extension", ["clip"])
+    try:
+        assert not integration_access.granted_scopes("extension", old)
+        assert integration_access.granted_scopes("extension", new) == frozenset({"clip"})
+        with pytest.raises(ValueError):
+            integration_access.issue("bookmarklet", ["match"])
+    finally:
+        integration_access.revoke("extension")

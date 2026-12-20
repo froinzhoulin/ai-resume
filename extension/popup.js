@@ -1,7 +1,7 @@
 const DEFAULT_BASE_URL = 'http://127.0.0.1:8765';
 
 const baseUrlInput = document.getElementById('baseUrl');
-const tokenInput = document.getElementById('accessToken');
+const tokenInput = document.getElementById('integrationToken');
 const resumeSelect = document.getElementById('resumeId');
 const msgBox = document.getElementById('msg');
 
@@ -10,9 +10,9 @@ function setMsg(text, isErr = false) {
   msgBox.textContent = text;
 }
 
-function callBg(path, method = 'GET', body = null) {
+function callBg(action, data = null) {
   return new Promise((resolve) => {
-    chrome.runtime.sendMessage({ type: 'WORKBENCH_API', path, method, body }, (res) => {
+    chrome.runtime.sendMessage({ type: 'WORKBENCH_ACTION', action, data }, (res) => {
       resolve(res || { ok: false, error: '后台未响应' });
     });
   });
@@ -26,7 +26,7 @@ async function ensureContentScript(tabId) {
 }
 
 async function refreshResumes(selectedId) {
-  const res = await callBg('/api/extension/autofill-profile', 'GET');
+  const res = await callBg('LIST_RESUMES');
   if (!res.ok) {
     setMsg(res.error || '无法连接工作台', true);
     return;
@@ -43,9 +43,9 @@ async function refreshResumes(selectedId) {
   setMsg(`已连接工作台（共 ${list.length} 份可用简历）`);
 }
 
-chrome.storage.local.get(['baseUrl', 'accessToken', 'resumeId'], (cfg) => {
+chrome.storage.local.get(['baseUrl', 'integrationToken', 'resumeId'], (cfg) => {
   baseUrlInput.value = cfg.baseUrl || DEFAULT_BASE_URL;
-  tokenInput.value = cfg.accessToken || '';
+  tokenInput.value = cfg.integrationToken || '';
   refreshResumes(cfg.resumeId);
 });
 
@@ -62,12 +62,17 @@ document.getElementById('saveCfg').addEventListener('click', async () => {
     setMsg('服务地址仅支持 http:// 或 https:// 协议', true);
     return;
   }
-  const isLoopback = parsedUrl.hostname === '127.0.0.1' || parsedUrl.hostname === 'localhost';
+  const isLoopback =
+    parsedUrl.protocol === 'http:' &&
+    (parsedUrl.hostname === '127.0.0.1' || parsedUrl.hostname === 'localhost');
   if (!isLoopback && chrome.permissions && chrome.permissions.request) {
-    const originPattern = `${parsedUrl.origin}/*`;
-    const granted = await new Promise((resolve) => {
-      chrome.permissions.request({ origins: [originPattern] }, (ok) => resolve(Boolean(ok)));
-    });
+    const originPattern = `${parsedUrl.protocol}//${parsedUrl.hostname}/*`;
+    let granted = false;
+    try {
+      granted = await new Promise((resolve) => {
+        chrome.permissions.request({ origins: [originPattern] }, (ok) => resolve(Boolean(ok)));
+      });
+    } catch (_) {}
     if (!granted) {
       setMsg(`未授予访问 ${parsedUrl.origin} 的主机权限`, true);
       return;
@@ -75,9 +80,9 @@ document.getElementById('saveCfg').addEventListener('click', async () => {
   }
   const baseUrl = `${parsedUrl.origin}${parsedUrl.pathname.replace(/\/+$/, '')}`;
   baseUrlInput.value = baseUrl;
-  const accessToken = tokenInput.value.trim();
+  const integrationToken = tokenInput.value.trim();
   const resumeId = resumeSelect.value ? Number(resumeSelect.value) : null;
-  chrome.storage.local.set({ baseUrl, accessToken, resumeId }, () => {
+  chrome.storage.local.set({ baseUrl, integrationToken, resumeId }, () => {
     refreshResumes(resumeId);
   });
 });
@@ -101,9 +106,8 @@ document.getElementById('btnMatch').addEventListener('click', async () => {
       setMsg('未能从当前网页提取到职位信息', true);
       return;
     }
-    if (resumeSelect.value) job.resume_id = Number(resumeSelect.value);
     setMsg('正在测算匹配度…');
-    const res = await callBg('/api/extension/match-preview', 'POST', job);
+    const res = await callBg('MATCH_JOB', job);
     if (!res.ok) {
       setMsg(res.error || '匹配失败', true);
       return;
@@ -124,15 +128,13 @@ document.getElementById('btnClip').addEventListener('click', async () => {
       setMsg('无法读取当前标签页内容', true);
       return;
     }
-    job.save_job = true;
-    job.create_todo = true;
-    if (resumeSelect.value) job.resume_id = Number(resumeSelect.value);
-    const res = await callBg('/api/extension/match-preview', 'POST', job);
+    const res = await callBg('SAVE_JOB', job);
     if (!res.ok) {
       setMsg(res.error || '抓取入库失败', true);
       return;
     }
-    setMsg(`已收入岗位库并创建待投卡片！匹配度 ${res.data.score} 分`);
+    const score = res.data.score;
+    setMsg(`已收入岗位库并创建待投卡片${score == null ? '' : `，匹配度 ${score} 分`}`);
   });
 });
 
@@ -140,8 +142,12 @@ document.getElementById('btnAutofill').addEventListener('click', async () => {
   const tab = await getActiveTab();
   if (!tab || !tab.id) return;
   await ensureContentScript(tab.id);
-  const qs = resumeSelect.value ? `?resume_id=${encodeURIComponent(resumeSelect.value)}` : '';
-  const res = await callBg(`/api/extension/autofill-profile${qs}`, 'GET');
+  const requested = await chrome.tabs.sendMessage(tab.id, { type: 'GET_AUTOFILL_FIELDS' }).catch(() => null);
+  if (!requested?.fields?.length) {
+    setMsg('未检测到可填充的空白输入框');
+    return;
+  }
+  const res = await callBg('AUTOFILL_FIELDS', { fields: requested.fields });
   if (!res.ok) {
     setMsg(res.error || '获取本地简历失败', true);
     return;

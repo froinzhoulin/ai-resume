@@ -1,4 +1,4 @@
-"""阶段五回归测试：MV3 浏览器扩展后端接口（跨域匹配预览、网申填充字典、ZIP 下载与口令鉴权）。"""
+"""MV3 扩展配对、能力隔离、最小网申字段与 ZIP 下载。"""
 from __future__ import annotations
 
 import copy
@@ -20,10 +20,14 @@ def test_extension_endpoints_cors_autofill_match_and_package(monkeypatch):
     prof["basics"]["links"] = [{"label": "GitHub", "url": "https://github.com/candidate-dev"}]
     resume = repository.create_resume("浏览器扩展测试简历", prof)
 
-    # 1. 跨域 POST /api/extension/match-preview（模拟从招聘网站或 chrome-extension 发起）
+    assert client.get("/api/extension/autofill-profile").status_code == 401
+    credential = client.post(
+        "/api/extension/credentials", json={"client": "extension", "scopes": ["match", "clip", "autofill"]},
+    ).json()["data"]["token"]
+    auth = {"X-Integration-Token": credential, "Origin": "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
     match_resp = client.post(
         "/api/extension/match-preview",
-        headers={"Origin": "https://www.zhipin.com"},
+        headers=auth,
         json={
             "company": "瀚海智能",
             "title": "Python 后端开发",
@@ -37,22 +41,22 @@ def test_extension_endpoints_cors_autofill_match_and_package(monkeypatch):
         },
     )
     assert match_resp.status_code == 200
-    assert match_resp.headers.get("access-control-allow-origin") == "*"
+    assert "access-control-allow-origin" not in match_resp.headers
     m_data = match_resp.json()["data"]
     assert m_data["score"] > 0
     assert m_data["existing_job_id"] is not None
     assert m_data["existing_app_id"] is not None
+    assert "application" not in m_data
 
-    # 2. GET /api/extension/autofill-profile（剔除 base64 头像，返回扁平网申字段）
-    fill_resp = client.get("/api/extension/autofill-profile", params={"resume_id": resume["id"]})
+    fill_resp = client.get(
+        "/api/extension/autofill-profile",
+        params={"resume_id": resume["id"], "fields": "email,github,photo"},
+        headers=auth,
+    )
     assert fill_resp.status_code == 200
-    assert fill_resp.headers.get("access-control-allow-origin") == "*"
+    assert "access-control-allow-origin" not in fill_resp.headers
     f_data = fill_resp.json()["data"]
-    assert "photo" not in f_data["profile"]["basics"]
-    fields = f_data["fields"]
-    assert fields["email"] == prof["basics"]["email"]
-    assert fields["github"] == "https://github.com/candidate-dev"
-    assert fields["skills_text"]
+    assert f_data == {"fields": {"email": prof["basics"]["email"], "github": "https://github.com/candidate-dev"}}
 
     # 3. GET /api/extension/package.zip（校验扩展压缩包结构与 manifest.json 合法性）
     pkg_resp = client.get("/api/extension/package.zip")
@@ -66,18 +70,27 @@ def test_extension_endpoints_cors_autofill_match_and_package(monkeypatch):
         manifest = json.loads(zf.read("ai-resume-extension/manifest.json").decode("utf-8"))
         assert manifest["manifest_version"] == 3
 
-    # 4. 启用访问口令时：OPTIONS 预检放行，未带口令拦截 401（含 CORS 头），携带正确口令放行
     monkeypatch.setenv("AI_RESUME_ACCESS_TOKEN", "ext-secret-token")
-    opt_resp = client.options("/api/extension/match-preview")
-    assert opt_resp.status_code == 204
+    admin = {"X-Access-Token": "ext-secret-token"}
+    assert client.get("/api/extension/autofill-profile", headers=admin).status_code == 401
+    assert client.get("/api/extension/resumes", headers=auth).status_code == 200
+    assert client.get("/api/config", headers=auth).status_code == 401
+    assert client.delete("/api/extension/credentials/extension", headers=admin).status_code == 200
+    assert client.get("/api/extension/resumes", headers=auth).status_code == 401
 
-    unauth_resp = client.get("/api/extension/autofill-profile")
-    assert unauth_resp.status_code == 401
-    assert unauth_resp.headers.get("access-control-allow-origin") == "*"
 
-    auth_resp = client.get(
-        "/api/extension/autofill-profile",
-        headers={"X-Access-Token": "ext-secret-token"},
+def test_extension_match_token_cannot_read_fill_fields_or_write_jobs():
+    client = TestClient(app)
+    assert client.post(
+        "/api/extension/credentials", headers={"Origin": "https://jobs.example"},
+        json={"client": "extension", "scopes": ["autofill"]},
+    ).status_code == 403
+    credential = client.post(
+        "/api/extension/credentials", json={"client": "extension", "scopes": ["match"]},
+    ).json()["data"]["token"]
+    auth = {"X-Integration-Token": credential}
+    assert client.get("/api/extension/autofill-profile", params={"fields": "email"}, headers=auth).status_code == 403
+    response = client.post(
+        "/api/extension/match-preview", headers=auth, json={"title": "Python 开发", "save_job": True},
     )
-    assert auth_resp.status_code == 200
-    assert auth_resp.json()["ok"] is True
+    assert response.status_code == 403

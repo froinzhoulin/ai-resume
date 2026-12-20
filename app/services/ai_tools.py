@@ -14,14 +14,13 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from .. import tasks
 from ..schemas import normalize_profile
-from . import repository
+from . import ai_changes, repository
 
 MAX_TEXT_LEN = 600
 
 # 会改动简历内容的工具（save_version 只存版本不改本体，get_resume_snapshot 只读）。
-# ai_chat 据此在每轮首次写操作前自动存快照，供「一键撤销」回退。
+# 对话先在内存草稿执行工具，确认后把整轮修改一次写入。
 WRITE_TOOLS = frozenset(
     {
         "update_bullet",
@@ -56,7 +55,7 @@ def tool_label(name: str) -> str:
 # 允许 AI 修改的 basics 字段（白名单，避免 AI 乱改姓名/照片）。
 # 注意：必须是 schemas.normalize_profile 会保留的真实字段；
 # summary 之类的章节字段不在 basics 里，不能用这个工具改。
-BASICS_FIELDS = ("headline", "city", "email", "phone")
+BASICS_FIELDS = ("headline", "city")
 
 
 class ToolError(RuntimeError):
@@ -122,7 +121,7 @@ def tool_schemas(resume_id: int) -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "update_basics",
-                "description": "更新简历基本信息中的某个字段（仅限 headline/city/email/phone）。",
+                "description": "更新简历基本信息中的职位标题或城市。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -275,118 +274,99 @@ def _clean_text(text: Any) -> str:
     return value
 
 
-def _load_profile(resume_id: int) -> dict[str, Any]:
-    try:
-        resume = repository.get_resume(resume_id)
-    except KeyError as exc:
-        raise ToolError(f"简历 {resume_id} 不存在") from exc
-    return normalize_profile(resume["profile"])
+def _save_profile(draft: ai_changes.Draft, profile: dict[str, Any], message: str) -> None:
+    draft.profile = normalize_profile(profile)
+    draft.messages.append(message)
 
 
-def _save_profile(resume_id: int, profile: dict[str, Any], message: str) -> dict[str, Any]:
-    updated = repository.update_resume(resume_id, {"profile": profile})
-    repository.log_event(resume_id=resume_id, kind="ai_edit", message=message)
-    # 广播给所有打开的页面：编辑页若正开着这份简历，提示用户刷新，
-    # 避免用户随后点「保存」用编辑器里的旧内容覆盖掉 AI 刚写入的修改。
-    tasks.emit(
-        {
-            "type": "resume_updated",
-            "resume_id": resume_id,
-            "source": "ai_edit",
-            "message": message[:120],
-        }
-    )
-    return updated
-
-
-def tool_update_bullet(resume_id: int, args: dict[str, Any]) -> dict[str, Any]:
+def tool_update_bullet(draft: ai_changes.Draft, args: dict[str, Any]) -> dict[str, Any]:
     path = str(args.get("path") or "")
     text = _clean_text(args.get("text"))
     bucket, idx, bidx = _parse_bullet_path(path)
-    profile = _load_profile(resume_id)
+    profile = normalize_profile(draft.profile)
     try:
         old = profile[bucket][idx]["bullets"][bidx]
     except (IndexError, KeyError, TypeError) as exc:
         raise ToolError(f"path 指向的要点不存在：{path}") from exc
     profile[bucket][idx]["bullets"][bidx] = text
-    _save_profile(resume_id, profile, f"AI 改写要点 [{path}]：{old[:30]}… → {text[:30]}…")
+    _save_profile(draft, profile, f"AI 改写要点 [{path}]：{old[:30]}… → {text[:30]}…")
     return {"ok": True, "path": path, "old": old, "new": text, "message": f"已改写要点 {path}"}
 
 
-def tool_add_bullet(resume_id: int, args: dict[str, Any]) -> dict[str, Any]:
+def tool_add_bullet(draft: ai_changes.Draft, args: dict[str, Any]) -> dict[str, Any]:
     path = str(args.get("path") or "")
     text = _clean_text(args.get("text"))
     bucket, idx = _parse_entry_path(path)
-    profile = _load_profile(resume_id)
+    profile = normalize_profile(draft.profile)
     try:
         entry = profile[bucket][idx]
     except (IndexError, KeyError, TypeError) as exc:
         raise ToolError(f"path 指向的经历不存在：{path}") from exc
     entry.setdefault("bullets", []).append(text)
-    _save_profile(resume_id, profile, f"AI 新增要点 [{path}]：{text[:40]}…")
+    _save_profile(draft, profile, f"AI 新增要点 [{path}]：{text[:40]}…")
     return {"ok": True, "path": path, "new": text, "message": f"已在 {path} 新增一条要点"}
 
 
-def tool_remove_bullet(resume_id: int, args: dict[str, Any]) -> dict[str, Any]:
+def tool_remove_bullet(draft: ai_changes.Draft, args: dict[str, Any]) -> dict[str, Any]:
     path = str(args.get("path") or "")
     if args.get("confirm") is not True:
         raise ToolError("删除要点前必须先向用户确认，并传入 confirm=true")
     bucket, idx, bidx = _parse_bullet_path(path)
-    profile = _load_profile(resume_id)
+    profile = normalize_profile(draft.profile)
     try:
         old = profile[bucket][idx]["bullets"].pop(bidx)
     except (IndexError, KeyError, TypeError) as exc:
         raise ToolError(f"path 指向的要点不存在：{path}") from exc
-    _save_profile(resume_id, profile, f"AI 删除要点 [{path}]：{old[:40]}…")
+    _save_profile(draft, profile, f"AI 删除要点 [{path}]：{old[:40]}…")
     return {"ok": True, "path": path, "removed": old, "message": f"已删除要点 {path}"}
 
 
-def tool_update_basics(resume_id: int, args: dict[str, Any]) -> dict[str, Any]:
+def tool_update_basics(draft: ai_changes.Draft, args: dict[str, Any]) -> dict[str, Any]:
     field = str(args.get("field") or "")
     if field not in BASICS_FIELDS:
         raise ToolError(f"field 只允许 {', '.join(BASICS_FIELDS)}")
     value = str(args.get("value") or "").strip()[:MAX_TEXT_LEN]
-    profile = _load_profile(resume_id)
+    profile = normalize_profile(draft.profile)
     old = profile["basics"].get(field) or ""
     profile["basics"][field] = value
-    _save_profile(resume_id, profile, f"AI 更新基本信息 [{field}]：{old[:20]}… → {value[:20]}…")
+    _save_profile(draft, profile, f"AI 更新基本信息 [{field}]：{old[:20]}… → {value[:20]}…")
     return {"ok": True, "field": field, "old": old, "new": value, "message": f"已更新 {field}"}
 
 
-def tool_update_summary(resume_id: int, args: dict[str, Any]) -> dict[str, Any]:
+def tool_update_summary(draft: ai_changes.Draft, args: dict[str, Any]) -> dict[str, Any]:
     raw = str(args.get("text") or "").strip()
     if not raw:
         raise ToolError("个人总结内容不能为空")
     text = raw[:800]
-    profile = _load_profile(resume_id)
+    profile = normalize_profile(draft.profile)
     old = profile.get("summary") or ""
     profile["summary"] = text
-    _save_profile(resume_id, profile, f"AI 更新个人总结：{text[:36]}…")
+    _save_profile(draft, profile, f"AI 更新个人总结：{text[:36]}…")
     return {"ok": True, "old": old, "new": text, "message": "已更新个人总结"}
 
 
-def tool_update_skills(resume_id: int, args: dict[str, Any]) -> dict[str, Any]:
+def tool_update_skills(draft: ai_changes.Draft, args: dict[str, Any]) -> dict[str, Any]:
     raw_skills = args.get("skills")
     if not isinstance(raw_skills, list) or not raw_skills:
         raise ToolError("skills 必须是非空分组数组")
     normalized = normalize_profile({"skills": raw_skills})["skills"]
     if not normalized:
         raise ToolError("解析后的技能列表为空，请提供有效的 group 与 items")
-    profile = _load_profile(resume_id)
+    profile = normalize_profile(draft.profile)
     old = profile.get("skills") or []
     profile["skills"] = normalized
     total_items = sum(len(g.get("items") or []) for g in normalized)
-    _save_profile(resume_id, profile, f"AI 更新技能清单（共 {len(normalized)} 组 / {total_items} 项）")
+    _save_profile(draft, profile, f"AI 更新技能清单（共 {len(normalized)} 组 / {total_items} 项）")
     return {"ok": True, "old": old, "skills": normalized, "message": f"已更新 {len(normalized)} 个技能分组"}
 
 
-def tool_reorder_bullets(resume_id: int, args: dict[str, Any]) -> dict[str, Any]:
+def tool_reorder_bullets(draft: ai_changes.Draft, args: dict[str, Any]) -> dict[str, Any]:
     path = str(args.get("path") or "")
     bucket, idx = _parse_entry_path(path)
     order = args.get("order")
     if not isinstance(order, list) or not all(isinstance(x, int) and not isinstance(x, bool) for x in order):
         raise ToolError("order 必须是整数下标数组")
-    profile = _load_profile(resume_id)
+    profile = normalize_profile(draft.profile)
     try:
         entry = profile[bucket][idx]
     except (IndexError, KeyError, TypeError) as exc:
@@ -396,11 +376,11 @@ def tool_reorder_bullets(resume_id: int, args: dict[str, Any]) -> dict[str, Any]
         raise ToolError(f"order 必须是 0..{max(len(bullets) - 1, 0)} 的完整无重复排列，当前共 {len(bullets)} 条要点")
     reordered = [bullets[i] for i in order]
     entry["bullets"] = reordered
-    _save_profile(resume_id, profile, f"AI 重排要点顺序 [{path}]：{order}")
+    _save_profile(draft, profile, f"AI 重排要点顺序 [{path}]：{order}")
     return {"ok": True, "path": path, "order": order, "bullets": reordered, "message": f"已重排 {path} 的 {len(reordered)} 条要点"}
 
 
-def tool_add_project(resume_id: int, args: dict[str, Any]) -> dict[str, Any]:
+def tool_add_project(draft: ai_changes.Draft, args: dict[str, Any]) -> dict[str, Any]:
     name = str(args.get("name") or args.get("company") or args.get("title") or "").strip()[:120]
     if not name:
         raise ToolError("新增项目必须提供项目名称 name")
@@ -421,10 +401,10 @@ def tool_add_project(resume_id: int, args: dict[str, Any]) -> dict[str, Any]:
     normalized_proj = normalize_profile({"projects": [proj_raw]})["projects"]
     if not normalized_proj:
         raise ToolError("项目内容校验未通过")
-    profile = _load_profile(resume_id)
+    profile = normalize_profile(draft.profile)
     profile.setdefault("projects", []).append(normalized_proj[0])
     new_idx = len(profile["projects"]) - 1
-    _save_profile(resume_id, profile, f"AI 新增项目经历「{name}」")
+    _save_profile(draft, profile, f"AI 新增项目经历「{name}」")
     return {
         "ok": True,
         "path": f"projects.{new_idx}",
@@ -433,18 +413,15 @@ def tool_add_project(resume_id: int, args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def tool_save_version(resume_id: int, args: dict[str, Any]) -> dict[str, Any]:
+def tool_save_version(draft: ai_changes.Draft, args: dict[str, Any]) -> dict[str, Any]:
     name = str(args.get("name") or "").strip()[:60] or "AI 定制版"
     note = str(args.get("note") or "").strip()[:200]
-    try:
-        version = repository.create_version(resume_id, name=name, note=note or "AI 智能体保存")
-    except KeyError as exc:
-        raise ToolError(f"简历 {resume_id} 不存在") from exc
-    return {"ok": True, "version_id": version["id"], "name": name, "message": f"已保存版本「{name}」"}
+    draft.versions.append({"name": name, "note": note or "AI 智能体保存", "profile": draft.profile})
+    return {"ok": True, "name": name, "message": f"待保存版本「{name}」"}
 
 
-def tool_get_resume_snapshot(resume_id: int, args: dict[str, Any]) -> dict[str, Any]:
-    profile = _load_profile(resume_id)
+def tool_get_resume_snapshot(draft: ai_changes.Draft, args: dict[str, Any]) -> dict[str, Any]:
+    profile = normalize_profile(draft.profile)
     items: list[dict[str, Any]] = []
     for bucket in ("experiences", "projects"):
         for i, entry in enumerate(profile.get(bucket) or []):
@@ -467,7 +444,7 @@ def tool_get_resume_snapshot(resume_id: int, args: dict[str, Any]) -> dict[str, 
     }
 
 
-TOOL_IMPL: dict[str, Callable[[int, dict[str, Any]], dict[str, Any]]] = {
+TOOL_IMPL: dict[str, Callable[[ai_changes.Draft, dict[str, Any]], dict[str, Any]]] = {
     "update_bullet": tool_update_bullet,
     "add_bullet": tool_add_bullet,
     "remove_bullet": tool_remove_bullet,
@@ -481,13 +458,26 @@ TOOL_IMPL: dict[str, Callable[[int, dict[str, Any]], dict[str, Any]]] = {
 }
 
 
-def run_tool(resume_id: int, name: str, args: dict[str, Any]) -> dict[str, Any]:
+def run_tool(
+    resume_id: int, name: str, args: dict[str, Any], *, draft: ai_changes.Draft | None = None
+) -> dict[str, Any]:
     """执行一个工具；参数非法时返回 ok=False 而不是抛异常（结果会回传给模型）。"""
     impl = TOOL_IMPL.get(name)
     if not impl:
         return {"ok": False, "error": f"未知工具：{name}"}
     try:
-        return impl(resume_id, args or {})
+        if draft is not None:
+            result = impl(draft, args or {})
+            if name != "get_resume_snapshot" and result.get("ok"):
+                return {**result, "staged": True, "message": "已加入待确认的修改建议"}
+            return result
+        standalone = ai_changes.Draft(repository.get_resume(resume_id))
+        result = impl(standalone, args or {})
+        if standalone.changed:
+            applied = ai_changes.finish(standalone, session_id=None, stage=False)
+            if name == "save_version":
+                result.update(version_id=applied["version_ids"][0], message=f"已保存版本「{result['name']}」")
+        return result
     except ToolError as exc:
         return {"ok": False, "error": str(exc)}
     except Exception as exc:  # noqa: BLE001 - 工具失败不应打断整轮对话

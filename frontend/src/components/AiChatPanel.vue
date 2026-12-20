@@ -28,16 +28,18 @@ const props = defineProps({
   canEditResume: { type: Boolean, default: false },
   resumeId: { type: [Number, String], default: null },
   snapshotVersionId: { type: [Number, String], default: null },
+  proposals: { type: Array, default: () => [] },
+  proposalBusy: { type: String, default: null },
   chatError: { type: String, default: '' },
   quickPrompts: { type: Array, default: () => [] },
-  emptyTitle: { type: String, default: '告诉我你想怎么改，我会直接帮你落地' },
+  emptyTitle: { type: String, default: '告诉我你想怎么改' },
   emptyHint: { type: String, default: '' },
   placeholder: { type: String, default: '输入指令，如：把第一段经历的第一条要点量化一下…' },
   resetLabel: { type: String, default: '新会话' },
   fillHeight: { type: Boolean, default: true },
 })
 
-const emit = defineEmits(['send', 'stop', 'reset', 'undone'])
+const emit = defineEmits(['send', 'stop', 'reset', 'undone', 'apply-proposal', 'discard-proposal'])
 
 const inputText = ref('')
 const listEl = ref(null)
@@ -56,7 +58,7 @@ function scrollToBottom() {
 }
 
 watch(
-  () => [props.timeline.length, props.timeline[props.timeline.length - 1]?.content, props.sending],
+  () => [props.timeline.length, props.timeline[props.timeline.length - 1]?.content, props.sending, props.proposals.length],
   () => scrollToBottom(),
 )
 
@@ -154,7 +156,7 @@ defineExpose({ scrollToBottom, restoreInput })
             </span>
             <span class="tool-name">{{ toolTitle(item) }}</span>
             <el-tag size="small" :type="item.ok ? 'success' : 'danger'" effect="light">
-              {{ item.ok ? '已执行' : '失败' }}
+              {{ !item.ok ? '失败' : item.result?.staged ? '建议' : '已执行' }}
             </el-tag>
           </div>
 
@@ -205,6 +207,35 @@ defineExpose({ scrollToBottom, restoreInput })
           </div>
         </div>
       </template>
+
+      <el-card v-for="proposal in proposals" :key="proposal.id" shadow="never" class="tool-card">
+        <div class="tool-head">
+          <span class="tool-name">待确认的简历修改</span>
+        </div>
+        <details v-if="proposal.diff.length">
+          <summary>查看修改前后差异</summary>
+          <pre class="proposal-diff"><span
+            v-for="(line, index) in proposal.diff"
+            :key="index"
+            :class="line.startsWith('+') ? 'diff-new' : line.startsWith('-') ? 'diff-old' : ''"
+          >{{ line }}{{ '\n' }}</span></pre>
+        </details>
+        <p v-if="proposal.versions.length">将保存版本 {{ proposal.versions.join('、') }}</p>
+        <div class="proposal-actions">
+          <el-button text size="small" :disabled="sending || !!proposalBusy" @click="emit('discard-proposal', proposal.id)">
+            放弃建议
+          </el-button>
+          <el-button
+            type="primary"
+            size="small"
+            :loading="proposalBusy === proposal.id"
+            :disabled="sending || !!proposalBusy"
+            @click="emit('apply-proposal', proposal.id)"
+          >
+            确认应用
+          </el-button>
+        </div>
+      </el-card>
 
       <!-- 等待首字响应时的思考指示 -->
       <div v-if="showThinkingBubble" class="msg assistant">
@@ -439,6 +470,20 @@ defineExpose({ scrollToBottom, restoreInput })
   gap: 3px;
   font-size: 12px;
   line-height: 1.55;
+}
+
+.proposal-diff {
+  max-height: 230px;
+  overflow: auto;
+  white-space: pre;
+  font-size: 12px;
+}
+
+.proposal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 8px;
 }
 
 .diff-old {

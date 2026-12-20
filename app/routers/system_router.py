@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
 import math
 import re
 from pathlib import Path
@@ -213,14 +212,14 @@ def auth_login(req: LoginRequest, request: Request) -> Any:
     if not expected:
         return ok({"enabled": False, "authed": True})
     token = str(req.data().get("token") or "")
-    if not token or not hmac.compare_digest(token, expected):
+    if not security.token_matches(token, expected):
         return fail("口令不正确", status=403)
     forwarded_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
     is_https = request.url.scheme == "https" or forwarded_proto == "https"
     response = JSONResponse(ok({"enabled": True, "authed": True}))
     response.set_cookie(
         security.COOKIE_NAME,
-        token,
+        security.cookie_token_value(token),
         httponly=True,
         secure=is_https,
         samesite="lax",
@@ -486,14 +485,20 @@ async def restore_backup(request: Request) -> Any:
         filename = str(body.get("filename") or "").strip()
         mode = str(body.get("mode") or "replace").strip()
         if "restore_config" in body:
-            restore_config = bool(body.get("restore_config"))
+            raw_restore_config = body.get("restore_config")
+            if isinstance(raw_restore_config, bool):
+                restore_config = raw_restore_config
+            elif isinstance(raw_restore_config, (int, float)):
+                restore_config = bool(raw_restore_config)
+            else:
+                restore_config = str(raw_restore_config).strip().lower() not in ("", "0", "false", "no", "off")
         if not filename:
             return fail("请提供要恢复的备份 filename", status=400)
     else:
         form = await request.form()
         mode = str(form.get("mode") or "replace").strip()
         rc_val = str(form.get("restore_config") or "true").strip().lower()
-        restore_config = rc_val not in ("false", "0", "no")
+        restore_config = rc_val not in ("false", "0", "no", "off")
         upload = form.get("file")
         filename = str(form.get("filename") or "").strip()
         if upload is not None and hasattr(upload, "read"):

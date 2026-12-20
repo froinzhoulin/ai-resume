@@ -15,6 +15,7 @@ from typing import Any
 from .. import config, db, llm
 from ..analysis import _CANONICAL_VARIANTS, _term_in_text, _tfidf_vectors, canonical_of, extract_terms
 from ..utils import clamp, fullwidth_to_half, now_iso
+from .resume_text import redact_model_text
 
 MAX_CHUNK_CHARS = 1800
 MAX_CHUNKS = 6
@@ -49,19 +50,22 @@ class SemanticSession:
         self.model = str(emb.get("model") or "text-embedding-3-small").strip()
         llm_cfg = self.cfg.get("llm") or {}
         self.base_url = str(emb.get("base_url") or llm_cfg.get("base_url") or "").strip()
-        self.api_key = str(emb.get("api_key") or llm_cfg.get("api_key") or "").strip()
+        self.api_key = llm.embedding_api_key(self.base_url, str(emb.get("api_key") or ""), llm_cfg)
         raw_budget = emb.get("budget_seconds", DEFAULT_BUDGET_SECONDS) if self.budget_seconds is None else self.budget_seconds
         try:
             self.budget_seconds = clamp(float(raw_budget), 5.0, 600.0)
         except (TypeError, ValueError):
             self.budget_seconds = DEFAULT_BUDGET_SECONDS
 
-    def similarity(self, resume_text: str, jd_text: str) -> tuple[float, dict[str, Any]]:
+    def similarity(
+        self, resume_text: str, jd_text: str, *, profile: dict[str, Any] | None = None
+    ) -> tuple[float, dict[str, Any]]:
         cos_sim: float | None = None
         used_remote = False
         if self.remote_enabled and not self.remote_failed and resume_text.strip() and jd_text.strip():
             try:
-                left, right = self._vector(resume_text), self._vector(jd_text)
+                left = self._vector(redact_model_text(resume_text, profile))
+                right = self._vector(redact_model_text(jd_text, profile))
                 cos_sim = llm.cosine_embedding(left, right)
                 used_remote = True
             except Exception as exc:  # noqa: BLE001 - 可选增强失败统一降级
@@ -165,8 +169,10 @@ def split_text(text: str) -> list[str]:
     return chunks
 
 
-def semantic_similarity_details(resume_text: str, jd_text: str) -> tuple[float, dict[str, Any]]:
-    return SemanticSession().similarity(resume_text, jd_text)
+def semantic_similarity_details(
+    resume_text: str, jd_text: str, *, profile: dict[str, Any] | None = None
+) -> tuple[float, dict[str, Any]]:
+    return SemanticSession().similarity(resume_text, jd_text, profile=profile)
 
 
 def _load_persistent(cache_key: str, text_hash: str) -> list[float] | None:

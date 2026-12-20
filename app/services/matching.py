@@ -162,17 +162,24 @@ def _job_row(row: Any) -> dict[str, Any]:
     }
 
 
-def list_jobs(limit: int = 100, offset: int = 0, query: str = "") -> list[dict[str, Any]]:
+def _job_filter(query: str, city: str) -> tuple[str, list[Any]]:
+    conditions = []
+    params: list[Any] = []
     if query.strip():
         like = f"%{db.esc_like(query.strip())}%"
-        rows = db.query(
-            "SELECT * FROM job_descriptions WHERE company LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\'"
-            " OR city LIKE ? ESCAPE '\\' OR raw_text LIKE ? ESCAPE '\\'"
-            " ORDER BY id DESC LIMIT ? OFFSET ?",
-            (like, like, like, like, limit, offset),
+        conditions.append(
+            "(company LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\' OR city LIKE ? ESCAPE '\\' OR raw_text LIKE ? ESCAPE '\\')"
         )
-    else:
-        rows = db.query("SELECT * FROM job_descriptions ORDER BY id DESC LIMIT ? OFFSET ?", (limit, offset))
+        params.extend([like] * 4)
+    if city.strip():
+        conditions.append("city LIKE ? ESCAPE '\\'")
+        params.append(f"%{db.esc_like(city.strip())}%")
+    return (" WHERE " + " AND ".join(conditions) if conditions else ""), params
+
+
+def list_jobs(limit: int = 100, offset: int = 0, query: str = "", city: str = "") -> list[dict[str, Any]]:
+    where, params = _job_filter(query, city)
+    rows = db.query("SELECT * FROM job_descriptions" + where + " ORDER BY id DESC LIMIT ? OFFSET ?", [*params, limit, offset])
     return [_job_row(r) for r in rows]
 
 
@@ -210,12 +217,10 @@ def rank_jobs_for_resume(
 ) -> dict[str, Any]:
     """4.3 岗位排序：对一批岗位逐条打分并排序。"""
     resume_text_probe = profile
-    jobs = list_jobs(limit=500)
-    if keyword.strip():
-        low = keyword.strip().lower()
-        jobs = [j for j in jobs if low in (j["company"] + j["title"] + j["raw_text"]).lower()]
-    if city.strip():
-        jobs = [j for j in jobs if city.strip() in (j["city"] or "")]
+    max_candidates = 500
+    jobs = list_jobs(limit=max_candidates + 1, query=keyword, city=city)
+    truncated = len(jobs) > max_candidates
+    jobs = jobs[:max_candidates]
 
     from .semantic import SemanticSession
 
@@ -268,6 +273,8 @@ def rank_jobs_for_resume(
     return {
         "total": len(ranked),
         "items": ranked[:limit],
+        "candidate_count": len(jobs),
+        "truncated": truncated,
         "adapters": ADAPTER_INFO,
         "semantic_mode": "embedding" if semantic_session.remote_enabled and not semantic_session.remote_failed else "tfidf",
         "fallback_reason": semantic_session.fallback_reason,

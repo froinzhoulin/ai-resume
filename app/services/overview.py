@@ -1,7 +1,7 @@
 """工作总览分析（模块 3.6+）：把散在各表里的数据聚合成一屏可读的「工作分析」。"""
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -89,10 +89,10 @@ def resume_pool() -> dict[str, Any]:
 
 
 def application_funnel() -> dict[str, Any]:
-    """投递转化漏斗 + 各环节平均停留天数。"""
+    """Current status counts and all-time conversion from observed stage events."""
     from ..lexicon import STATUS_LABELS, STATUS_ORDER
 
-    rows = db.query("SELECT status, applied_at, created_at, updated_at FROM applications")
+    rows = db.query("SELECT id, status, applied_at FROM applications")
     counter: Counter[str] = Counter()
     for row in rows:
         counter[row["status"]] += 1
@@ -108,33 +108,51 @@ def application_funnel() -> dict[str, Any]:
         for s in STATUS_ORDER
     ]
 
-    submitted = total - counter.get("todo", 0)
-    reached_interview = counter.get("interview", 0) + counter.get("offer", 0)
+    stages: dict[int, set[str]] = defaultdict(set)
+    last_entry: dict[int, tuple[str, datetime]] = {}
+    dwell_samples: dict[str, list[float]] = defaultdict(list)
+    for event in db.query("""
+        SELECT application_id, from_status, to_status, created_at FROM timeline_events
+        WHERE application_id IS NOT NULL AND kind IN ('create', 'status')
+        ORDER BY application_id, created_at, id
+    """):
+        app_id = event["application_id"]
+        status = event["to_status"]
+        if status not in STATUS_ORDER:
+            continue
+        stages[app_id].add(status)
+        if event["from_status"] in STATUS_ORDER:
+            stages[app_id].add(event["from_status"])
+        at = _parse_date(event["created_at"])
+        if at is None:
+            continue
+        previous = last_entry.get(app_id)
+        if previous and previous[0] == status:
+            continue
+        if previous and previous[0] == event["from_status"] and at >= previous[1]:
+            dwell_samples[previous[0]].append((at - previous[1]).total_seconds() / 86400)
+        last_entry[app_id] = (status, at)
+
+    for row in rows:
+        stages[row["id"]].add(row["status"])
+        if row["applied_at"]:
+            stages[row["id"]].add("applied")
+    submitted = sum(bool(stages[row["id"]] - {"todo"}) for row in rows)
+    reached_interview = sum(bool(states & {"interview", "offer"}) for states in stages.values())
+    offers = sum("offer" in states for states in stages.values())
+    rejected = sum("rejected" in states for states in stages.values())
     conversion = {
         "submitted": submitted,
         "interview_rate": round(reached_interview / submitted * 100, 1) if submitted else 0,
-        "offer_rate": round(counter.get("offer", 0) / submitted * 100, 1) if submitted else 0,
-        "reject_rate": round(counter.get("rejected", 0) / submitted * 100, 1) if submitted else 0,
+        "offer_rate": round(offers / submitted * 100, 1) if submitted else 0,
+        "reject_rate": round(rejected / submitted * 100, 1) if submitted else 0,
     }
-
-    dwell: dict[str, float] = {}
-    for row in rows:
-        if row["status"] == "todo":
-            continue
-        start = _parse_date(row["applied_at"] or row["created_at"])
-        end = _parse_date(row["updated_at"])
-        if start and end and end >= start:
-            dwell.setdefault(row["status"], 0)
-            dwell[row["status"]] += (end - start).days
-    for k, v in dwell.items():
-        cnt = counter.get(k, 0) or 1
-        dwell[k] = round(v / cnt, 1)
 
     return {
         "total": total,
         "funnel": funnel,
         "conversion": conversion,
-        "avg_dwell_days": dwell,
+        "avg_dwell_days": {status: round(sum(samples) / len(samples), 1) for status, samples in dwell_samples.items()},
     }
 
 

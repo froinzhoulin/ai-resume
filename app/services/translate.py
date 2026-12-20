@@ -8,6 +8,7 @@ from typing import Any
 
 from .. import llm
 from ..schemas import normalize_profile
+from .resume_text import PERSONAL_FIELDS, profile_for_model
 
 ZH_TO_EN_TERMS: tuple[tuple[str, str], ...] = (
     ("高级后端开发工程师", "Senior Backend Software Engineer"),
@@ -64,7 +65,7 @@ TRANSLATE_SYSTEM_EN = (
     "Strict Rules:\n"
     "1. Preserve the EXACT JSON structure and keys (basics, summary, experiences, projects, education, skills, certificates, awards, languages, custom).\n"
     "2. Start experience/project bullets with strong English Action Verbs (e.g., Architected, Engineered, Spearheaded, Optimized, Reduced).\n"
-    "3. NEVER invent, alter, or drop any metrics, percentages, latencies, QPS, dates, URLs, emails, or phone numbers.\n"
+    "3. NEVER invent, alter, or drop any metrics, percentages, latencies, QPS, or dates. Identifying fields were removed and will be restored locally; do not emit emails, phone numbers, photos, or personal links.\n"
     "4. Translate '至今' to 'Present'. Output valid JSON only."
 )
 
@@ -74,7 +75,7 @@ TRANSLATE_SYSTEM_ZH = (
     "严格要求：\n"
     "1. 保持完全一致的 JSON 字段层级（basics, summary, experiences, projects, education, skills, certificates, awards, languages, custom）。\n"
     "2. 工作与项目要点使用专业强动词开头（如：主导、重构、搭建、设计、优化），保留 Python/Go/Redis/QPS/P99 等通用技术专有名词不强行硬译。\n"
-    "3. 严禁篡改或遗漏任何数字、百分比、日期、链接、邮箱或手机号；'Present' 译为 '至今'。仅输出合法 JSON。"
+    "3. 严禁篡改或遗漏任何数字、百分比、日期；身份信息已移除并将在本地还原，请勿输出邮箱、手机号、照片或个人链接。'Present' 译为 '至今'。仅输出合法 JSON。"
 )
 
 
@@ -120,20 +121,15 @@ def translate_profile(
         raise ValueError("target_lang 仅支持 en 或 zh")
 
     prof = normalize_profile(profile)
-    original_photo = prof["basics"].get("photo") or ""
-    original_email = prof["basics"].get("email") or ""
-    original_phone = prof["basics"].get("phone") or ""
-    original_links = copy.deepcopy(prof["basics"].get("links") or [])
-
-    payload_for_llm = copy.deepcopy(prof)
-    payload_for_llm["basics"]["photo"] = ""
+    personal = {key: prof["basics"][key] for key in PERSONAL_FIELDS}
 
     warnings: list[str] = []
     if use_llm and llm.is_configured():
         sys_prompt = TRANSLATE_SYSTEM_EN if target_lang == "en" else TRANSLATE_SYSTEM_ZH
         user_prompt = (
             f"Target Language: {'English (en)' if target_lang == 'en' else 'Chinese (zh)'}\n"
-            f"Source Resume JSON:\n{json.dumps(payload_for_llm, ensure_ascii=False)}"
+            f"Source Resume JSON:\n{json.dumps(profile_for_model(prof), ensure_ascii=False)}\n"
+            "Keep the order of every list. Identifying fields were removed before translation and will be restored locally."
         )
         try:
             translated_raw = llm.chat_json(
@@ -144,13 +140,10 @@ def translate_profile(
             )
             if isinstance(translated_raw, dict) and ("basics" in translated_raw or "experiences" in translated_raw):
                 merged = normalize_profile(translated_raw)
-                merged["basics"]["photo"] = original_photo
-                if original_email and not merged["basics"].get("email"):
-                    merged["basics"]["email"] = original_email
-                if original_phone and not merged["basics"].get("phone"):
-                    merged["basics"]["phone"] = original_phone
-                if original_links and not merged["basics"].get("links"):
-                    merged["basics"]["links"] = original_links
+                merged["basics"].update(personal)
+                if len(merged["projects"]) == len(prof["projects"]):
+                    for index, project in enumerate(merged["projects"]):
+                        project["link"] = prof["projects"][index]["link"]
                 return {
                     "profile": merged,
                     "target_lang": target_lang,
@@ -170,7 +163,7 @@ def translate_profile(
         )
 
     fallback = _rule_translate_profile(prof, target_lang)
-    fallback["basics"]["photo"] = original_photo
+    fallback["basics"].update(personal)
     return {
         "profile": fallback,
         "target_lang": target_lang,

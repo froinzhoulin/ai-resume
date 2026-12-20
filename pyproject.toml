@@ -31,7 +31,7 @@ include = ["app*"]
 testpaths = ["tests"]
 # 禁用 pytest 的 tmpdir 插件：它创建目录用 mkdir(mode=0o700)，本机沙箱会拒绝
 # 对这类目录枚举/收尾清理（sessionfinish 抛 PermissionError）。数据目录改由
-# tests/conftest.py 用普通 mkdir 自建（session 级、每次运行重建）。
+# tests/conftest.py 用普通 mkdir 按 pytest 进程独立创建，避免并行运行互相覆盖。
 # cacheprovider 同理：.pytest_cache 写入被沙箱拒绝，只会产生告警。
 addopts = "-p no:tmpdir -p no:cacheprovider"
 

@@ -21,6 +21,34 @@ const restoring = ref(false)
 const restoreInputRef = ref(null)
 const restoreMode = ref('replace')
 
+function modeFor(filename) {
+  return /\.zip$/i.test(filename) ? 'replace' : restoreMode.value
+}
+
+function restoreMessage(filename, mode) {
+  if (/\.zip$/i.test(filename)) {
+    return `用 ZIP 备份「${filename}」覆盖当前数据库？恢复前会自动保存一份安全备份。`
+  }
+  const action = mode === 'merge' ? '合并到当前数据' : '覆盖当前简历、版本、岗位、投递与时间线'
+  return `用业务 JSON「${filename}」${action}？单份简历文件会新增一份简历。`
+}
+
+function showRestoreResult(data) {
+  if (data.already_imported) {
+    toast('这份业务备份已导入', 'ok')
+    return
+  }
+  if (data.kind === 'single_resume_json' && data.resume) {
+    toast(`已导入单份简历：#${data.resume.id} ${data.resume.title}`, 'ok')
+  } else {
+    const counts = data.counts || {}
+    const safety = data.safety_backup ? `，已保存安全备份 ${data.safety_backup}` : ''
+    toast(`已恢复简历 ${counts.resumes ?? 0} 份、投递 ${counts.applications ?? 0} 条${safety}`, 'ok')
+  }
+  for (const warning of data.warnings || []) toast(warning, 'warn')
+  emit('restored')
+}
+
 async function backup() {
   if (backingUp.value) return
   backingUp.value = true
@@ -51,31 +79,28 @@ async function exportJson() {
 
 async function restoreFromExisting(row) {
   if (!row || restoring.value) return
+  const mode = modeFor(row.filename)
   try {
     await ElMessageBox.confirm(
-      `确定用备份「${row.filename}」恢复数据吗？系统会在恢复前自动创建一份 pre-restore 安全备份，并保留本机已配置的 API Key。`,
+      restoreMessage(row.filename, mode),
       '确认恢复备份',
       { type: 'warning', confirmButtonText: '确认恢复', cancelButtonText: '取消' },
     )
   } catch {
     return
   }
+  if (restoring.value) return
   restoring.value = true
   const res = await api('/api/backup/restore', {
     method: 'POST',
-    body: { filename: row.filename, mode: restoreMode.value, restore_config: true },
+    body: { filename: row.filename, mode, restore_config: true },
   })
   restoring.value = false
   if (!res.ok) {
     toast(res.error || '恢复失败', 'err')
     return
   }
-  const c = (res.data && res.data.counts) || {}
-  toast(
-    `恢复成功（简历 ${c.resumes ?? 0} / 版本 ${c.versions ?? 0} / 岗位 ${c.jobs ?? 0} / 投递 ${c.applications ?? 0}），已留存安全备份 ${res.data.safety_backup || ''}`,
-    'ok',
-  )
-  emit('restored')
+  showRestoreResult(res.data)
 }
 
 function triggerRestoreUpload() {
@@ -87,23 +112,25 @@ function triggerRestoreUpload() {
 
 async function onRestoreFilePicked(e) {
   const file = e && e.target && e.target.files && e.target.files[0]
-  if (!file) return
+  if (!file || restoring.value) return
   if (!/\.(zip|json)$/i.test(file.name)) {
     toast('仅支持 .zip 或 .json 格式的备份文件', 'err')
     return
   }
+  const mode = modeFor(file.name)
   try {
     await ElMessageBox.confirm(
-      `即将从文件「${file.name}」${restoreMode.value === 'merge' && /\.json$/i.test(file.name) ? '合并导入' : '覆盖恢复'}数据。执行前会自动生成一份本地安全备份。是否继续？`,
+      restoreMessage(file.name, mode),
       '上传恢复确认',
       { type: 'warning', confirmButtonText: '开始恢复', cancelButtonText: '取消' },
     )
   } catch {
     return
   }
+  if (restoring.value) return
   const fd = new FormData()
   fd.append('file', file)
-  fd.append('mode', restoreMode.value)
+  fd.append('mode', mode)
   fd.append('restore_config', 'true')
   restoring.value = true
   const res = await api('/api/backup/restore', { method: 'POST', body: fd })
@@ -112,16 +139,7 @@ async function onRestoreFilePicked(e) {
     toast(res.error || '上传恢复失败', 'err')
     return
   }
-  if (res.data && res.data.kind === 'single_resume_json' && res.data.resume) {
-    toast(`已导入单份简历：#${res.data.resume.id} ${res.data.resume.title}`, 'ok')
-  } else {
-    const c = (res.data && res.data.counts) || {}
-    toast(
-      `恢复完成（简历 ${c.resumes ?? 0} / 版本 ${c.versions ?? 0} / 岗位 ${c.jobs ?? 0} / 投递 ${c.applications ?? 0}）`,
-      'ok',
-    )
-  }
-  emit('restored')
+  showRestoreResult(res.data)
 }
 
 async function deleteExportFile(filename) {

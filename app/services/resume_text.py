@@ -12,19 +12,116 @@
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from ..schemas import normalize_profile
 
+PERSONAL_FIELDS = ("name", "email", "phone", "photo", "links", "extra")
+MODEL_SAFE_PREFIX = "[[model-safe-v2]]\n"
+_REDACTED = "[个人信息已省略]"
+_PRIVATE_TEXT = re.compile(
+    r"(?<![A-Z0-9._%+-])[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}(?![A-Z0-9.-])"
+    r"|(?:https?://|www\.)[^\s<>\[\]{}()\"'，。；、]+"
+    r"|(?<!\d)(?:\+?86[ -]?)?1[3-9]\d[ -]?\d{4}[ -]?\d{4}(?!\d)"
+    r"|(?<!\d)(?:\+1[ .-]?(?:\(\d{3}\)|\d{3})[ .-]?\d{3}[ .-]?\d{4}"
+    r"|(?:\(\d{3}\)|\d{3})[ .-]\d{3}[ .-]\d{4})(?!\d)"
+    r"|(?<!\d)\d{17}[\dX](?!\d)",
+    re.IGNORECASE,
+)
+
+
+def redact_model_text(text: str, profile: dict[str, Any] | None = None) -> str:
+    """Remove common contact strings and known profile identifiers from outgoing free text."""
+    basics = profile.get("basics") if isinstance(profile, dict) else None
+    if not isinstance(basics, dict):
+        basics = {}
+    photo = str(basics.get("photo") or "")
+    if photo and photo in text:
+        text = text.replace(photo, _REDACTED)
+    values = [str(basics.get(key) or "").strip() for key in ("name", "email", "phone")]
+    links = basics.get("links")
+    if isinstance(links, list):
+        values.extend(str(link.get("url") or "").strip() for link in links if isinstance(link, dict))
+    extra = basics.get("extra")
+    for value in extra if isinstance(extra, list) else []:
+        raw = str(value or "").strip()
+        if not raw:
+            continue
+        values.append(raw)
+        if ":" in raw or "：" in raw:
+            suffix = re.split(r"[:：]", raw, maxsplit=1)[1].strip()
+            values.append(suffix)
+    for val in sorted({v for v in values if v}, key=len, reverse=True):
+        pattern = re.escape(val)
+        if val.isascii() and val.replace(" ", "").isalpha():
+            pattern = rf"(?<![A-Za-z]){pattern}(?![A-Za-z])"
+        text = re.sub(pattern, _REDACTED, text, flags=re.IGNORECASE)
+    return _PRIVATE_TEXT.sub(_REDACTED, text)
+
+
+def likely_legacy_name(text: str) -> str:
+    """Detect the first-line name used by context snapshots created before v2 redaction."""
+    for line in str(text or "").splitlines():
+        candidate = line.strip()
+        if not candidate:
+            continue
+        if (
+            2 <= len(candidate) <= 24
+            and not re.search(r"[\d@/:：|]", candidate)
+            and not re.search(
+                r"工程师|经理|主管|总监|架构|开发|设计|分析|运营|销售|顾问|产品|"
+                r"engineer|developer|manager|analyst|designer|consultant|architect|specialist|"
+                r"scientist|student|intern|lead|owner|founder|director|officer|head",
+                candidate,
+                re.IGNORECASE,
+            )
+            and (
+                re.fullmatch(r"[\u3400-\u9fff·]{2,6}", candidate)
+                or re.fullmatch(r"[A-Za-z][A-Za-z.'-]*(?:\s+[A-Za-z][A-Za-z.'-]*){0,3}", candidate)
+            )
+        ):
+            return candidate
+        break
+    return ""
+
+
+def redact_legacy_model_text(text: str) -> str:
+    """Best-effort redaction for context snapshots created before structured whitelisting."""
+    likely_name = likely_legacy_name(text)
+    return redact_model_text(text, {"basics": {"name": likely_name}} if likely_name else None)
+
+
+def profile_for_model(profile: dict[str, Any]) -> dict[str, Any]:
+    """Keep professional evidence and omit contact fields from the outbound profile copy."""
+    if not isinstance(profile, dict):
+        profile = {}
+    basics = profile.get("basics")
+    source = normalize_profile({**profile, "basics": dict(basics) if isinstance(basics, dict) else {}})
+
+    def sanitize(value: Any) -> Any:
+        if isinstance(value, str):
+            return redact_model_text(value, source)
+        if isinstance(value, list):
+            return [sanitize(item) for item in value]
+        if isinstance(value, dict):
+            return {key: sanitize(item) for key, item in value.items()}
+        return value
+
+    outbound = dict(source)
+    outbound["basics"] = {key: value for key, value in source["basics"].items() if key not in PERSONAL_FIELDS}
+    outbound["projects"] = [{key: value for key, value in project.items() if key != "link"} for project in source["projects"]]
+    return sanitize(outbound)
+
 
 def fit_resume_text(profile: dict[str, Any], limit: int = 3200) -> str:
-    prof = normalize_profile(profile)
+    prof = profile_for_model(profile)
 
     def flatten() -> list[list[str]]:
         # 与 schemas.profile_to_text 相同的展平顺序，按章节分组
         b = prof["basics"]
         groups = [
-            [x for x in (b.get("name"), b.get("headline"), b.get("city"), b.get("email"), b.get("phone")) if x],
+            [x for x in (b.get("headline"), b.get("city")) if x],
             [prof["summary"]] if prof.get("summary") else [],
             [],  # experiences
             [],  # projects

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "AI 求职工作台助手",
-  "version": "1.0.0",
-  "description": "本地优先的求职浏览器助手：绕过 CSP 抓取招聘 JD、侧边实时测算简历匹配分、北森/Moka/Workday 网申表单半自动一键填充。",
+  "version": "1.1.0",
+  "description": "从招聘页面剪藏岗位、计算本地简历匹配分，在浏览器扩展面板按需填充网申表单。",
   "permissions": [
     "activeTab",
     "storage",

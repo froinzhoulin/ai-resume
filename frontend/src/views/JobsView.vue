@@ -460,6 +460,13 @@ onMounted(async () => {
       <div v-if="ranking && rankTask" class="small muted mb-3">{{ rankTask.message || '排队中…' }}</div>
 
       <el-alert
+        v-if="rankMeta?.truncated"
+        type="warning"
+        :closable="false"
+        :title="`本次按筛选条件分析了最新的 ${rankMeta.candidate_count} 个岗位。缩小筛选范围可定位更早的岗位。`"
+      />
+
+      <el-alert
         v-if="rankMeta"
         class="mb-3"
         :type="rankMeta.semantic_mode === 'embedding' ? 'success' : 'info'"

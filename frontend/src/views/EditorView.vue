@@ -1,7 +1,7 @@
 <script setup>
 // 现代组件化简历编辑器：结构化编辑 + 自动同步 JSON 面板 + 脏状态保护（Ctrl+S / 路由离开拦截）
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import {
   Check,
@@ -33,6 +33,7 @@ const loading = ref(false)
 const saving = ref(false)
 const savingVersion = ref(false)
 const aiStaleVisible = ref(false)
+const revisionConflict = ref(false)
 const currentId = ref(null)
 const loadedVersion = ref(null)
 const resumeMeta = ref({})
@@ -42,7 +43,13 @@ const mainTab = ref('form')
 const activeTab = ref('basics')
 
 const isDirty = ref(false)
+const jsonUnapplied = ref(false)
+const hasDraft = computed(() => isDirty.value || jsonUnapplied.value)
 let suppressDirty = false
+let editSequence = 0
+let loadSequence = 0
+let versionLoadSequence = 0
+let navigatingAfterSave = false
 
 function emptyProfile() {
   return {
@@ -245,6 +252,7 @@ function syncFormTexts() {
   awardsText.value = joinLines(profile.awards)
   langsText.value = (profile.languages || []).map((l) => (l.level ? `${l.name}（${l.level}）` : l.name)).join('\n')
   jsonText.value = JSON.stringify(serializeProfilePayload(), null, 2)
+  jsonUnapplied.value = false
 }
 
 function applyProfile(next, { markDirty = false } = {}) {
@@ -255,20 +263,26 @@ function applyProfile(next, { markDirty = false } = {}) {
   syncFormTexts()
   nextTick(() => {
     suppressDirty = false
-    if (markDirty) isDirty.value = true
+    if (markDirty) {
+      isDirty.value = true
+      editSequence += 1
+    }
   })
 }
 
 watch(
   [form, profile, certsText, awardsText, langsText],
   () => {
-    if (!suppressDirty) isDirty.value = true
+    if (!suppressDirty) {
+      isDirty.value = true
+      editSequence += 1
+    }
   },
   { deep: true },
 )
 
 watch(mainTab, (tab) => {
-  if (tab === 'json') {
+  if (tab === 'json' && !jsonUnapplied.value) {
     jsonText.value = JSON.stringify(serializeProfilePayload(), null, 2)
   }
 })
@@ -321,6 +335,10 @@ function splitTags(v) {
 }
 
 function resetToNew() {
+  loadSequence += 1
+  loading.value = false
+  revisionConflict.value = false
+  aiStaleVisible.value = false
   suppressDirty = true
   currentId.value = null
   loadedVersion.value = null
@@ -342,23 +360,38 @@ function resetToNew() {
   isDirty.value = false
 }
 
-async function loadResume(id) {
+async function loadResume(id, { versionId = null } = {}) {
+  const sequence = ++loadSequence
   loading.value = true
   const res = await api('/api/resumes/' + encodeURIComponent(id))
-  loading.value = false
+  if (sequence !== loadSequence) return false
   if (!res.ok) {
+    loading.value = false
     toast(res.error || '简历加载失败', 'err')
-    return
+    return false
   }
-  suppressDirty = true
   const item = res.data
+  let version = null
+  if (versionId) {
+    const snapshot = await api('/api/versions/' + encodeURIComponent(versionId))
+    if (sequence !== loadSequence) return false
+    if (snapshot.ok && snapshot.data.resume_id === item.id) {
+      version = snapshot.data
+    } else {
+      toast(snapshot.error || '该版本不属于当前简历', 'err')
+    }
+  }
+  loading.value = false
+  suppressDirty = true
   currentId.value = item.id
-  loadedVersion.value = null
+  loadedVersion.value = version
   resumeMeta.value = item
+  revisionConflict.value = false
+  aiStaleVisible.value = false
   form.title = item.title || ''
   form.lang = item.lang || 'zh'
   form.tags = (item.tags || []).join('，')
-  applyProfile(item.profile || {})
+  applyProfile(version?.profile || item.profile || {})
   stats.value = item.stats || null
   const vs = Array.isArray(item.versions) ? item.versions : null
   if (vs) {
@@ -374,10 +407,7 @@ async function loadResume(id) {
   loadEvents()
   isDirty.value = false
 
-  const qVer = route.query.version
-  if (qVer) {
-    await loadVersionById(Number(qVer), { silentConfirm: true })
-  }
+  return true
 }
 
 async function loadTemplates() {
@@ -398,32 +428,54 @@ async function loadEvents() {
 }
 
 async function save({ silent = false } = {}) {
+  if (saving.value || loading.value) return null
+  if (jsonUnapplied.value) {
+    toast('请先将 JSON 修改应用到表单', 'err')
+    return null
+  }
+  if (route.params.id && String(currentId.value) !== String(route.params.id)) {
+    toast('当前简历尚未成功载入', 'err')
+    return null
+  }
+  saving.value = true
   const payload = cleanProfilePayload()
+  await nextTick()
   const body = {
     title: form.title.trim() || '未命名简历',
     lang: form.lang,
     tags: splitTags(form.tags),
     profile: payload,
   }
-  saving.value = true
-  const res = currentId.value
-    ? await api('/api/resumes/' + currentId.value, { method: 'PUT', body })
+  const resumeId = currentId.value
+  const sequence = editSequence
+  if (resumeId) body.expected_revision = resumeMeta.value.revision
+  const res = resumeId
+    ? await api('/api/resumes/' + resumeId, { method: 'PUT', body })
     : await api('/api/resumes', { method: 'POST', body })
   saving.value = false
   if (!res.ok) {
+    if (res.code === 'revision_conflict') revisionConflict.value = true
     toast(res.error || '保存失败', 'err')
     return null
   }
   const item = res.data
   resumeMeta.value = item
+  revisionConflict.value = false
+  aiStaleVisible.value = false
   loadedVersion.value = null
-  isDirty.value = false
+  if (sequence === editSequence) isDirty.value = false
   saveHint.value = '已保存 ' + new Date().toLocaleTimeString()
   if (item.stats) stats.value = item.stats
   if (!silent) toast('已保存', 'ok')
-  if (!currentId.value) {
+  if (!resumeId || (route.query.version && !hasDraft.value)) {
     currentId.value = item.id
-    await router.replace('/resumes/' + item.id)
+    navigatingAfterSave = true
+    try {
+      if (!resumeId) await router.replace('/resumes/' + item.id)
+      else await router.replace({ query: { ...route.query, version: undefined } })
+    } finally {
+      navigatingAfterSave = false
+    }
   }
   loadVersions()
   loadEvents()
@@ -433,12 +485,11 @@ async function save({ silent = false } = {}) {
 async function saveVersion() {
   savingVersion.value = true
   const saved = await save({ silent: true })
-  const id = currentId.value || (saved && saved.id)
-  if (!id) {
+  if (!saved) {
     savingVersion.value = false
-    toast('请先保存简历', 'err')
     return
   }
+  const id = saved.id
   const body = {
     name: versionName.value.trim() || '版本 ' + new Date().toLocaleString(),
     template: verTemplate.value,
@@ -457,8 +508,33 @@ async function saveVersion() {
   loadEvents()
 }
 
-async function loadVersionById(vid, { silentConfirm = false } = {}) {
-  if (!silentConfirm && isDirty.value) {
+async function keepDraftAsVersion() {
+  if (!currentId.value || savingVersion.value) return
+  if (jsonUnapplied.value) {
+    toast('请先将 JSON 修改应用到表单', 'err')
+    return
+  }
+  savingVersion.value = true
+  const res = await api('/api/resumes/' + currentId.value + '/versions', {
+    method: 'POST',
+    body: {
+      name: '冲突草稿 ' + new Date().toLocaleString(),
+      template: verTemplate.value,
+      lang: verLang.value,
+      profile: serializeProfilePayload(),
+    },
+  })
+  savingVersion.value = false
+  if (!res.ok) {
+    toast(res.error || '草稿版本保存失败', 'err')
+    return
+  }
+  toast('简历正文已另存为草稿版本', 'ok')
+  loadVersions()
+}
+
+async function loadVersionById(vid) {
+  if (hasDraft.value) {
     try {
       await ElMessageBox.confirm('当前编辑器有未保存修改，载入历史版本将覆盖当前表单内容，确定继续？', '载入版本', {
         type: 'warning',
@@ -469,14 +545,28 @@ async function loadVersionById(vid, { silentConfirm = false } = {}) {
       return
     }
   }
+  const loadedResumeId = currentId.value
+  const sequence = loadSequence
+  const draftSequence = editSequence
+  const pendingJson = jsonUnapplied.value ? jsonText.value : null
+  const versionSequence = ++versionLoadSequence
   const res = await api('/api/versions/' + vid)
+  if (sequence !== loadSequence || loadedResumeId !== currentId.value || versionSequence !== versionLoadSequence) return
+  if (draftSequence !== editSequence || pendingJson !== (jsonUnapplied.value ? jsonText.value : null)) {
+    toast('草稿刚刚有变化，请重新确认是否载入历史版本', 'info')
+    return
+  }
   if (!res.ok) {
     toast(res.error || '版本加载失败', 'err')
     return
   }
   const v = res.data || {}
+  if (v.resume_id !== loadedResumeId) {
+    toast('该版本不属于当前简历', 'err')
+    return
+  }
   loadedVersion.value = v
-  applyProfile(v.profile || {}, { markDirty: !silentConfirm })
+  applyProfile(v.profile || {}, { markDirty: true })
   toast(`已载入版本「${v.name || '#' + vid}」`, 'ok')
 }
 
@@ -645,13 +735,18 @@ function onKeydown(e) {
 }
 
 function onBeforeUnload(e) {
-  if (!isDirty.value) return
+  if (!hasDraft.value && !saving.value) return
   e.preventDefault()
   e.returnValue = ''
 }
 
-onBeforeRouteLeave(async () => {
-  if (!isDirty.value) return true
+async function canReplaceDraft() {
+  if (navigatingAfterSave) return true
+  if (saving.value) {
+    toast('简历正在保存，请稍候', 'info')
+    return false
+  }
+  if (!hasDraft.value) return true
   try {
     await ElMessageBox.confirm('当前简历有尚未保存的改动，确定离开编辑器？', '未保存的修改', {
       type: 'warning',
@@ -662,6 +757,12 @@ onBeforeRouteLeave(async () => {
   } catch {
     return false
   }
+}
+
+onBeforeRouteLeave(canReplaceDraft)
+onBeforeRouteUpdate((to, from) => {
+  if (to.params.id === from.params.id && to.query.version === from.query.version) return true
+  return canReplaceDraft()
 })
 
 const onAiResumeUpdated = (msg) => {
@@ -669,18 +770,23 @@ const onAiResumeUpdated = (msg) => {
   if (msg.source === 'ai_edit' || msg.source === 'ai_undo') aiStaleVisible.value = true
 }
 
-async function reloadAfterAiEdit() {
-  aiStaleVisible.value = false
+async function restoreMainResume() {
   if (!currentId.value) return
-  await loadResume(currentId.value)
-  toast('已载入 AI 修改后的最新内容', 'ok')
+  if (route.query.version) {
+    await router.replace({ query: { ...route.query, version: undefined } })
+    return
+  }
+  if (await canReplaceDraft()) await loadResume(currentId.value)
 }
 
 watch(
-  () => route.params.id,
-  (v) => {
-    if (v === undefined || v === null || v === '') resetToNew()
-    else if (String(currentId.value) !== String(v)) loadResume(v)
+  [() => route.params.id, () => route.query.version],
+  ([id, version], [, previousVersion]) => {
+    if (!id) resetToNew()
+    else if (navigatingAfterSave && String(currentId.value) === String(id) && !version) return
+    else if (String(currentId.value) !== String(id) || version !== previousVersion) {
+      loadResume(id, { versionId: version })
+    }
   },
 )
 
@@ -690,11 +796,12 @@ onMounted(() => {
   window.addEventListener('beforeunload', onBeforeUnload)
   loadTemplates()
   const id = route.params.id
-  if (id) loadResume(id)
+  if (id) loadResume(id, { versionId: route.query.version })
   else resetToNew()
 })
 
 onUnmounted(() => {
+  loadSequence += 1
   clearResumeUpdatedHandler(onAiResumeUpdated)
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('beforeunload', onBeforeUnload)
@@ -715,7 +822,7 @@ const headerSub = computed(() => {
       :title="currentId ? form.title || '未命名简历' : '新建简历'"
       :subtitle="headerSub"
       :icon="Document"
-      :badge="isDirty ? '有未保存修改' : ''"
+      :badge="hasDraft ? '有未保存修改' : ''"
       badge-type="warning"
     >
       <template #actions>
@@ -737,20 +844,24 @@ const headerSub = computed(() => {
       </template>
     </PageHeader>
 
-    <el-alert v-if="aiStaleVisible" type="warning" show-icon :closable="false" class="mb-3">
+    <el-alert v-if="aiStaleVisible || revisionConflict" type="warning" show-icon :closable="false" class="mb-3">
       <template #title>
-        <span>AI 智能体刚刚更新了这份简历，建议重新载入后再继续编辑，避免覆盖 AI 的改动。</span>
-        <el-button size="small" type="primary" :icon="Refresh" class="ml-2" @click="reloadAfterAiEdit">
+        <span v-if="revisionConflict">简历已在其他操作中更新。当前草稿已保留，请核对最新内容。</span>
+        <span v-else>AI 智能体已更新这份简历。</span>
+        <el-button size="small" type="primary" :icon="Refresh" class="ml-2" @click="restoreMainResume">
           载入最新内容
         </el-button>
-        <el-button size="small" text @click="aiStaleVisible = false">忽略</el-button>
+        <el-button v-if="revisionConflict" size="small" :loading="savingVersion" @click="keepDraftAsVersion">
+          另存正文为草稿版本
+        </el-button>
+        <el-button v-if="!revisionConflict" size="small" text @click="aiStaleVisible = false">忽略</el-button>
       </template>
     </el-alert>
 
     <el-alert v-if="loadedVersion" type="info" show-icon :closable="false" class="mb-3">
       <template #title>
         <span>当前预览的是历史版本快照「{{ loadedVersion.name }}」；点击「保存简历」将用该快照内容更新主简历。</span>
-        <el-button size="small" text type="primary" :icon="RefreshLeft" class="ml-2" @click="loadResume(currentId)">
+        <el-button size="small" text type="primary" :icon="RefreshLeft" class="ml-2" @click="restoreMainResume">
           恢复主简历内容
         </el-button>
       </template>
@@ -829,7 +940,7 @@ const headerSub = computed(() => {
                 class="mb-3"
                 title="切换到本页已自动同步最新表单内容；手动编辑后请点击「应用 JSON」再保存。"
               />
-              <el-input v-model="jsonText" type="textarea" :rows="18" class="mono-input" />
+              <el-input v-model="jsonText" type="textarea" :rows="18" class="mono-input" @input="jsonUnapplied = true" />
               <div class="row mt-3">
                 <el-button type="primary" plain :icon="Check" @click="applyJson">应用 JSON 到表单</el-button>
               </div>
@@ -893,7 +1004,7 @@ const headerSub = computed(() => {
     <!-- 吸底保存操作栏 -->
     <div class="sticky-save-bar">
       <div class="bar-left">
-        <el-tag v-if="isDirty" type="warning" effect="light" round>
+        <el-tag v-if="hasDraft" type="warning" effect="light" round>
           <el-icon><WarningFilled /></el-icon>
           有未保存修改
         </el-tag>

@@ -151,7 +151,7 @@ async function ensureChatSession(forceNew = false) {
     return false
   }
   chatSessionId.value = res.data.id
-  chat.hydrateFromMessages(res.data.messages || [])
+  chat.hydrateFromMessages(res.data.messages || [], res.data)
   return true
 }
 
@@ -497,15 +497,19 @@ onMounted(async () => {
         :can-edit-resume="!!effectiveResumeId"
         :resume-id="effectiveResumeId"
         :snapshot-version-id="chat.lastSnapshot.value"
+        :proposals="chat.proposals.value"
+        :proposal-busy="chat.proposalBusy.value"
         :chat-error="chat.chatError.value"
         :quick-prompts="QUICK_PROMPTS"
-        empty-title="结合这份 JD，让我直接帮你润色简历"
-        empty-hint="对话中改动简历前会自动存快照，可随时查看改动或一键撤销"
+        empty-title="结合这份岗位描述润色简历"
+        empty-hint="可以先查看修改建议，再决定是否应用到简历。"
         reset-label="新会话"
         @send="handleSend"
         @stop="chat.stop"
         @reset="handleResetChat"
         @undone="chat.lastSnapshot.value = null"
+        @apply-proposal="(id) => chat.resolveProposal(chatSessionId, id, true)"
+        @discard-proposal="(id) => chat.resolveProposal(chatSessionId, id, false)"
       />
     </el-drawer>
 

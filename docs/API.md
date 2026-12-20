@@ -28,7 +28,7 @@
 | `401` | 已启用访问口令但当前请求未携带有效凭证（附 `"need_auth": true`） |
 | `403` | 跨站 `Origin` / `Referer` 校验被拒，或登录口令错误 |
 | `404` | 目标简历、版本、岗位、投递记录或导出文件不存在 |
-| `413` | 上传文件超过 `12 MiB`（备份恢复包上限为 `50 MiB`） |
+| `413` | 上传简历文件超过 `12 MiB`（备份恢复包上传上限为 `64 MiB`） |
 | `422` | 请求体 JSON 字段类型不满足模型定义 |
 | `500` / `502` / `503` | 内部处理异常、远端模型服务调用失败或本地数据库繁忙 |
 
@@ -139,7 +139,7 @@
 | `POST` | `/api/config/test-llm`、`/api/config/test-embedding` | 实测当前已配置的大模型对话或 Embedding 向量生成并返回耗时 |
 | `GET` / `POST` | `/api/backup` | 列出已有备份文件，或创建新的脱敏 ZIP 完整备份 |
 | `POST` | `/api/backup/export-json` | 导出业务数据为 JSON 文件并返回下载元数据 |
-| `POST` | `/api/backup/restore` | 表单：`file`（`.zip`/`.json`）或 `filename`（已有备份名）+ `mode`（`replace`\|`merge`）；自动创建 `pre-restore` 安全备份后热恢复 |
+| `POST` | `/api/backup/restore` | `file` 用表单上传，`filename` 支持表单或 JSON。ZIP 仅允许 `mode=replace`。业务 JSON 支持 `replace` 和 `merge`，重复合并相同业务内容返回 `already_imported=true`。恢复前保存 `pre-restore` 安全备份。单份简历 JSON 新增一份简历。 |
 | `POST` | `/api/maintenance/cleanup-exports` | Query：`keep`（0–1000，默认 100）；清理超出保留数目的历史导出文件与残留 `.part` |
 | `GET` | `/backups/{filename}` | 下载指定备份包 |
 
@@ -149,16 +149,17 @@
 |---|---|---|
 | `GET` | `/api/templates` | 返回可用导出模板列表（5 款内置 + `custom`）及字体信息 |
 | `GET` / `POST` | `/api/resumes` | 列表查询（`q`、`include_archived`、`limit`、`offset`）或新建简历（`title`、`profile`、`lang`、`tags`） |
-| `GET` / `PUT` / `DELETE` | `/api/resumes/{resume_id}` | 读取详情（含 `stats` 与 `versions`）、局部更新或级联删除简历 |
+| `GET` / `PUT` / `DELETE` | `/api/resumes/{resume_id}` | 读取详情（含 `revision`、`stats` 与 `versions`）、局部更新或级联删除简历。`PUT` 可传 `expected_revision`，过期时返回 `409 revision_conflict` 与 `current_revision` |
 | `POST` | `/api/resumes/{resume_id}/duplicate` | 复制一份简历副本 |
 | `GET` / `POST` | `/api/resumes/{resume_id}/versions` | 查询该简历全部版本或保存新版本（支持 `name`、`template`、`lang`、`profile`、`is_default`、`custom_style`） |
 | `GET` / `POST` | `/api/resumes/{resume_id}/versions/diff` | 对比任意两个版本或编辑器实时草稿（`left`、`right`、`left_profile`、`right_profile`），返回模块级差异与合并数据 |
 | `POST` | `/api/resumes/{resume_id}/translate` | `{ "target_lang": "en"|"zh", "save_version": true, "use_llm": true }` 双语地道互译 |
 | `GET` / `PUT` / `DELETE` | `/api/versions/{version_id}` | 读取、更新（名称/备注/默认状态/`custom_style`）或删除单个版本 |
 | `GET` | `/api/resumes/{resume_id}/ai-edit-diff` | Query：`version_id`；查看 AI 修改前快照与当前内容的 Unified Diff |
-| `POST` | `/api/resumes/{resume_id}/undo-ai-edit` | `{ "version_id": 12 }` 将主简历恢复至指定快照版本并广播更新 |
+| `POST` | `/api/resumes/{resume_id}/undo-ai-edit` | `{ "version_id": 12 }` 撤销对应 AI 修改并广播更新；仅当当前修订仍是该次 AI 应用后的修订时允许，否则返回 `409 revision_conflict` |
 | `POST` | `/api/extract` | 表单：`file`（PDF）或 `text`；提取纯文本、高频关键词、版面特征与 ATS 检查结果 |
-| `POST` | `/api/resumes/import`、`/import/async` | 表单：`file`（`.pdf`/`.docx`/`.md`/`.txt`/`.json`）或 `text`、`create`、`title`、`use_llm`；同步解析入库或创建异步任务 |
+| `POST` | `/api/resumes/import`、`/import/async` | 表单：`file`（`.pdf`/`.docx`/`.md`/`.txt`/`.json`）或 `text`、`create`、`title`、`use_llm`；同步解析入库或创建异步任务。相同输入与解析选项重复提交时复用已有简历并返回 `reused`，同时返回 `import_receipt` |
+| `POST` | `/api/resumes/import/confirm` | 预览后确认创建：`{ "receipt": "...", "profile": {...}, "title": "...", "source": "...", "confidence": 88 }`；与直接导入共用幂等回执，重复确认返回 `reused=true` |
 | `POST` | `/api/export/auto-fit` | 传入简历来源 + `target_pages`（1–3）+ 初始 `custom_style`，返回自适应收敛后的 `custom_style` 与页数 |
 | `POST` | `/api/export/{kind}`、`/export/{kind}/async` | `kind` 取 `pdf` \| `docx` \| `both`；传入简历来源、`template`、`lang`、`custom_style`、`save_version` 等生成导出文件 |
 | `GET` | `/api/versions/{version_id}/export` | Query：`fmt=pdf|docx|both`、`template`、`lang`；直接下载指定版本的导出文件 |
@@ -175,14 +176,15 @@
 | `POST` | `/api/match` | 简历来源 + `jd_text` 或 `job_id`（可选 `save_job=true`）；返回四维匹配总分、命中/缺失词与建议 |
 | `POST` | `/api/coverage` | 简历来源 + `jd_text`；返回关键词覆盖率与语义相似度详情 |
 | `POST` | `/api/resumes/{resume_id}/tailor` | `jd_text` 或 `job_id`、`keep_ratio`（0.2–1.0）、`max_bullets`、`save_version`；按 JD 相关性裁剪重排要点 |
-| `POST` | `/api/rewrite` | `mode`（`bullets` \| `summary` \| `followups`）+ 简历来源 + `jd_text` + `use_llm`；生成要点改写、简介润色或 HR 追问 |
-| `POST` | `/api/resumes/{resume_id}/apply-rewrite` | `{ "path": "experiences.0.bullets.1", "text": "..." }` 将单条改写一键写回简历 |
+| `POST` | `/api/rewrite` | `mode`（`bullets` \| `summary` \| `followups`）+ 简历来源 + `jd_text` + `use_llm`；生成要点改写、简介润色或 HR 追问。基于主简历生成要点改写时会附带 `source_resume_id` 与 `resume_revision` |
+| `POST` | `/api/resumes/{resume_id}/apply-rewrite` | `{ "path": "experiences.0.bullets.1", "text": "...", "expected_text": "原要点", "expected_revision": 3 }` 将单条改写写回简历；修订或原要点已变化时返回 `409 revision_conflict` |
 | `POST` | `/api/ai/analyze` | 简历来源 + `jd_text` 或 `job_id` + `use_llm`；产出结构化岗位竞争力诊断报告 |
 | `POST` | `/api/agent/review`、`/review/upload` | 对已有简历、粘贴文本或上传的多格式简历文件执行全面审阅，并自动开启可写智能体会话 |
 | `POST` | `/api/ai/pitch` | 简历来源 + `jd_text`/`job_id` + `kind`（`greeting` \| `referral` \| `cover_letter`）+ `lang`；生成求职沟通话术 |
 | `GET` / `POST` | `/api/ai/sessions` | 列出或新建绑定简历与 JD 的多轮 AI 对话会话 |
-| `GET` / `DELETE` | `/api/ai/sessions/{session_id}` | 获取会话历史消息与工具执行记录，或删除会话 |
-| `POST` | `/api/ai/sessions/{session_id}/messages`、`/messages/stream` | 发送用户指令（同步返回或 SSE 流式输出，自动执行简历编辑工具集） |
+| `GET` / `DELETE` | `/api/ai/sessions/{session_id}` | 获取会话历史消息、工具执行记录、待确认 `proposals` 与当前可撤销 `snapshot_version_id`，或删除会话 |
+| `POST` | `/api/ai/sessions/{session_id}/messages`、`/messages/stream` | 发送用户指令（同步或 SSE）。`stage_writes` 默认 `true`，写工具先生成待确认提案；传 `false` 时保持旧式直接落库兼容路径 |
+| `POST` / `DELETE` | `/api/ai/sessions/{session_id}/proposals/{proposal_id}[/apply]` | `POST .../apply` 按基准修订确认应用提案；`DELETE` 放弃提案。过期应用返回 `409 revision_conflict` |
 | `GET` / `POST` | `/api/interviews` | 列出模拟面试历史或启动新面试（`style`：`tech` \| `hr` \| `pressure`） |
 | `GET` / `DELETE` | `/api/interviews/{session_id}` | 读取模拟面试详情与总评报告，或删除会话 |
 | `POST` | `/api/interviews/{session_id}/answer`、`/answer/stream` | 提交本轮回答，获取 STAR 评分与下一问（同步或 SSE 流式） |
@@ -197,16 +199,22 @@
 | `POST` | `/api/jobs/import` | `{ "items": [...], "adapter": "json" }` 批量去重导入岗位 |
 | `POST` | `/api/jobs/rank`、`/rank/async` | 按指定简历对岗位库批量测算匹配度并降序排列（支持 `keyword`、`city`、`min_score` 过滤） |
 | `GET` | `/api/jobs/adapters` | 查看岗位导入适配器列表 |
-| `POST` | `/api/jobs/clip` | 供浏览器书签小工具跨域提交当前网页抓取的 JD 信息入库 |
-| `POST` | `/api/extension/match-preview` | 供 MV3 扩展实时测算当前网页 JD 匹配度，支持 `save_job` 与 `create_application` |
-| `GET` | `/api/extension/autofill-profile` | Query：`resume_id`、`version_id`；返回供网申表单填充的结构化字段与可选简历列表 |
+| `POST` | `/api/jobs/clip` | 浏览器书签跨域剪藏岗位，使用 `X-Integration-Token` 携带书签剪藏令牌 |
+| `POST` / `DELETE` | `/api/extension/credentials`、`/api/extension/credentials/{client}` | 工作台签发或撤销专用令牌。`client` 为 `extension` 或 `bookmarklet`，`scopes` 可选 `match`、`clip`、`autofill`，书签只支持 `clip` |
+| `POST` | `/api/extension/match-preview` | 扩展使用 `X-Integration-Token` 测算岗位匹配。`save_job` 或 `create_todo` 另要求剪藏授权 |
+| `GET` | `/api/extension/resumes` | 扩展使用 `X-Integration-Token` 读取当前权限与可选择的简历 ID、标题 |
+| `GET` | `/api/extension/autofill-profile` | 使用具备 `autofill` 权限的 `X-Integration-Token`，按逗号分隔的 `fields` 取已请求的字段。可指定 `resume_id` 或 `version_id` |
 | `GET` | `/api/extension/package.zip` | 动态打包下载 `extension/` 目录下的 Chrome/Edge MV3 扩展 ZIP 包 |
-| `GET` / `POST` | `/api/applications` | 查询投递列表或新建投递记录（支持 `auto_match` 自动算分与自动保存 `jd_snapshot`） |
-| `GET` | `/api/applications/board` | 获取按六阶段分组的看板列数据与进面率统计 |
+| `GET` / `POST` | `/api/applications` | 列表支持 `status`、`q`、`resume_id`、`limit`、`offset`。创建支持 `auto_match`，优先使用显式选中的同一简历版本。 |
+| `GET` | `/api/applications/board` | 返回六阶段分页首屏、匹配筛选条件的完整列计数及当前状态统计。每列继续通过投递列表接口加载。 |
 | `GET` / `PUT` / `DELETE` | `/api/applications/{app_id}` | 查看、更新（状态流转、`sort_order`、跟进动作与时间等）或删除投递记录 |
+| `POST` | `/api/applications/{app_id}/move` | 传目标 `status` 和可选 `before_id`。在指定卡片之前插入，省略时放到目标列末尾。 |
+| `GET` | `/api/applications/{app_id}/submission/export` | 将留存的投递简历重新渲染为 `fmt=pdf` 或 `fmt=docx`，然后返回下载跳转。 |
 | `GET` / `POST` | `/api/applications/{app_id}/timeline`、`/events` | 读取投递详情及时间线，或追加自定义跟进事件 |
 | `GET` | `/api/timeline` | 查询全局或指定 `resume_id` 的操作时间线 |
 | `GET` / `POST` | `/api/search`、`/api/search/reindex` | 全局全文检索（`q`、`entity`、`limit`）与单事务批量重建 FTS5 索引 |
+
+投递详情中的 `submission_snapshot` 在首次登记投递时生成，包含当时的 JD、简历内容、版式和匹配依据。升级前已投出的记录可能没有这个字段的内容。
 
 ---
 
@@ -216,8 +224,8 @@
 响应类型为 `text/event-stream`，每个事件块格式为 `event: <类型>\ndata: <JSON>\n\n`：
 - `start`：`{"event": "start", "session_id": "...", "user_message_id": 1}`
 - `tool`：`{"event": "tool", "tool": {"name": "update_bullet", "label": "改写要点", "ok": true, "result": {...}}}`
-- `delta`：`{"event": "delta", "content": "逐段生成的回复文本"}`
-- `done`：`{"event": "done", "reply": "...", "message": {...}, "tools": [...], "snapshot_version_id": 5}`
+- `chunk`：`{"event": "chunk", "delta": "逐段生成的回复文本"}`
+- `done`：`{"event": "done", "reply": "...", "message": {...}, "tools": [...], "snapshot_version_id": null, "proposal": {...}}`；直接写入模式下 `snapshot_version_id` 非空且 `proposal` 为 `null`
 - `error`：`{"event": "error", "error": "错误说明", "snapshot_version_id": null}`
 
 ### 2. 模拟面试问答流（`POST /api/interviews/{id}/answer/stream`）

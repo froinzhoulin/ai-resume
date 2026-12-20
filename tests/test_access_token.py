@@ -13,7 +13,7 @@ from starlette.requests import Request
 from starlette.websockets import WebSocket
 
 from app import config, security
-from app.routers import pages
+from app.routers import pages, system_router
 
 
 def test_no_token_means_disabled(monkeypatch):
@@ -26,6 +26,19 @@ def test_no_token_means_disabled(monkeypatch):
 def test_token_from_env(monkeypatch):
     monkeypatch.setenv("AI_RESUME_ACCESS_TOKEN", "from-env")
     assert security.current_token() == "from-env"
+
+
+def test_unicode_access_token_creates_a_session_cookie(monkeypatch):
+    token = "本地工作台口令"
+    monkeypatch.setenv("AI_RESUME_ACCESS_TOKEN", token)
+    request = Request({"type": "http", "path": "/api/auth/login", "headers": []})
+    login = system_router.auth_login(system_router.LoginRequest(token=token), request)
+    assert login.status_code == 200
+    cookie = login.headers["set-cookie"].split(";", 1)[0]
+    authorized = Request({"type": "http", "headers": [(b"cookie", cookie.encode("ascii"))]})
+    assert security.is_authorized(authorized)
+    denied = system_router.auth_login(system_router.LoginRequest(token="错误的口令"), request)
+    assert denied.status_code == 403
 
 
 def test_token_from_config(monkeypatch):

@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import {
@@ -27,7 +27,9 @@ const route = useRoute()
 const router = useRouter()
 
 const loading = ref(false)
-const records = ref([]) // 全量记录（含状态字段），列在 computed 里划分
+const columns = ref([])
+const total = ref(0)
+const stats = ref({})
 const resumes = ref([])
 const q = ref('')
 const resumeFilter = ref('')
@@ -35,9 +37,8 @@ const formTarget = ref(null) // null=关闭；{}=新建；{id,…}=编辑
 const drag = reactive({ id: 0, overStatus: '', overItemId: 0 })
 let suppressClick = false // 拖拽起手到 dragend 之间屏蔽卡片 click，防止拖拽结束误跳详情
 
-function sortRecordsInPlace() {
-  records.value.sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0) || (b.id || 0) - (a.id || 0))
-}
+let loadGeneration = 0
+const pageSize = 40
 
 function followupBadge(item) {
   if (!item || item.status === 'rejected' || !item.next_action_at) return null
@@ -54,20 +55,52 @@ function followupBadge(item) {
   return { label: shortDate, type: 'info' }
 }
 
+function boardQuery() {
+  const params = new URLSearchParams({ q: q.value.trim(), limit: pageSize })
+  if (resumeFilter.value) params.set('resume_id', resumeFilter.value)
+  return params
+}
+
 async function load() {
+  const generation = ++loadGeneration
   loading.value = true
-  const res = await api('/api/applications/board')
+  const res = await api('/api/applications/board?' + boardQuery())
+  if (generation !== loadGeneration) return
   loading.value = false
   if (!res.ok) {
     toast(res.error || '看板加载失败', 'err')
     return
   }
-  const flat = []
-  for (const col of res.data.columns || []) for (const r of col.records || []) flat.push(r)
-  // 列内排序与旧版 list_applications 的 ORDER BY sort_order ASC, id DESC 保持一致
-  flat.sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0) || (b.id || 0) - (a.id || 0))
-  records.value = flat
+  columns.value = res.data.columns
+  total.value = res.data.total
+  stats.value = res.data.stats
 }
+
+async function loadMore(column) {
+  if (column.loading) return
+  const generation = loadGeneration
+  const params = boardQuery()
+  params.set('status', column.status)
+  params.set('offset', column.records.length)
+  column.loading = true
+  const res = await api('/api/applications?' + params)
+  column.loading = false
+  if (generation !== loadGeneration) return
+  if (!res.ok) {
+    toast(res.error || '加载更多失败', 'err')
+    return
+  }
+  const seen = new Set(column.records.map((item) => item.id))
+  const next = res.data.filter((item) => !seen.has(item.id))
+  if (next.length) column.records.push(...next)
+  else await load()
+}
+
+watch([q, resumeFilter], (_, __, onCleanup) => {
+  loadGeneration += 1
+  const timer = setTimeout(load, 160)
+  onCleanup(() => clearTimeout(timer))
+})
 
 async function loadResumes() {
   const res = await api('/api/resumes?limit=100')
@@ -92,44 +125,6 @@ onMounted(() => {
       note: qq.score ? '匹配分 ' + qq.score : '',
     }
     router.replace({ path: '/board', query: {} })
-  }
-})
-
-/* 搜索/简历筛选：前端即时过滤，检索字段与旧后端 list_applications 一致（company/role/note）。
- * 旧版这两个控件实际未参与筛选（q 只用于预填表单），SPA 版补齐为真筛选。 */
-const filtered = computed(() => {
-  const kw = q.value.trim().toLowerCase()
-  const rid = resumeFilter.value
-  return records.value.filter((it) => {
-    if (rid && String(it.resume_id || '') !== rid) return false
-    if (!kw) return true
-    return [it.company, it.role, it.note].some((s) => String(s || '').toLowerCase().includes(kw))
-  })
-})
-
-const columns = computed(() => {
-  const cols = STATUS_ORDER.map((s) => ({ status: s, label: STATUS_LABELS[s], records: [] }))
-  const byStatus = new Map(cols.map((c) => [c.status, c]))
-  for (const it of filtered.value) {
-    let col = byStatus.get(it.status)
-    if (!col) {
-      // 后端 repository.board() 对未知状态 setdefault 追加列，这里保持同款行为
-      col = { status: it.status, label: it.status, records: [] }
-      byStatus.set(it.status, col)
-      cols.push(col)
-    }
-    col.records.push(it)
-  }
-  return cols
-})
-
-/* 统计口径与后端 repository.board() 一致：(面试+Offer)/总数，保留 1 位小数；拖拽后即时刷新 */
-const stats = computed(() => {
-  const total = records.value.length
-  const interview = records.value.filter((r) => r.status === 'interview' || r.status === 'offer').length
-  return {
-    interviewRate: total ? Math.round((interview / total) * 1000) / 10 : 0,
-    offerCount: records.value.filter((r) => r.status === 'offer').length,
   }
 })
 
@@ -209,79 +204,42 @@ function onDragLeave(ev, status) {
   drag.overItemId = 0
 }
 
-async function moveStatus(item, status, extraBody = {}) {
-  if (!item) return
-  const statusChanged = item.status !== status
-  if (!statusChanged && extraBody.sort_order === undefined) return
-  const prevStatus = item.status
-  const prevSort = item.sort_order
-  item.status = status
-  if (extraBody.sort_order !== undefined) item.sort_order = extraBody.sort_order
-  sortRecordsInPlace()
-
-  const body = { ...extraBody }
-  if (statusChanged) body.status = status
-  const res = await api('/api/applications/' + item.id, { method: 'PUT', body })
+async function moveStatus(item, status, beforeId = null) {
+  if (!item || (item.status === status && (!beforeId || item.id === beforeId))) return
+  const res = await api('/api/applications/' + item.id + '/move', {
+    method: 'POST',
+    body: { status, before_id: beforeId },
+  })
   if (!res.ok) {
-    item.status = prevStatus
-    item.sort_order = prevSort
-    sortRecordsInPlace()
     toast(res.error || '更新失败', 'err')
     return
   }
-  if (res.data && typeof res.data === 'object') Object.assign(item, res.data)
-  sortRecordsInPlace()
-  if (statusChanged) {
+  if (item.status !== status) {
     toast('已移动至「' + (STATUS_LABELS[status] || status) + '」', 'ok')
   }
+  await load()
 }
 
-function computeInsertSortOrder(colRecords, draggedId, targetId) {
-  const peers = colRecords.filter((r) => r.id !== draggedId)
-  if (!peers.length) return 0
-  const idx = targetId ? peers.findIndex((r) => r.id === targetId) : -1
-  if (idx <= 0) {
-    return Number(peers[0].sort_order || 0) - 10
+function droppedCard(ev) {
+  const id = drag.id || Number(ev.dataTransfer && ev.dataTransfer.getData('text/plain'))
+  onDragEnd()
+  for (const column of columns.value) {
+    const card = column.records.find((item) => item.id === id)
+    if (card) return card
   }
-  const prevOrder = Number(peers[idx - 1].sort_order || 0)
-  const nextOrder = Number(peers[idx].sort_order || 0)
-  if (prevOrder < nextOrder) return (prevOrder + nextOrder) / 2
-  return prevOrder + 0.5
+  return null
 }
 
 async function onDropOnCard(ev, col, targetItem) {
   ev.preventDefault()
   ev.stopPropagation()
-  const id = drag.id || Number(ev.dataTransfer && ev.dataTransfer.getData('text/plain'))
-  drag.overStatus = ''
-  drag.overItemId = 0
-  drag.id = 0
-  suppressClick = false
-  const item = records.value.find((r) => r.id === id)
-  if (!item || (targetItem && item.id === targetItem.id && item.status === col.status)) return
-  const nextOrder = computeInsertSortOrder(col.records || [], item.id, targetItem ? targetItem.id : 0)
-  await moveStatus(item, col.status, { sort_order: nextOrder })
+  await moveStatus(droppedCard(ev), col.status, targetItem.id)
 }
 
 async function onDrop(ev, status) {
   ev.preventDefault()
-  const id = drag.id || Number(ev.dataTransfer && ev.dataTransfer.getData('text/plain'))
   const targetId = drag.overItemId
-  drag.overStatus = ''
-  drag.overItemId = 0
-  drag.id = 0
-  suppressClick = false
-  const item = records.value.find((r) => r.id === id)
-  if (!item) return
-  if (item.status === status && !targetId) return
-  const col = columns.value.find((c) => c.status === status)
-  const peers = ((col && col.records) || []).filter((r) => r.id !== item.id)
-  const nextOrder = targetId
-    ? computeInsertSortOrder((col && col.records) || [], item.id, targetId)
-    : peers.length
-      ? Number(peers[peers.length - 1].sort_order || 0) + 10
-      : 0
-  await moveStatus(item, status, { sort_order: nextOrder })
+  await moveStatus(droppedCard(ev), status, targetId || null)
 }
 
 async function onSaved() {
@@ -317,27 +275,27 @@ async function onSaved() {
           <el-option v-for="r in resumes" :key="r.id" :label="r.title" :value="String(r.id)" />
         </el-select>
         <div class="board-stats">
-          <el-statistic title="进面比例" :value="stats.interviewRate" suffix="%" class="b-stat" />
-          <el-statistic title="Offer" :value="stats.offerCount" class="b-stat is-ok" />
+          <el-statistic title="当前面试" :value="stats.interview_count || 0" class="b-stat" />
+          <el-statistic title="当前 Offer" :value="stats.offer_count || 0" class="b-stat is-ok" />
         </div>
       </div>
     </el-card>
 
     <BoardAppForm v-if="formTarget" :app="formTarget" @close="formTarget = null" @saved="onSaved" />
 
-    <el-card v-if="loading && !records.length" shadow="never" class="board-empty">
+    <el-card v-if="loading && !total" shadow="never" class="board-empty">
       <el-skeleton :rows="5" animated />
     </el-card>
 
     <!-- 空态：库里一条记录都没有 -->
-    <el-card v-else-if="!records.length" shadow="never" class="board-empty">
+    <el-card v-else-if="!total && !q.trim() && !resumeFilter" shadow="never" class="board-empty">
       <el-empty description="还没有投递记录">
         <el-button type="primary" :icon="Plus" @click="openForm(null)">新建第一条投递</el-button>
       </el-empty>
     </el-card>
 
     <!-- 空态：筛选后没有命中 -->
-    <el-card v-else-if="!filtered.length" shadow="never" class="board-empty">
+    <el-card v-else-if="!total" shadow="never" class="board-empty">
       <el-empty description="没有匹配的记录，换个关键词或简历筛选试试" />
     </el-card>
 
@@ -354,7 +312,7 @@ async function onSaved() {
       >
         <template #header>
           <div class="col-head">
-            <el-badge :value="col.records.length" :show-zero="true" type="info">
+            <el-badge :value="col.count" :show-zero="true" type="info">
               <el-tag
                 :type="statusTagType(col.status)"
                 :effect="statusTagEffect(col.status)"
@@ -439,6 +397,9 @@ async function onSaved() {
             </div>
           </el-card>
 
+          <el-button v-if="col.records.length < col.count" :loading="col.loading" link type="primary" @click="loadMore(col)">
+            加载更多
+          </el-button>
           <div v-if="!col.records.length" class="col-hint">拖动卡片到这里</div>
         </div>
       </el-card>

@@ -13,7 +13,7 @@ from typing import Any
 
 from .. import analysis, llm
 from ..schemas import normalize_profile
-from .resume_text import fit_resume_text
+from .resume_text import fit_resume_text, redact_model_text
 
 ANALYSIS_SYSTEM = (
     "你是资深技术招聘官，熟悉互联网岗位的简历筛选标准。"
@@ -229,8 +229,8 @@ def _call_llm(
 ) -> dict[str, Any]:
     resume_text = fit_resume_text(prof, MAX_RESUME_CHARS)
     user = (
-        f"目标岗位：{job_title or '（未命名）'}\n"
-        f"岗位 JD：\n{jd[:MAX_JD_CHARS]}\n\n"
+        f"目标岗位：{redact_model_text(job_title, prof) or '（未命名）'}\n"
+        f"岗位 JD：\n{redact_model_text(jd, prof)[:MAX_JD_CHARS]}\n\n"
         f"候选简历：\n{resume_text}\n\n"
         f"规则引擎基线：匹配分 {baseline.get('score')}（{baseline.get('verdict')}），"
         f"四维明细 {baseline.get('breakdown')}。\n\n"

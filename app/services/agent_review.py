@@ -23,7 +23,7 @@ from .. import analysis, llm
 from ..schemas import normalize_profile, profile_stats
 from ..utils import now_iso
 from . import ai_chat
-from .resume_text import fit_resume_text
+from .resume_text import fit_resume_text, redact_model_text
 
 # 输入上限：避免超长简历把 token 打爆（裁剪逻辑见 resume_text.fit_resume_text）
 MAX_RESUME_CHARS = 3200
@@ -167,7 +167,7 @@ def _call_llm(profile: dict[str, Any], meta: dict[str, Any], focus: str = "") ->
     data = llm.chat_json(
         [
             {"role": "system", "content": REVIEW_SYSTEM},
-            {"role": "user", "content": REVIEW_PROMPT.format(resume=resume_text, extra=_build_extra(focus))},
+            {"role": "user", "content": REVIEW_PROMPT.format(resume=resume_text, extra=_build_extra(redact_model_text(focus, profile)))},
         ],
         scene="agent_review",
         # 推理型模型的思考过程也占额度，2000 会被 reasoning 吃光导致正文为空

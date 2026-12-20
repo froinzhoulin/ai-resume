@@ -206,18 +206,26 @@ async function runFollowups() {
 }
 
 async function applyRewrite(sug) {
-  if (!resumeId.value) {
-    toast('选择具体简历后可一键替换', 'err')
+  const source = rewriteResult.value
+  if (versionId.value || !source?.resume_revision || String(source.source_resume_id) !== String(resumeId.value)) {
+    toast('请基于当前主简历重新生成建议', 'err')
     return
   }
   const res = await api('/api/resumes/' + resumeId.value + '/apply-rewrite', {
     method: 'POST',
-    body: { path: sug.path, text: sug.improved },
+    body: {
+      path: sug.path,
+      text: sug.improved,
+      expected_text: sug.original,
+      expected_revision: source.resume_revision,
+    },
   })
   if (!res.ok) {
     toast(res.error || '替换失败', 'err')
     return
   }
+  source.resume_revision = res.data.revision
+  sug.original = sug.improved
   toast('已替换并保存', 'ok')
 }
 
@@ -397,7 +405,7 @@ onMounted(async () => {
           :rewrite-result="rewriteResult"
           :followups="followups"
           :rewriting="rewriting"
-          :resume-id="resumeId"
+          :resume-id="versionId ? '' : resumeId"
           @rewrite="rewrite"
           @apply-rewrite="applyRewrite"
         />

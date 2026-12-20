@@ -9,8 +9,9 @@ from typing import Any
 
 from .. import lexicon, llm
 from ..analysis import _bullet_signals, canonical_of, extract_keywords
-from ..schemas import collect_bullets, normalize_profile, profile_to_text
+from ..schemas import collect_bullets, normalize_profile
 from ..utils import dedupe, norm_space
+from .resume_text import fit_resume_text, redact_model_text
 
 CLICHE_REPLACEMENTS = {
     "负责": "主导 / 独立承担",
@@ -218,7 +219,7 @@ def _llm_rewrite(prof: dict[str, Any], targets: list[dict[str, Any]], jd_text: s
         f"严格按此 JSON 结构返回：{REWRITE_SCHEMA_HINT}"
     )
     data = llm.chat_json(
-        [{"role": "system", "content": REWRITE_SYSTEM}, {"role": "user", "content": user}],
+        [{"role": "system", "content": REWRITE_SYSTEM}, {"role": "user", "content": redact_model_text(user, prof)}],
         scene="rewrite_bullets",
         max_tokens=2200,
     )
@@ -302,7 +303,7 @@ def hr_followups(profile: dict[str, Any], jd_text: str = "", *, use_llm: bool = 
                 '返回 JSON：{"questions":[{"question":"…","why":"为什么问","path":"对应要点path","severity":"high|medium|low"}]}'
             )
             data = llm.chat_json(
-                [{"role": "system", "content": FOLLOWUP_SYSTEM}, {"role": "user", "content": user}],
+                [{"role": "system", "content": FOLLOWUP_SYSTEM}, {"role": "user", "content": redact_model_text(user, prof)}],
                 scene="hr_followups",
                 max_tokens=1800,
             )
@@ -425,11 +426,11 @@ def rewrite_summary(profile: dict[str, Any], jd_text: str = "", *, use_llm: bool
                 "为候选人写一段 2-3 行的个人简介（中文）。必须基于其真实经历，不得编造。\n"
                 f"现有简介：{text or '（空）'}\n"
                 f"JD 关键词：{json.dumps(keywords, ensure_ascii=False)}\n"
-                f"简历正文节选：\n{profile_to_text(prof)[:1200]}\n"
+                f"简历正文节选：\n{fit_resume_text(prof, 1200)}\n"
                 '返回 JSON：{"improved":"…","reason":["…"],"hr_followups":["…"]}'
             )
             data = llm.chat_json(
-                [{"role": "system", "content": REWRITE_SYSTEM}, {"role": "user", "content": user}],
+                [{"role": "system", "content": REWRITE_SYSTEM}, {"role": "user", "content": redact_model_text(user, prof)}],
                 scene="rewrite_summary",
                 max_tokens=800,
             )

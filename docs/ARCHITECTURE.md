@@ -54,17 +54,18 @@ flowchart TB
   - `main.py`：应用生命周期管理（建表迁移、残留 `.part` 清理、演示数据按需注入、任务消费者启停与数据库连接关闭）及统一 `/api/*` JSON 异常信封处理。
   - `config.py`：默认配置合并、原子写盘、环境变量密钥覆盖（内存态不落盘）与公钥脱敏输出。
   - `security.py`：可选访问口令中间件（`hmac.compare_digest` 防时序侧信道）、WebSocket 同源校验及扩展接口 CORS / Private Network Access 预检处理。
-  - `tasks.py`：有界内存队列（上限 50）+ 线程池执行后台导出/导入/批量匹配任务，持久化至 `tasks` 表（自动裁剪保留最近 500 条历史）并通过 `/ws` 实时广播。
+  - `tasks.py`：有界内存队列（上限 50）+ 线程池执行后台导出/导入/批量匹配任务，持久化至 `tasks` 表（自动裁剪保留最近 500 条历史）并通过 `/ws` 实时广播；排队任务被拒绝或停机中断时执行文件清理回调。
 - **模块化路由层（`app/routers/`）**：
-  - `common.py`：`OriginGuardRoute` 同源写请求防护、`ok()`/`fail()` 标准响应封装、上传大小流式限制（12 MiB）与解析后自动清理。
-  - `system_router.py`：健康检查、单次快照总览聚合、任务状态、口令登录登出、配置管理、模型连通性测试与备份热恢复。
-  - `resumes_router.py`：简历与版本 CRUD、结构化版本对比、中英互译、AI 修改撤销、多格式导入、一页自适应、PDF/Word 导出与带内存 LRU 缓存的页面 PNG 预览。
+  - `common.py`：`OriginGuardRoute` 同源写请求防护、跨域集成白名单、`ok()`/`fail()` 标准响应封装、上传大小流式限制（12 MiB）与解析后自动清理。
+  - `system_router.py`：健康检查、单次快照总览聚合、历史投递漏斗、任务状态、口令登录登出、配置管理、模型连通性测试与备份热恢复。
+  - `resumes_router.py`：简历与版本 CRUD、修订号保护、结构化版本对比、中英互译、AI 修改提案确认与撤销、多格式导入及幂等确认、一页自适应、PDF/Word 导出与带内存 LRU 缓存的页面 PNG 预览。
   - `ai_router.py`：规则诊断、匹配打分、AI 深度分析、智能体简历审阅、打招呼/求职信生成、流式 AI 对话与流式模拟面试。
-  - `jobs_apps_router.py`：岗位去重入库与批量排序、浏览器扩展联动接口、投递看板、时间线与全局全文检索。
+  - `jobs_apps_router.py`：岗位去重入库与批量排序、最小权限浏览器集成接口、投递看板筛选分页与排序流转、投递材料重导出、时间线与全局全文检索。
   - `pages.py`：托管 `frontend/dist`（含静态资源路径穿越校验）、旧路径 `307` 兼容跳转、导出与备份文件下载及 `/ws` 端点。
   - `api.py`：组合上述四个业务子路由并导出公共请求模型与处理函数符号，保持测试与外部调用向后兼容。
 - **业务服务与渲染层（`app/services/` & `app/render/`）**：
-  - `repository.py` + `version_diff.py` + `search_service.py` + `backup_service.py`：按职责拆分核心数据仓储、模块级 Diff、批量关联补全检索与带预备快照的在线热恢复。
+  - `repository.py` + `version_diff.py` + `search_service.py` + `backup_service.py`：按职责拆分核心数据仓储、模块级 Diff、批量关联补全检索与带预备快照的在线热恢复；恢复时校验表结构、关联关系和压缩规模，并重新映射 JSON 历史引用。
+  - `resume_importing.py` + `integration_access.py` + `ai_changes.py`：分别负责跨同步/异步/预览确认共享的导入幂等回执、带 scopes 与客户端绑定的可撤销集成令牌，以及 AI 修改提案的并发校验、快照、审计与撤销。
   - `analysis.py` + `semantic.py`：纯离线可复现的技能同义词覆盖、TF-IDF 余弦相似度、量化信号与空泛词检测、ATS 检查、JD 动态裁剪，以及带会话级总时间预算与自动整体回退的 Embedding 相似度计算。
   - `render/`：基于 ReportLab Platypus 的多版式矢量 PDF 渲染（`cn_pro` / `en_min` / `custom` 样式集解耦）与基于 `python-docx` 的 Word 渲染，内置 EXIF 自动摆正、WebP 转码与公网 IP 校验的头像加载器。
 
@@ -93,6 +94,9 @@ erDiagram
     resumes ||--o{ timeline_events : "编辑与导出日志"
     resumes ||--o{ ai_sessions : "绑定智能体会话"
     ai_sessions ||--o{ ai_messages : "多轮消息与工具记录"
+    resumes ||--o{ ai_resume_changes : "AI 修改提案与快照"
+    versions ||--o| ai_resume_changes : "修改前快照"
+    resumes ||--o{ resume_import_receipts : "导入幂等回执"
     resumes ||--o{ interview_sessions : "模拟面试简历快照"
     applications ||--o{ interview_sessions : "归档面经复盘"
     interview_sessions ||--o{ interview_turns : "逐轮问答与 STAR 评分"
@@ -109,8 +113,9 @@ erDiagram
 
 1. **确定性算法打底，大模型只做增量表达**：匹配总分、覆盖率、量化率始终由本地确定性算法计算（权重透明：关键词 `42%` + 核心技能 `18%` + 语义相似度 `25%` + 量化程度 `15%`），杜绝大模型“每次刷新分数乱跳”。LLM 未配置或调用异常时自动降级规则引擎并在 `warnings` 中明确告知。
 2. **批量语义计算的故障熔断回退**：`SemanticSession` 为单次分析或岗位批量排序设置总耗时预算；一旦某次远程 Embedding 请求超时或认证失败，立即中止后续远程重试并将整批岗位统一切回本地 TF-IDF 重算，确保排序口径一致且界面不卡死。
-3. **AI 改简历的“先快照、后落盘”安全网**：`ai_chat` 在单轮对话首次触发写操作工具（`WRITE_TOOLS`）前实时抓取原简历生成快照版本；同一会话通过包装了 `WeakValueDictionary` 的会话锁串行化执行，既防止多标签页并发写坏同一条要点，又避免长期运行泄漏锁对象。
+3. **AI 改简历的“先提案、后确认”修订协议**：对话工具先在同一份内存草稿上执行，并把待确认提案与差异展示给用户。确认应用时，系统以 `resumes.revision` 做乐观并发校验，在同一事务内保存修改前快照、更新正文并记录 `ai_resume_changes` 审计；若期间有手工保存或其他 AI 提案，过期提案会返回冲突，不会覆盖较新的修改。同一会话仍通过包装了 `WeakValueDictionary` 的会话锁串行化执行。
 4. **语言与版式解耦 + 二遍矢量渲染**：模板 ID 仅决定版式结构，字体按实际文本语言自动选用系统 CJK 子集字体（微软雅黑 / 思源黑体 / 宋体等三级降级）；为支持页脚「第 X / Y 页」，ReportLab 执行两遍独立构建（每次重新实例化 Flowables），并通过 `.part` 临时文件 + `os.replace` 保证导出文件原子可见。
+5. **投递证据随时间冻结**：投递从待办进入已投（或首次记录投递日期）时固化 JD、简历内容、版本、版式与匹配依据；之后修改岗位库、简历或版本都不改写历史证据，投递复盘仍按原材料重新导出。看板按列服务端分页，并用连续排序值避免大量卡片拖拽时反复重排。
 
 ---
 
@@ -118,9 +123,10 @@ erDiagram
 
 | 风险面 | 防护实现 |
 |---|---|
-| **跨站请求伪造（CSRF）** | `OriginGuardRoute` 对所有非幂等 `/api/*` 请求校验 `Origin` / `Referer` 与 `Host` 同源（兼容标准端口省略与反向代理 `X-Forwarded-Proto`）；浏览器扩展端点仅对白名单路由开放显式 CORS 预检 |
+| **跨站请求与浏览器集成** | 普通写请求的 `Origin` 必须与工作台同源。扩展与书签使用独立的可撤销高熵令牌，配置仅保存 SHA-256 摘要并按 `match` / `clip` / `autofill` 范围授权；填表只返回页面请求的字段。仅岗位书签剪藏与扩展匹配接口响应跨域预检。 |
 | **局域网未授权访问** | `AccessTokenMiddleware` 支持环境变量或配置文件启用访问口令，覆盖 HTTP 与 `/ws` 握手，登录种下 `HttpOnly; SameSite=Lax` Cookie |
 | **服务端请求伪造（SSRF）** | 简历头像外链抓取前通过 `getaddrinfo` 解析全部目标 IP，严格拦截回环、私网、链路本地、CGNAT 云元数据（`100.64.0.0/10`、`169.254.169.254`）及跨协议重定向；LLM `Base URL` 同样拦截 `file://` 与云元数据主机 |
 | **任意文件读取 / 路径穿越** | `/app/assets/*`、`/files/*`、`/backups/*` 均通过 `.resolve().relative_to(...)` 严格限制在目标目录内；本地头像仅允许读取上传目录内图片格式文件 |
-| **密钥泄漏防护** | 环境变量密钥不写盘；配置接口回显星号掩码；修改 `Base URL` 主机时若回传掩码自动清空旧 Key；`list_models` 跨主机探测不携带已存旧 Key；ZIP 备份递归剥离所有 `api_key` |
-| **资源耗尽防护** | 上传流式限制 `12 MiB` 且解析后即删；PDF 页数上限 `300` 页；ZIP 恢复解压前校验总字节上限 `80 MiB` 防炸弹包；后台队列上限 `50`；`tasks` 与 `llm_calls` 表按条数上限自动滚动清理 |
+| **密钥泄漏防护** | 环境变量密钥不写盘；配置接口回显星号掩码；修改 `Base URL` 主机时若回传掩码自动清空旧 Key；`list_models` 跨主机探测不携带已存旧 Key；备份递归剥离 API Key、访问口令、扩展令牌及常见凭据字段，恢复时保留本机凭据 |
+| **模型外发边界** | 发往对话、改写、翻译、分析、模拟面试与 Embedding 的简历采用字段白名单：结构化姓名、邮箱、手机、头像、外链和个人附加项不进入远端请求，自由文本中的已知标识与常见联系方式会脱敏；翻译后的个人信息由本地恢复。 |
+| **资源耗尽防护** | 上传流式限制 `12 MiB` 且解析后即删；PDF 页数上限 `300` 页；备份上传上限 `64 MiB`，ZIP 解压前限制 1000 个条目与累计 `128 MiB` 体积并流式读取；后台队列上限 `50`；`tasks` 与 `llm_calls` 表按条数上限自动滚动清理 |

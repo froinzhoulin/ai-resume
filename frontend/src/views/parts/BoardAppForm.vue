@@ -67,6 +67,7 @@ onMounted(async () => {
   form.resume_id = a.resume_id ? String(a.resume_id) : ''
   form.version_id = a.version_id ? String(a.version_id) : ''
   form.jd_id = a.jd_id ? String(a.jd_id) : ''
+  form.auto_match = a.id ? Boolean(a.auto_match) : true
 
   const [r1, r2] = await Promise.all([api('/api/resumes?limit=200'), api('/api/jobs?limit=200')])
   if (!r1.ok) toast(r1.error || '简历列表加载失败', 'err')
@@ -91,6 +92,7 @@ async function save() {
     resume_id: form.resume_id ? Number(form.resume_id) : null,
     version_id: form.version_id ? Number(form.version_id) : null,
     jd_id: form.jd_id ? Number(form.jd_id) : null,
+    auto_match: form.auto_match,
   }
   if (!body.company && !body.role) {
     toast('公司与岗位至少填写一项', 'err')
@@ -99,7 +101,7 @@ async function save() {
   saving.value = true
   const res = isEdit.value
     ? await api('/api/applications/' + props.app.id, { method: 'PUT', body })
-    : await api('/api/applications', { method: 'POST', body: { ...body, auto_match: form.auto_match } })
+    : await api('/api/applications', { method: 'POST', body })
   saving.value = false
   if (!res.ok) {
     toast(res.error || '保存失败', 'err')
@@ -227,10 +229,13 @@ function onClosed() {
           </el-form-item>
         </el-col>
 
-        <el-col v-if="!isEdit" :span="24">
+        <el-col :span="24">
           <el-form-item label="匹配度计算">
-            <el-checkbox v-model="form.auto_match">创建时自动计算匹配分（需关联简历与 JD）</el-checkbox>
+            <el-checkbox v-model="form.auto_match">用关联的简历与 JD 自动计算匹配分</el-checkbox>
           </el-form-item>
+        </el-col>
+        <el-col v-if="form.status !== 'todo' && !app?.applied_at" :span="24">
+          <p class="small muted">首次登记投递时会留存当前选择的简历内容和 JD。</p>
         </el-col>
       </el-row>
     </el-form>

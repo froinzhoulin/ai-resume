@@ -19,7 +19,7 @@ from ..utils import norm_space, now_iso
 # 上传体积闸门：限制单文件 ≤ 12MB，避免一次请求耗尽内存。
 MAX_UPLOAD_BYTES = 12 * 1024 * 1024
 
-# 允许浏览器扩展 / 小书签跨域 POST 的端点（口令校验仍由 AccessTokenMiddleware 执行）
+# 浏览器集成路由跨域时使用专属令牌。普通写接口仍走同源校验。
 CROSS_ORIGIN_POST_PATHS = frozenset({"/api/jobs/clip", "/api/extension/match-preview"})
 
 
@@ -55,7 +55,7 @@ def cors_json(payload: Any, *, methods: str = "GET, POST, OPTIONS") -> Response:
     resp = payload if isinstance(payload, JSONResponse) else JSONResponse(content=payload, status_code=200)
     resp.headers["Access-Control-Allow-Origin"] = "*"
     resp.headers["Access-Control-Allow-Methods"] = methods
-    resp.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Access-Token"
+    resp.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Integration-Token"
     resp.headers["Access-Control-Allow-Private-Network"] = "true"
     return resp
 
@@ -66,7 +66,7 @@ def cors_preflight(methods: str = "GET, POST, OPTIONS") -> Response:
         headers={
             "Access-Control-Allow-Origin": "*",
             "Access-Control-Allow-Methods": methods,
-            "Access-Control-Allow-Headers": "Content-Type, X-Access-Token",
+            "Access-Control-Allow-Headers": "Content-Type, X-Integration-Token",
             "Access-Control-Allow-Private-Network": "true",
             "Access-Control-Max-Age": "86400",
         },

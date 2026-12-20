@@ -120,11 +120,12 @@ def test_bilingual_resume_translation_rule_and_llm(monkeypatch):
 
     # 2. LLM 地道英文翻译路径
     monkeypatch.setattr(llm, "is_configured", lambda: True)
-    monkeypatch.setattr(
-        llm,
-        "chat_json",
-        lambda *_a, **_kw: {
-            "basics": {"name": "San Zhang", "headline": "Senior Backend Engineer", "city": "Shanghai"},
+    def fake_translate(messages, **_kwargs):
+        prompt = messages[-1]["content"]
+        for key in ("name", "email", "phone", "photo"):
+            assert not prof["basics"].get(key) or prof["basics"][key] not in prompt
+        return {
+            "basics": {"name": "San Zhang", "email": "invented@example.test", "headline": "Senior Backend Engineer", "city": "Shanghai"},
             "summary": "5+ years of distributed systems engineering experience.",
             "experiences": [
                 {
@@ -135,7 +136,12 @@ def test_bilingual_resume_translation_rule_and_llm(monkeypatch):
                 }
             ],
             "skills": [{"group": "Languages", "items": ["Python", "Go"]}],
-        },
+        }
+
+    monkeypatch.setattr(
+        llm,
+        "chat_json",
+        fake_translate,
     )
     r_llm = client.post(
         f"/api/resumes/{rid}/translate",
@@ -146,3 +152,4 @@ def test_bilingual_resume_translation_rule_and_llm(monkeypatch):
     assert r_llm["data"]["version"]["name"] == "Global English CV"
     assert r_llm["data"]["profile"]["basics"]["photo"] == prof["basics"]["photo"]
     assert r_llm["data"]["profile"]["basics"]["email"] == prof["basics"]["email"]
+    assert r_llm["data"]["profile"]["basics"]["name"] == prof["basics"]["name"]

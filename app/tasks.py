@@ -26,9 +26,10 @@ TASK_KINDS = (
 
 _subscribers: set[asyncio.Queue] = set()
 _loop: asyncio.AbstractEventLoop | None = None
-_queue: asyncio.Queue[str] | None = None
+_queue: asyncio.Queue[tuple[str, str, Callable]] | None = None
 _worker: asyncio.Task | None = None
 _running: dict[str, asyncio.Task] = {}
+_discard_callbacks: dict[str, Callable[[], None]] = {}
 _MAX_HISTORY = 50
 _MAX_STORED_TASKS = 500
 
@@ -75,6 +76,8 @@ async def stop() -> None:
                 tid, _, _ = _queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
+            _discard(tid)
+            _queue.task_done()
             update_task(tid, status="failed", message="已中断", error="服务正在关闭，任务未执行")
     for tid, task in list(_running.items()):
         update_task(tid, status="failed", message="已中断", error="服务正在关闭，任务被中断")
@@ -210,6 +213,12 @@ def update_task(
 ProgressFn = Callable[[float, str], None]
 
 
+def _discard(task_id: str) -> None:
+    callback = _discard_callbacks.pop(task_id, None)
+    if callback:
+        callback()
+
+
 def _progress(task_id: str) -> ProgressFn:
     def fn(value: float, message: str = "") -> None:
         update_task(task_id, status="running", progress=value, message=message or None)
@@ -222,6 +231,7 @@ async def run_task(
     fn: Callable[[ProgressFn], Any],
     *,
     message: str = "排队中",
+    on_discard: Callable[[], None] | None = None,
 ) -> str:
     """把同步函数放进线程池串行执行，自动维护任务状态并广播。
 
@@ -234,9 +244,12 @@ async def run_task(
         # 队列未就绪（极端时序/单测直调）：退化为立即执行
         _spawn(task_id, kind, fn)
     else:
+        if on_discard:
+            _discard_callbacks[task_id] = on_discard
         try:
             _queue.put_nowait((task_id, kind, fn))
         except asyncio.QueueFull:
+            _discard(task_id)
             # 队列满：标记失败并广播 task.failed，避免无界堆积（导出文件会塞满磁盘）
             err_msg = f"任务队列已满（上限 {MAX_QUEUE_SIZE} 个），请等前面的任务完成后再试"
             update_task(
@@ -260,6 +273,9 @@ async def _run_one(task_id: str, kind: str, fn: Callable[[ProgressFn], Any]) -> 
         result = await asyncio.to_thread(fn, _progress(task_id))
         update_task(task_id, status="done", progress=100, message="完成", result=result or {})
         emit({"type": "task.done", "task": get_task(task_id)})
+    except asyncio.CancelledError:
+        update_task(task_id, status="failed", message="已中断", error="服务正在关闭，任务被中断")
+        raise
     except Exception as exc:  # noqa: BLE001
         tb = traceback.format_exc(limit=6)
         print(f"[task:{kind}] 失败: {exc}\n{tb}")
@@ -274,6 +290,7 @@ async def _consume() -> None:
     assert _queue is not None
     while True:
         task_id, kind, fn = await _queue.get()
+        _discard_callbacks.pop(task_id, None)
         _queue.task_done()
         _spawn(task_id, kind, fn)
         task = _running.get(task_id)

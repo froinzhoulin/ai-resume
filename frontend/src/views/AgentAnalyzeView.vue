@@ -525,7 +525,7 @@ onMounted(async () => {
               <el-icon style="color: var(--c-brand)"><MagicStick /></el-icon>
               <span>智能体改简历助手</span>
               <div class="head-spacer" />
-              <el-tag v-if="effectiveResumeId" size="small" type="success" effect="light">可直写简历</el-tag>
+              <el-tag v-if="effectiveResumeId" size="small" type="success" effect="light">可生成修改建议</el-tag>
               <el-tag v-else size="small" type="info" effect="light">只读模式</el-tag>
             </div>
           </template>
@@ -537,15 +537,19 @@ onMounted(async () => {
             :can-edit-resume="!!effectiveResumeId"
             :resume-id="effectiveResumeId"
             :snapshot-version-id="chat.lastSnapshot.value"
+            :proposals="chat.proposals.value"
+            :proposal-busy="chat.proposalBusy.value"
             :chat-error="chat.chatError.value"
             :quick-prompts="QUICK_PROMPTS"
-            empty-title="直接告诉我怎么改，我会调用工具落库"
-            empty-hint="每次改写前会自动保存快照，随时支持查看 Diff 或整轮撤销"
+            empty-title="告诉我你想改哪些内容"
+            empty-hint="确认应用后会保存修改前的快照。"
             reset-label="开启新对话"
             @send="handleSend"
             @stop="chat.stop"
             @reset="handleResetChat"
             @undone="chat.lastSnapshot.value = null"
+            @apply-proposal="(id) => chat.resolveProposal(sessionId, id, true)"
+            @discard-proposal="(id) => chat.resolveProposal(sessionId, id, false)"
           />
         </el-card>
       </el-col>

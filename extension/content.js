@@ -144,42 +144,38 @@
     { key: 'name', re: /(^|\s|_|-)(\bfull\s*name\b|\bname\b|姓名|真实姓名|候选人姓名)/i },
   ];
 
-  function autofillForms(fields, overwrite = false) {
-    if (!fields || typeof fields !== 'object') return { filled: 0, matchedLabels: [] };
-    const controls = Array.from(document.querySelectorAll('input, textarea'));
-    let filled = 0;
-    const matchedLabels = [];
-
-    for (const el of controls) {
+  function fillableControls() {
+    const controls = [];
+    for (const el of document.querySelectorAll('input, textarea')) {
       if (el.disabled || el.readOnly) continue;
       if (el.closest('#ai-resume-ext-root')) continue;
       const type = (el.type || 'text').toLowerCase();
-      if (['hidden', 'password', 'file', 'checkbox', 'radio', 'submit', 'button', 'reset', 'image'].includes(type)) {
-        continue;
-      }
+      if (!['text', 'textarea', 'email', 'tel', 'url', 'number', 'search'].includes(type)) continue;
       const rect = el.getBoundingClientRect();
       if (rect.width < 20 || rect.height < 12) continue;
-      if (!overwrite && el.value && el.value.trim()) continue;
-
+      if (el.checkVisibility && !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) continue;
+      if (getComputedStyle(el).visibility !== 'visible' || el.value?.trim()) continue;
       const sig = fieldSignal(el);
-      if (!sig) continue;
-      for (const rule of FIELD_RULES) {
-        const val = String(fields[rule.key] || '').trim();
-        if (!val) continue;
-        if (rule.re.test(sig)) {
-          setNativeValue(el, val);
-          filled += 1;
-          matchedLabels.push(rule.key);
-          break;
-        }
-      }
+      const rule = sig && FIELD_RULES.find((item) => item.re.test(sig));
+      if (rule) controls.push({ el, key: rule.key });
     }
-    return { filled, matchedLabels };
+    return controls;
   }
 
-  function callBg(path, method = 'GET', body = null) {
+  function autofillForms(fields) {
+    const matchedLabels = [];
+    for (const { el, key } of fillableControls()) {
+      const value = String(fields?.[key] || '').trim();
+      if (!value) continue;
+      setNativeValue(el, value);
+      matchedLabels.push(key);
+    }
+    return { filled: matchedLabels.length, matchedLabels };
+  }
+
+  function callBg(action, data) {
     return new Promise((resolve) => {
-      chrome.runtime.sendMessage({ type: 'WORKBENCH_API', path, method, body }, (resp) => {
+      chrome.runtime.sendMessage({ type: 'WORKBENCH_ACTION', action, data }, (resp) => {
         resolve(resp || { ok: false, error: '扩展后台未响应' });
       });
     });
@@ -200,10 +196,9 @@
           <div class="are-actions">
             <button class="are-btn is-primary" id="are-btn-match">测算当前岗位匹配度</button>
             <button class="are-btn" id="are-btn-clip">收入岗位库</button>
-            <button class="are-btn" id="are-btn-fill">网申一键填表</button>
           </div>
           <div class="are-status" id="are-status">
-            点击上方按钮实时对比本地简历，或在北森/Moka/Workday 网申页自动填充简历字段（人工核对后提交）。
+            点击上方按钮对比本地简历。网申填表请从浏览器工具栏打开扩展面板。
           </div>
         </div>
       </div>
@@ -220,12 +215,11 @@
       panel.style.display = 'none';
     });
 
-    root.querySelector('#are-btn-match').addEventListener('click', async () => {
+    root.querySelector('#are-btn-match').addEventListener('click', async (event) => {
+      if (!event.isTrusted) return;
       statusBox.textContent = '正在提取页面 JD 并与本地简历比对…';
-      const settings = await new Promise((r) => chrome.runtime.sendMessage({ type: 'GET_SETTINGS' }, r));
       const job = extractPageJob();
-      if (settings && settings.resumeId) job.resume_id = settings.resumeId;
-      const res = await callBg('/api/extension/match-preview', 'POST', job);
+      const res = await callBg('MATCH_JOB', job);
       if (!res.ok) {
         statusBox.innerHTML = `<span style="color:#dc2626;">${esc(res.error || '匹配失败')}</span>`;
         return;
@@ -240,51 +234,35 @@
       `;
     });
 
-    root.querySelector('#are-btn-clip').addEventListener('click', async () => {
+    root.querySelector('#are-btn-clip').addEventListener('click', async (event) => {
+      if (!event.isTrusted) return;
       statusBox.textContent = '正在保存岗位并创建待投记录…';
-      const settings = await new Promise((r) => chrome.runtime.sendMessage({ type: 'GET_SETTINGS' }, r));
       const job = extractPageJob();
-      job.save_job = true;
-      job.create_todo = true;
-      if (settings && settings.resumeId) job.resume_id = settings.resumeId;
-      const res = await callBg('/api/extension/match-preview', 'POST', job);
+      const res = await callBg('SAVE_JOB', job);
       if (!res.ok) {
         statusBox.innerHTML = `<span style="color:#dc2626;">${esc(res.error || '保存失败')}</span>`;
         return;
       }
       const d = res.data || {};
-      statusBox.innerHTML = `<div style="color:#16a34a;font-weight:700;">已收入岗位库并加入待投看板！</div>
-        <div style="margin-top:4px;">匹配度：<strong>${esc(d.score)} 分</strong>（岗位 #${esc(d.existing_job_id || '-')}）</div>`;
-    });
-
-    root.querySelector('#are-btn-fill').addEventListener('click', async () => {
-      statusBox.textContent = '正在拉取本地简历字段并识别页面输入框…';
-      const settings = await new Promise((r) => chrome.runtime.sendMessage({ type: 'GET_SETTINGS' }, r));
-      const qs = settings && settings.resumeId ? `?resume_id=${encodeURIComponent(settings.resumeId)}` : '';
-      const res = await callBg(`/api/extension/autofill-profile${qs}`, 'GET');
-      if (!res.ok) {
-        statusBox.innerHTML = `<span style="color:#dc2626;">${esc(res.error || '获取简历失败')}</span>`;
-        return;
-      }
-      const out = autofillForms((res.data && res.data.fields) || {}, false);
-      if (out.filled > 0) {
-        statusBox.innerHTML = `<div style="color:#16a34a;font-weight:700;">已自动填充 ${out.filled} 个空白表单项（绿框高亮）</div>
-          <div style="font-size:11.5px;color:#64748b;margin-top:3px;">请逐项人工检查无误后再点击页面提交按钮。</div>`;
-      } else {
-        statusBox.innerHTML = `<div style="color:#b45309;">未发现可填充的空白网申输入框（已有内容的输入框默认不覆盖）。</div>`;
-      }
+      statusBox.textContent = d.score == null
+        ? '已收入岗位库并加入待投看板'
+        : `已收入岗位库并加入待投看板，匹配度 ${d.score} 分`;
     });
   }
 
   // 同时响应 Popup 面板发来的直接指令（支持任意未内置域名的网申页）
-  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-    if (!msg || typeof msg !== 'object') return false;
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (!msg || sender.id !== chrome.runtime.id || sender.tab) return false;
     if (msg.type === 'EXTRACT_PAGE_JOB') {
       sendResponse(extractPageJob());
       return false;
     }
+    if (msg.type === 'GET_AUTOFILL_FIELDS') {
+      sendResponse({ fields: [...new Set(fillableControls().map(({ key }) => key))] });
+      return false;
+    }
     if (msg.type === 'AUTOFILL_PAGE') {
-      sendResponse(autofillForms(msg.fields || {}, !!msg.overwrite));
+      sendResponse(autofillForms(msg.fields));
       return false;
     }
     return false;

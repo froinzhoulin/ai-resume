@@ -17,7 +17,7 @@ from ..analysis import _bullet_signals, extract_keywords, match_resume_to_jd
 from ..schemas import collect_bullets, normalize_profile
 from ..utils import dedupe, jdumps, jloads, norm_space, now_iso
 from . import repository, rewrite
-from .resume_text import fit_resume_text
+from .resume_text import fit_resume_text, redact_model_text
 
 INTERVIEW_STYLES: dict[str, dict[str, str]] = {
     "tech": {
@@ -299,12 +299,12 @@ def start_interview(
         )
         user_msg = (
             f"目标公司/岗位：{role_desc}\n"
-            f"岗位 JD：\n{norm_space(jd_text)[:1500] or '（未提供）'}\n\n"
+            f"岗位 JD：\n{redact_model_text(norm_space(jd_text), prof)[:1500] or '（未提供）'}\n\n"
             f"候选人简历摘要：\n{fit_resume_text(prof, 2200)}"
         )
         try:
             data = llm.chat_json(
-                [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}],
+                [{"role": "system", "content": sys_msg}, {"role": "user", "content": redact_model_text(user_msg, prof)}],
                 scene="interview_start",
                 max_tokens=500,
             )
@@ -402,7 +402,10 @@ def _evaluate_and_followup(
         )
         try:
             data = llm.chat_json(
-                [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}],
+                [
+                    {"role": "system", "content": redact_model_text(sys_msg, prof)},
+                    {"role": "user", "content": redact_model_text(user_msg, prof)},
+                ],
                 scene="interview_turn",
                 max_tokens=1100,
             )
@@ -456,6 +459,7 @@ def _build_final_report(row: Any, turns: list[dict[str, Any]], *, use_llm: bool 
     )
 
     if use_llm and llm.is_configured() and cand_turns:
+        prof = normalize_profile(jloads(row["profile_snapshot"], {}))
         transcript = "\n".join(
             f"{'面试官' if t['role'] == 'interviewer' else '候选人'}：{t['content'][:350]}" for t in turns[-12:]
         )
@@ -466,7 +470,10 @@ def _build_final_report(row: Any, turns: list[dict[str, Any]], *, use_llm: bool 
         )
         try:
             data = llm.chat_json(
-                [{"role": "system", "content": "你是客观犀利的面试复盘导师，只输出合法 JSON。"}, {"role": "user", "content": prompt}],
+                [
+                    {"role": "system", "content": "你是客观犀利的面试复盘导师，只输出合法 JSON。"},
+                    {"role": "user", "content": redact_model_text(prompt, prof)},
+                ],
                 scene="interview_report",
                 max_tokens=800,
             )
@@ -611,32 +618,13 @@ def archive_to_application(
     application_id: int | None = None,
     append_note: bool = True,
 ) -> dict[str, Any]:
-    """将模拟面试复盘结论归档到指定投递记录的时间线（无投递记录时可自动按会话公司/岗位创建）。"""
+    """Attach a practice report to an existing application."""
     session = get_interview(session_id)
+    target_app_id = application_id or session.get("application_id")
+    if not target_app_id:
+        raise InterviewError("请先选择一条已有的投递记录。模拟面试报告已保存在面试历史。")
     if session["status"] != "completed" or not session.get("report"):
         session = finish_interview(session_id, use_llm=False)
-
-    target_app_id = application_id or session.get("application_id")
-    if target_app_id:
-        try:
-            app_row = repository.get_application(int(target_app_id))
-        except KeyError as exc:
-            raise InterviewError(f"投递记录 {target_app_id} 不存在") from exc
-    else:
-        co = session.get("company") or "模拟面试目标公司"
-        ro = session.get("job_title") or "模拟面试岗位"
-        app_row = repository.create_application(
-            {
-                "company": co,
-                "role": ro,
-                "status": "interview",
-                "resume_id": session.get("resume_id"),
-                "version_id": session.get("version_id"),
-                "jd_id": session.get("job_id"),
-                "jd_snapshot": session.get("jd_text") or "",
-            }
-        )
-        target_app_id = int(app_row["id"])
 
     report = session.get("report") or {}
     score = report.get("overall_score", 0)
@@ -651,6 +639,22 @@ def archive_to_application(
 
     ts = now_iso()
     with db.tx():
+        try:
+            app_row = repository.get_application(int(target_app_id))
+        except KeyError as exc:
+            raise InterviewError(f"投递记录 {target_app_id} 不存在") from exc
+        existing = db.query_one(
+            "SELECT id, created_at, message FROM timeline_events WHERE application_id = ? AND kind = 'interview'"
+            " AND json_valid(payload) AND json_extract(payload, '$.interview_session_id') = ?",
+            (target_app_id, session_id),
+        )
+        if existing:
+            db.execute("UPDATE interview_sessions SET application_id = ?, archived_at = ?, updated_at = ? WHERE id = ?",
+                       (target_app_id, existing["created_at"], ts, session_id))
+            return {
+                "session_id": session_id, "application_id": int(target_app_id), "event_id": existing["id"],
+                "archived_at": existing["created_at"], "message": existing["message"],
+            }
         ev_id = repository.log_event(
             application_id=int(target_app_id),
             resume_id=session.get("resume_id"),

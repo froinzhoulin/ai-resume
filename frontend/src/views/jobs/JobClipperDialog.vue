@@ -14,18 +14,43 @@ import {
 } from '@element-plus/icons-vue'
 
 import { toast } from '../../stores/tasks'
+import { api } from '../../api'
 
 const visible = defineModel({ type: Boolean, default: false })
 
 const copied = ref(false)
 const clipToken = ref('')
+const extensionToken = ref('')
+const extensionScopes = ref(['match', 'clip'])
+
+async function issueCredential(client) {
+  const target = client === 'extension' ? extensionToken : clipToken
+  const scopes = client === 'extension' ? extensionScopes.value : ['clip']
+  const result = await api('/api/extension/credentials', { method: 'POST', body: { client, scopes } })
+  if (!result.ok) {
+    toast(result.error || '生成授权失败', 'err')
+    return
+  }
+  target.value = result.data.token
+}
+
+async function revokeCredential(client) {
+  const result = await api(`/api/extension/credentials/${client}`, { method: 'DELETE' })
+  if (!result.ok) {
+    toast(result.error || '撤销授权失败', 'err')
+    return
+  }
+  const target = client === 'extension' ? extensionToken : clipToken
+  target.value = ''
+  toast('授权已撤销', 'ok')
+}
 
 const bookmarkletCode = computed(() => {
   const origin = (typeof window !== 'undefined' && window.location && window.location.origin) || 'http://127.0.0.1:8765'
   const endpoint = `${origin.replace(/\/$/, '')}/api/jobs/clip`
   const token = clipToken.value.trim()
   const headersExpr = token
-    ? `{'Content-Type':'application/json','X-Access-Token':${JSON.stringify(token)}}`
+    ? `{'Content-Type':'application/json','X-Integration-Token':${JSON.stringify(token)}}`
     : `{'Content-Type':'application/json'}`
   return `javascript:(function(){try{function esc(v){return String(v==null?'':v).replace(/[&<>"']/g,function(ch){return({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[ch];});}var s=window.getSelection().toString().trim(),h=window.location.hostname,t='',c='',sa='',ci='',r='';if(h.indexOf('zhipin.com')!==-1){t=(document.querySelector('.name h1')||document.querySelector('.job-name')||document.querySelector('.name')||{}).innerText||'';c=(document.querySelector('.company-info a')||document.querySelector('.company-name')||{}).innerText||'';sa=(document.querySelector('.salary')||{}).innerText||'';ci=(document.querySelector('.text-desc')||document.querySelector('.job-city')||{}).innerText||'';r=(document.querySelector('.job-sec-text')||document.querySelector('.job-detail-section')||{}).innerText||'';}else if(h.indexOf('liepin.com')!==-1){t=(document.querySelector('.name-box .name')||document.querySelector('.job-title')||{}).innerText||'';c=(document.querySelector('.company-info-box .name')||document.querySelector('.company-name')||{}).innerText||'';sa=(document.querySelector('.salary')||{}).innerText||'';ci=(document.querySelector('.city')||{}).innerText||'';r=(document.querySelector('.job-intro-container')||document.querySelector('.paragraph')||{}).innerText||'';}else if(h.indexOf('lagou.com')!==-1){t=(document.querySelector('.job-name .name')||{}).innerText||'';c=(document.querySelector('.company-name')||{}).innerText||'';sa=(document.querySelector('.salary')||{}).innerText||'';ci=(document.querySelector('.job-address')||{}).innerText||'';r=(document.querySelector('.job-detail')||{}).innerText||'';}else if(h.indexOf('zhaopin.com')!==-1){t=(document.querySelector('.summary-plane__title')||{}).innerText||'';c=(document.querySelector('.company__title')||{}).innerText||'';sa=(document.querySelector('.summary-plane__salary')||{}).innerText||'';ci=(document.querySelector('.summary-plane__city')||{}).innerText||'';r=(document.querySelector('.describtion__detail-content')||{}).innerText||'';}if(!t){var h1=document.querySelector('h1');t=h1?h1.innerText.trim():document.title.split(/[-_|]/)[0].trim();}if(s&&s.length>20){r=s;}else if(!r){var m=document.querySelector('article')||document.querySelector('main')||document.body;r=m?m.innerText.slice(0,4000):'';}t=t.replace(/\\s+/g,' ').trim().slice(0,100);c=c.replace(/\\s+/g,' ').trim().slice(0,100);sa=sa.replace(/\\s+/g,' ').trim().slice(0,50);ci=ci.replace(/\\s+/g,' ').trim().slice(0,50);var box=document.createElement('div');box.style.cssText='position:fixed;top:24px;right:24px;z-index:999999;background:#1e293b;color:#f8fafc;padding:16px 20px;border-radius:12px;box-shadow:0 10px 25px -5px rgba(0,0,0,0.3);font-family:system-ui,-apple-system,sans-serif;font-size:14px;max-width:360px;line-height:1.5;transition:opacity 0.3s;border:1px solid rgba(255,255,255,0.1);';box.innerHTML='<div style="font-weight:600;margin-bottom:6px;">🚀 正在抓取至 AI 工作台...</div>';document.body.appendChild(box);fetch(${JSON.stringify(endpoint)},{method:'POST',headers:${headersExpr},body:JSON.stringify({title:t||'未命名职位',company:c||'未知公司',salary:sa,city:ci,url:window.location.href,raw_text:r,adapter:'bookmarklet'})}).then(function(res){return res.json();}).then(function(data){if(data&&data.ok){var j=data.data||{};var sc=j.match_score!==undefined?'<div style="margin-top:8px;padding-top:8px;border-top:1px solid rgba(255,255,255,0.15);color:#38bdf8;">🎯 简历匹配度：<strong>'+esc(j.match_score)+' 分</strong></div>':'';box.innerHTML='<div style="color:#4ade80;font-weight:600;">✅ 岗位已抓取！</div><div style="font-size:13px;color:#e2e8f0;margin-top:4px;">'+esc(j.company)+' · '+esc(j.title)+'</div>'+sc;setTimeout(function(){box.style.opacity='0';setTimeout(function(){box.remove();},300);},4500);}else{box.innerHTML='<div style="color:#f87171;font-weight:600;">❌ 抓取失败：'+esc((data&&data.error)||'未知错误')+'</div>';setTimeout(function(){box.remove();},4000);}}).catch(function(){box.innerHTML='<div style="color:#f87171;font-weight:600;">❌ 无法连接 AI 求职工作台</div><div style="font-size:12px;color:#cbd5e1;margin-top:4px;">请确保本地后端服务运行中 ('+esc(${JSON.stringify(origin)})+')</div>';setTimeout(function(){box.remove();},5000);});}catch(e){alert('小书签错误: '+e.message);}})();`
 })
@@ -69,9 +94,9 @@ function showDragTip() {
     append-to-body
   >
     <el-card shadow="never" class="clipper-drag-area mb-3">
-      <div class="drag-title">推荐方案：Chrome / Edge 浏览器扩展（突破 CSP 拦截 + 侧边匹配分 + 网申半自动填表）</div>
+      <div class="drag-title">Chrome / Edge 浏览器扩展</div>
       <div class="small muted mb-2">
-        由扩展后台 Service Worker 直连本机工作台，不受招聘网站严格的 CSP 安全策略限制；同时支持北森、Moka、Workday 等网申页面一键自动填充个人资料与经历（人工核对后提交，零封号风险）。
+        勾选扩展需要的权限并生成令牌，再粘贴到浏览器扩展面板。网申填表只会读取当前页面识别到的空白字段。
       </div>
       <div class="drag-action-row">
         <el-button
@@ -88,6 +113,16 @@ function showDragTip() {
       <div class="small muted">
         安装步骤：下载解压后 → 打开浏览器 <code>chrome://extensions</code> 或 <code>edge://extensions</code> → 开启右上角「开发者模式」→ 点击「加载已解压的扩展程序」选择解压后的文件夹即可（仓库内源码路径：<code>extension/</code>）。
       </div>
+      <el-checkbox-group v-model="extensionScopes" aria-label="扩展权限" class="mt-2">
+        <el-checkbox value="match">简历匹配</el-checkbox>
+        <el-checkbox value="clip">剪藏岗位</el-checkbox>
+        <el-checkbox value="autofill">网申填表</el-checkbox>
+      </el-checkbox-group>
+      <div class="drag-action-row">
+        <el-button :icon="Key" :disabled="!extensionScopes.length" @click="issueCredential('extension')">生成扩展令牌</el-button>
+        <el-button @click="revokeCredential('extension')">撤销扩展令牌</el-button>
+      </div>
+      <el-input v-if="extensionToken" v-model="extensionToken" readonly show-password type="password" aria-label="扩展专用令牌" />
     </el-card>
 
     <el-alert
@@ -99,12 +134,17 @@ function showDragTip() {
     />
 
     <el-card shadow="never" class="clipper-drag-area">
-      <div class="drag-title">步骤 1：拖拽下方按钮到浏览器书签栏</div>
+      <div class="drag-title">生成剪藏授权，再把按钮拖到浏览器书签栏</div>
+      <div class="drag-action-row">
+        <el-button :icon="Key" @click="issueCredential('bookmarklet')">生成剪藏授权</el-button>
+        <el-button @click="revokeCredential('bookmarklet')">撤销剪藏授权</el-button>
+      </div>
       <div class="drag-action-row">
         <el-button
           tag="a"
           type="primary"
-          :href="bookmarkletCode"
+          :href="clipToken ? bookmarkletCode : undefined"
+          :disabled="!clipToken"
           :icon="CollectionTag"
           class="bookmarklet-btn"
           title="把此按钮拖拽到浏览器书签栏"
@@ -112,20 +152,9 @@ function showDragTip() {
         >
           抓取到 AI 工作台
         </el-button>
-        <el-button :icon="CopyDocument" @click="copyBookmarklet">
+        <el-button :icon="CopyDocument" :disabled="!clipToken" @click="copyBookmarklet">
           {{ copied ? '已复制！' : '复制小书签代码' }}
         </el-button>
-      </div>
-      <div class="mt-2">
-        <el-input
-          v-model="clipToken"
-          type="password"
-          show-password
-          clearable
-          size="small"
-          :prefix-icon="Key"
-          placeholder="如已启用访问口令，可在此填入后重新拖拽/复制小书签（可选）"
-        />
       </div>
       <div class="drag-hint muted small mt-2">
         <el-icon><Opportunity /></el-icon>
@@ -153,9 +182,9 @@ function showDragTip() {
         <el-card shadow="never" class="feature-box">
           <div class="fb-title">
             <el-icon class="fb-icon is-brand"><Aim /></el-icon>
-            <span>实时简历匹配反馈</span>
+            <span>最小权限即时入库</span>
           </div>
-          <div class="fb-desc">抓取成功后，网页右上角弹出悬浮卡片，即时反馈与当前默认简历的匹配得分。</div>
+          <div class="fb-desc">剪藏书签只使用独立剪藏权限，抓取成功后即时反馈岗位是否已写入本地岗位库。</div>
         </el-card>
         <el-card shadow="never" class="feature-box">
           <div class="fb-title">

@@ -269,7 +269,7 @@ onMounted(() => {
           type="primary"
           plain
           :icon="Microphone"
-          @click="router.push({ path: '/interview', query: { application_id: app.id, ...(app.resume_id ? { resume_id: app.resume_id } : {}), ...(app.version_id ? { version_id: app.version_id } : {}), ...(app.jd_id ? { job_id: app.jd_id } : {}) } })"
+          @click="router.push({ path: '/interview', query: { application_id: app.id } })"
         >
           AI 模拟面试
         </el-button>

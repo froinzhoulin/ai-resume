@@ -8,14 +8,14 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import Field
 
 from .. import db, tasks
 from ..analysis import match_resume_to_jd
 from ..schemas import normalize_profile
-from ..services import matching, repository
+from ..services import integration_access, matching, repository
 from ..utils import slug_fingerprint
 from .common import LooseModel, OriginGuardRoute, cors_json, cors_preflight, fail, ok, profile_for
 
@@ -59,6 +59,11 @@ class ExtensionMatchRequest(LooseModel):
     version_id: int | None = None
     save_job: bool = False
     create_todo: bool = False
+
+
+class IntegrationCredentialRequest(LooseModel):
+    client: str
+    scopes: list[str]
 
 
 class CreateApplicationRequest(LooseModel):
@@ -106,6 +111,12 @@ class UpdateApplicationRequest(LooseModel):
     next_action: str | None = None
     next_action_at: str | None = None
     sort_order: float | None = None
+    auto_match: bool | None = None
+
+
+class MoveApplicationRequest(LooseModel):
+    status: str
+    before_id: int | None = None
 
 
 class AddApplicationEventRequest(LooseModel):
@@ -135,65 +146,85 @@ def options_clip_job() -> Response:
 
 
 @router.post("/jobs/clip")
-def clip_job(req: CreateJobRequest) -> Response:
+def clip_job(req: CreateJobRequest, request: Request) -> Response:
+    token = request.headers.get(integration_access.TOKEN_HEADER, "")
+    if "clip" not in integration_access.granted_scopes("bookmarklet", token):
+        return cors_json(fail("请在工作台重新生成已授权的岗位剪藏书签", status=401), methods="POST, OPTIONS")
     data = req.data()
-    adapter = str(data.get("adapter") or "bookmarklet")
     try:
-        job = matching.upsert_job(data, adapter=adapter)
+        job = matching.upsert_job(data, adapter="bookmarklet")
     except ValueError as exc:
-        res: Any = fail(str(exc), status=400)
-    else:
-        try:
-            default_profile = repository.get_default_profile()
-            match_info = matching.match_resume_to_jd(default_profile, job.get("raw_text") or "")
-            cov = match_info.get("coverage") or {}
-            job["match_score"] = match_info.get("score")
-            job["matched_skills"] = list(cov.get("hit") or match_info.get("matched_skills") or [])[:5]
-            job["missing_skills"] = list(cov.get("missing") or match_info.get("missing_skills") or [])[:5]
-        except Exception:  # noqa: BLE001
-            pass
-        res = ok(job)
-    return cors_json(res, methods="POST, OPTIONS")
+        return cors_json(fail(str(exc), status=400), methods="POST, OPTIONS")
+    return cors_json(ok({key: job[key] for key in ("id", "company", "title", "url", "deduped")}), methods="POST, OPTIONS")
 
 
-@router.options("/extension/match-preview")
-def options_extension_match_preview() -> Response:
-    return cors_preflight("POST, OPTIONS")
+@router.post("/extension/credentials")
+def issue_integration_credential(req: IntegrationCredentialRequest) -> Response:
+    try:
+        token = integration_access.issue(req.client, req.scopes)
+    except ValueError as exc:
+        return fail(str(exc))
+    return JSONResponse(ok({"token": token}), headers={"Cache-Control": "no-store"})
+
+
+@router.delete("/extension/credentials/{client}")
+def revoke_integration_credential(client: str) -> Any:
+    try:
+        integration_access.revoke(client)
+    except ValueError as exc:
+        return fail(str(exc))
+    return ok()
+
+
+def _extension_scopes(request: Request) -> frozenset[str]:
+    return integration_access.granted_scopes("extension", request.headers.get(integration_access.TOKEN_HEADER, ""))
+
+
+def _extension_access_error(scopes: frozenset[str]) -> Response:
+    if not scopes:
+        return fail("请在工作台为浏览器扩展生成授权，并填入扩展设置", status=401)
+    return fail("当前扩展授权未包含该操作", status=403)
+
+
+def _extension_material(resume_id: int | None, version_id: int | None) -> dict[str, Any] | None:
+    if resume_id is None and version_id is None:
+        resumes = repository.list_resumes(limit=1)
+        if resumes:
+            resume_id = int(resumes[0]["id"])
+    return repository.resolve_resume_material(resume_id=resume_id, version_id=version_id)
 
 
 @router.post("/extension/match-preview")
-async def extension_match_preview(req: ExtensionMatchRequest) -> Response:
+async def extension_match_preview(req: ExtensionMatchRequest, request: Request) -> Any:
     data = req.data()
+    scopes = _extension_scopes(request)
+    save_job = bool(data.get("save_job"))
+    create_todo = bool(data.get("create_todo"))
+    if ("clip" if save_job or create_todo else "match") not in scopes:
+        return _extension_access_error(scopes)
     raw_text = str(data.get("raw_text") or "").strip()
     company = str(data.get("company") or "").strip()
     title = str(data.get("title") or "").strip()
     city = str(data.get("city") or "").strip()
     if not raw_text and not title:
-        return cors_json(fail("未能提取到当前页面的职位描述（JD）或标题", status=400), methods="POST, OPTIONS")
+        return fail("未能提取到当前页面的职位描述（JD）或标题")
 
     resume_title = "默认简历"
-    used_resume_id: int | None = data.get("resume_id")
-    try:
-        if data.get("version_id"):
-            ver = repository.get_version(int(data["version_id"]))
-            prof = normalize_profile(ver["profile"])
-            used_resume_id = int(ver["resume_id"])
-            resume_title = f"{ver['name']}"
-        elif data.get("resume_id"):
-            r_obj = repository.get_resume(int(data["resume_id"]))
-            prof = normalize_profile(r_obj["profile"])
-            used_resume_id = int(r_obj["id"])
-            resume_title = r_obj["title"]
-        else:
-            resumes = repository.list_resumes(limit=1)
-            if resumes:
-                used_resume_id = int(resumes[0]["id"])
-                resume_title = resumes[0]["title"]
-            prof = repository.get_default_profile()
-    except (KeyError, TypeError, ValueError) as exc:
-        return cors_json(fail(f"读取简历失败：{exc}", status=404), methods="POST, OPTIONS")
-
-    match_info = await asyncio.to_thread(match_resume_to_jd, prof, raw_text or f"{company} {title}")
+    material = None
+    match_info: dict[str, Any] = {}
+    jd_for_match = raw_text or f"{company} {title}"
+    can_match = "match" in scopes
+    if can_match:
+        try:
+            material = _extension_material(data.get("resume_id"), data.get("version_id"))
+        except KeyError as exc:
+            return fail(f"读取简历失败：{exc}", status=404)
+        except ValueError as exc:
+            return fail(str(exc))
+        if material:
+            resume_title = material["name"] if material["version_id"] else material["title"]
+        prof = material["profile"] if material else normalize_profile({})
+        match_info = await asyncio.to_thread(match_resume_to_jd, prof, jd_for_match)
     cov = match_info.get("coverage") or {}
 
     fp = slug_fingerprint(company, title, city) if (company or title) else ""
@@ -203,13 +234,13 @@ async def extension_match_preview(req: ExtensionMatchRequest) -> Response:
             "SELECT id, status FROM applications WHERE company = ? AND role = ? ORDER BY id DESC LIMIT 1",
             (company, title),
         )
-        if (company and title)
+        if can_match and company and title
         else None
     )
 
     saved_job = None
     saved_app = None
-    if bool(data.get("save_job")) and (company or title):
+    if save_job and (company or title):
         saved_job = matching.upsert_job(
             {
                 "company": company,
@@ -221,7 +252,7 @@ async def extension_match_preview(req: ExtensionMatchRequest) -> Response:
             },
             adapter="extension",
         )
-    if bool(data.get("create_todo")) and (company or title):
+    if create_todo and (company or title):
         if saved_job is None:
             saved_job = matching.upsert_job(
                 {
@@ -243,11 +274,13 @@ async def extension_match_preview(req: ExtensionMatchRequest) -> Response:
                 "url": str(data.get("url") or ""),
                 "channel": "extension",
                 "status": "todo",
-                "resume_id": used_resume_id,
+                "resume_id": material["resume_id"] if material else None,
+                "version_id": material["version_id"] if material else None,
                 "jd_id": saved_job["id"],
                 "jd_snapshot": raw_text,
-                "match_score": match_info.get("score"),
-                "match_detail": match_info,
+                "match_score": match_info.get("score") if material else None,
+                "match_detail": repository.match_application_material(material, jd_for_match, result=match_info)
+                if material else {},
             }
         )
 
@@ -258,14 +291,12 @@ async def extension_match_preview(req: ExtensionMatchRequest) -> Response:
         "hit_keywords": [x["term"] for x in (cov.get("hit") or []) if x.get("term")][:10],
         "missing_keywords": [x["term"] for x in (cov.get("missing") or []) if x.get("term")][:8],
         "advice": (match_info.get("advice") or [])[:3],
-        "resume_id": used_resume_id,
-        "resume_title": resume_title,
+        "resume_id": material["resume_id"] if material else None,
+        "resume_title": resume_title if can_match else None,
         "existing_job_id": int(existing_job["id"]) if existing_job else (saved_job["id"] if saved_job else None),
         "existing_app_id": int(existing_app["id"]) if existing_app else (saved_app["id"] if saved_app else None),
-        "job": saved_job,
-        "application": saved_app,
     }
-    return cors_json(ok(out), methods="POST, OPTIONS")
+    return JSONResponse(ok(out), headers={"Cache-Control": "no-store"})
 
 
 def _build_autofill_fields(prof: dict[str, Any]) -> dict[str, str]:
@@ -326,59 +357,47 @@ def _build_autofill_fields(prof: dict[str, Any]) -> dict[str, str]:
     }
 
 
-@router.options("/extension/autofill-profile")
-def options_extension_autofill() -> Response:
-    return cors_preflight("GET, OPTIONS")
+@router.get("/extension/resumes")
+def extension_resumes(request: Request) -> Response:
+    scopes = _extension_scopes(request)
+    if not scopes:
+        return _extension_access_error(scopes)
+    resumes = [
+        {"id": r["id"], "title": r["title"]}
+        for r in repository.list_resumes(limit=50)
+    ] if scopes.intersection({"match", "autofill"}) else []
+    return JSONResponse(ok({"resumes": resumes, "scopes": sorted(scopes)}), headers={"Cache-Control": "no-store"})
 
 
 @router.get("/extension/autofill-profile")
-def extension_autofill_profile(resume_id: int | None = None, version_id: int | None = None) -> Response:
-    resumes_list = [
-        {"id": r["id"], "title": r["title"], "owner_name": r["owner_name"], "lang": r["lang"]}
-        for r in repository.list_resumes(limit=50)
-    ]
-    used_id = resume_id
-    used_title = ""
+def extension_autofill_profile(
+    request: Request, fields: str = Query(default="", max_length=512),
+    resume_id: int | None = None, version_id: int | None = None,
+) -> Response:
+    scopes = _extension_scopes(request)
+    if "autofill" not in scopes:
+        return _extension_access_error(scopes)
+    requested = {field.strip() for field in fields.split(",") if field.strip()}
+    if not requested:
+        return fail("请指定当前表单需要的字段")
     try:
-        if version_id:
-            ver = repository.get_version(int(version_id))
-            prof = normalize_profile(ver["profile"])
-            used_id = int(ver["resume_id"])
-            used_title = ver["name"]
-        elif resume_id:
-            r_obj = repository.get_resume(int(resume_id))
-            prof = normalize_profile(r_obj["profile"])
-            used_id = int(r_obj["id"])
-            used_title = r_obj["title"]
-        else:
-            if resumes_list:
-                used_id = int(resumes_list[0]["id"])
-                used_title = resumes_list[0]["title"]
-            prof = repository.get_default_profile()
+        material = _extension_material(resume_id, version_id)
     except KeyError as exc:
-        return cors_json(fail(str(exc), status=404), methods="GET, OPTIONS")
-
-    slim_prof = dict(prof)
-    slim_prof["basics"] = {k: v for k, v in (prof.get("basics") or {}).items() if k != "photo"}
-    return cors_json(
-        ok(
-            {
-                "resume_id": used_id,
-                "resume_title": used_title,
-                "resumes": resumes_list,
-                "fields": _build_autofill_fields(prof),
-                "profile": slim_prof,
-            }
-        ),
-        methods="GET, OPTIONS",
-    )
+        return fail(str(exc), status=404)
+    except ValueError as exc:
+        return fail(str(exc))
+    if material is None:
+        return fail("工作台没有可填充的简历", status=404)
+    available = _build_autofill_fields(material["profile"])
+    selected = {key: value for key, value in available.items() if key in requested and value}
+    return JSONResponse(ok({"fields": selected}), headers={"Cache-Control": "no-store"})
 
 
 @router.get("/extension/package.zip")
 def download_extension_zip() -> Response:
     ext_dir = Path(__file__).resolve().parents[2] / "extension"
     if not ext_dir.is_dir():
-        return JSONResponse(fail("扩展目录不存在", status=404), status_code=404)
+        return fail("扩展目录不存在", status=404)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for file_path in sorted(ext_dir.rglob("*")):
@@ -482,14 +501,16 @@ def delete_job(job_id: int) -> Any:
 
 @router.get("/applications")
 def list_applications(
-    status: str = "", q: str = "", limit: int = Query(200, ge=1, le=1000), offset: int = Query(0, ge=0)
+    status: str = "", q: str = "", resume_id: int | None = None,
+    limit: int = Query(200, ge=1, le=1000), offset: int = Query(0, ge=0),
 ) -> dict[str, Any]:
-    return ok(repository.list_applications(status=status, query=q, limit=limit, offset=offset))
+    return ok(repository.list_applications(status=status, query=q, resume_id=resume_id, limit=limit, offset=offset,
+                                           include_submission=False))
 
 
 @router.get("/applications/board")
-def applications_board() -> dict[str, Any]:
-    return ok(repository.board())
+def applications_board(q: str = "", resume_id: int | None = None, limit: int = Query(40, ge=1, le=100)) -> dict[str, Any]:
+    return ok(repository.board(query=q, resume_id=resume_id, limit=limit))
 
 
 @router.post("/applications")
@@ -497,39 +518,18 @@ def create_application(req: CreateApplicationRequest) -> Any:
     data = req.data()
     if data.get("job_id") and not data.get("jd_id"):
         data["jd_id"] = data["job_id"]
-    if data.get("jd_id") and not data.get("url"):
-        try:
-            job = matching.get_job(data["jd_id"])
-            data.setdefault("company", job["company"])
-            data.setdefault("role", job["title"])
-            data["url"] = data.get("url") or job["url"]
-            data["city"] = data.get("city") or job["city"]
-            data["salary"] = data.get("salary") or job["salary"]
-            data.setdefault("jd_snapshot", job["raw_text"])
-        except KeyError:
-            pass
-    if not data.get("jd_snapshot") and data.get("jd_text"):
-        data["jd_snapshot"] = str(data["jd_text"])
     try:
+        if data.get("jd_id"):
+            job = matching.get_job(data["jd_id"])
+            for field, source in (("company", "company"), ("role", "title"), ("url", "url"), ("city", "city"), ("salary", "salary")):
+                data[field] = data.get(field) or job[source]
+        if not data.get("jd_snapshot") and data.get("jd_text"):
+            data["jd_snapshot"] = str(data["jd_text"])
         item = repository.create_application(data)
     except ValueError as exc:
         return fail(str(exc))
-    except sqlite3.IntegrityError:
+    except (KeyError, sqlite3.IntegrityError):
         return fail("关联的简历、版本或岗位不存在", status=400)
-    if data.get("auto_match") and item["resume_id"]:
-        jd_text = ""
-        if item["jd_id"]:
-            try:
-                jd_text = matching.get_job(int(item["jd_id"]))["raw_text"]
-            except KeyError:
-                jd_text = ""
-        jd_text = jd_text or str(data.get("jd_text") or "")
-        if jd_text:
-            prof = repository.get_default_profile(item["resume_id"])
-            result = match_resume_to_jd(prof, jd_text)
-            item = repository.update_application(
-                item["id"], {"match_score": result["score"], "match_detail": result}
-            )
     return ok(item)
 
 
@@ -547,8 +547,42 @@ def update_application(app_id: int, req: UpdateApplicationRequest) -> Any:
         return ok(repository.update_application(app_id, req.data()))
     except KeyError as exc:
         return fail(str(exc), status=404)
+    except ValueError as exc:
+        return fail(str(exc), status=400)
     except sqlite3.IntegrityError:
         return fail("关联的简历、版本或岗位不存在", status=400)
+
+
+@router.post("/applications/{app_id}/move")
+def move_application(app_id: int, req: MoveApplicationRequest) -> Any:
+    try:
+        return ok(repository.move_application(app_id, req.status, req.before_id))
+    except KeyError as exc:
+        return fail(str(exc), status=404)
+    except ValueError as exc:
+        return fail(str(exc), status=400)
+
+
+@router.get("/applications/{app_id}/submission/export")
+def export_application_submission(app_id: int, fmt: str = "pdf") -> Response:
+    from fastapi.responses import RedirectResponse
+
+    from ..services import exporting
+
+    try:
+        submitted = (repository.get_application(app_id)["submission_snapshot"] or {}).get("resume")
+    except KeyError as exc:
+        return fail(str(exc), status=404)
+    if not submitted:
+        return fail("这条投递没有保存简历快照", status=404)
+    render = {key: submitted[key] for key in ("template", "lang", "page_size", "title", "custom_style") if key in submitted}
+    if fmt == "pdf":
+        result = exporting.export_pdf(submitted["profile"], **render)
+    elif fmt == "docx":
+        result = exporting.export_docx(submitted["profile"], **render)
+    else:
+        return fail("仅支持 PDF 或 Word 导出")
+    return RedirectResponse(result["url"], status_code=303)
 
 
 @router.delete("/applications/{app_id}")

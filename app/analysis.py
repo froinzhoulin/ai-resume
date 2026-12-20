@@ -145,10 +145,12 @@ def semantic_similarity(resume_text: str, jd_text: str) -> float:
     return semantic_similarity_details(resume_text, jd_text)[0]
 
 
-def semantic_similarity_details(resume_text: str, jd_text: str) -> tuple[float, dict[str, Any]]:
+def semantic_similarity_details(
+    resume_text: str, jd_text: str, *, profile: dict[str, Any] | None = None
+) -> tuple[float, dict[str, Any]]:
     from .services.semantic import semantic_similarity_details as calculate
 
-    return calculate(resume_text, jd_text)
+    return calculate(resume_text, jd_text, profile=profile)
 
 
 # ------------------------------------------------------------------ 关键词提取
@@ -558,9 +560,9 @@ def match_resume_to_jd(
     jd_keywords = extract_keywords(jd_text, limit=60)
     coverage = keyword_coverage(resume_text, jd_text, precomputed=jd_keywords[:26])
     if semantic_session is None:
-        similarity, semantic_details = semantic_similarity_details(resume_text, jd_text)
+        similarity, semantic_details = semantic_similarity_details(resume_text, jd_text, profile=p)
     else:
-        similarity, semantic_details = semantic_session.similarity(resume_text, jd_text)
+        similarity, semantic_details = semantic_session.similarity(resume_text, jd_text, profile=p)
     quant = _bullet_signals_aggregate(p)
 
     weights = {k["term"]: k["weight"] for k in jd_keywords}

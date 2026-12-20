@@ -11,12 +11,13 @@ from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import Field
 
-from .. import llm
+from .. import db, llm
 from ..analysis import analyze_all, keyword_coverage, match_resume_to_jd, semantic_similarity, tailor_profile
 from ..schemas import normalize_profile, profile_stats, profile_to_text
 from ..services import (
     agent_review,
     ai_analysis,
+    ai_changes,
     ai_chat,
     matching,
     mock_interview,
@@ -94,6 +95,8 @@ class ApplyRewriteRequest(LooseModel):
     profile: dict[str, Any] | None = None
     path: str = ""
     text: str = ""
+    expected_revision: int | None = Field(default=None, ge=1)
+    expected_text: str | None = None
 
 
 class AiAnalyzeRequest(LooseModel):
@@ -118,6 +121,7 @@ class AiSessionCreateRequest(LooseModel):
 class AiChatMessageRequest(LooseModel):
     content: str = ""
     use_llm: bool = True
+    stage_writes: bool = True
 
 
 class PitchRequest(LooseModel):
@@ -449,12 +453,35 @@ async def ai_session_chat(session_id: str, req: AiChatMessageRequest) -> Any:
             session_id,
             str(data.get("content") or ""),
             use_llm=bool(data.get("use_llm", True)),
+            stage_writes=req.stage_writes,
         )
+    except repository.ResumeRevisionConflict as exc:
+        return fail(str(exc), status=409, code="revision_conflict", current_revision=exc.current_revision)
     except ai_chat.ChatError as exc:
         return fail(str(exc), status=404 if "不存在" in str(exc) else 400)
     except llm.LLMError as exc:
         return fail(str(exc), status=400)
     return ok(result)
+
+
+@router.post("/ai/sessions/{session_id}/proposals/{proposal_id}/apply")
+def apply_ai_proposal(session_id: str, proposal_id: str) -> Any:
+    try:
+        return ok(ai_changes.apply(session_id, proposal_id))
+    except KeyError as exc:
+        return fail(str(exc.args[0]), status=404)
+    except repository.ResumeRevisionConflict as exc:
+        return fail(str(exc), status=409, code="revision_conflict", current_revision=exc.current_revision)
+
+
+@router.delete("/ai/sessions/{session_id}/proposals/{proposal_id}")
+def discard_ai_proposal(session_id: str, proposal_id: str) -> Any:
+    try:
+        return ok(ai_changes.discard(session_id, proposal_id))
+    except KeyError as exc:
+        return fail(str(exc.args[0]), status=404)
+    except repository.ResumeRevisionConflict as exc:
+        return fail(str(exc), status=409, code="revision_conflict", current_revision=exc.current_revision)
 
 
 @router.post("/ai/sessions/{session_id}/messages/stream")
@@ -481,6 +508,7 @@ async def ai_session_chat_stream(session_id: str, req: AiChatMessageRequest) -> 
                     session_id,
                     content,
                     use_llm=use_llm,
+                    stage_writes=req.stage_writes,
                     cancel_event=cancel_event,
                 ):
                     if cancel_event.is_set():
@@ -588,24 +616,94 @@ async def create_interview(req: StartInterviewRequest) -> Any:
     company = str(data.get("company") or "").strip()
     job_title = str(data.get("job_title") or "").strip()
     jd_text = str(data.get("jd_text") or "").strip()
+    requested_company = company
+    requested_job_title = job_title
+    requested_jd_text = jd_text
     app_id = int(data["application_id"]) if data.get("application_id") else None
     job_id = int(data["job_id"]) if data.get("job_id") else None
     resume_id = int(data["resume_id"]) if data.get("resume_id") else None
     version_id = int(data["version_id"]) if data.get("version_id") else None
+    requested_job_id = job_id
+    requested_resume_id = resume_id
+    requested_version_id = version_id
+    submitted_profile = None
+    snapshot_loaded = False
 
     if app_id:
         try:
             app_row = repository.get_application(app_id)
         except KeyError as exc:
             return fail(str(exc), status=404)
-        company = company or str(app_row.get("company") or "")
-        job_title = job_title or str(app_row.get("role") or "")
-        jd_text = jd_text or str(app_row.get("jd_snapshot") or "")
-        resume_id = resume_id or app_row.get("resume_id")
-        version_id = version_id or app_row.get("version_id")
-        job_id = job_id or app_row.get("jd_id")
+        submitted = app_row.get("submission_snapshot") or {}
+        snapshot_loaded = bool(submitted)
+        company = company or str(submitted.get("company") or app_row.get("company") or "")
+        job_title = job_title or str(submitted.get("role") or app_row.get("role") or "")
+        jd_text = jd_text or str(submitted.get("jd_text") or app_row.get("jd_snapshot") or "")
+        material = submitted.get("resume") or {}
+        snapshot_resume_id = material.get("resume_id")
+        snapshot_version_id = material.get("version_id")
+        use_snapshot_material = bool(
+            not data.get("profile")
+            and material.get("profile")
+            and requested_resume_id in (None, snapshot_resume_id)
+            and requested_version_id in (None, snapshot_version_id)
+        )
+        if use_snapshot_material:
+            submitted_profile = material["profile"]
+            resume_row = (
+                db.query_one("SELECT id FROM resumes WHERE id = ?", (snapshot_resume_id,))
+                if snapshot_resume_id
+                else None
+            )
+            version_row = (
+                db.query_one("SELECT id, resume_id FROM versions WHERE id = ?", (snapshot_version_id,))
+                if snapshot_version_id
+                else None
+            )
+            resume_id = requested_resume_id or (int(resume_row["id"]) if resume_row else None)
+            version_id = requested_version_id or (
+                int(version_row["id"])
+                if version_row and resume_row and int(version_row["resume_id"]) == int(resume_row["id"])
+                else None
+            )
+        else:
+            if requested_version_id is not None:
+                try:
+                    requested_version = repository.get_version(requested_version_id, with_profile=False)
+                except KeyError as exc:
+                    return fail(f"版本不存在：{exc}", status=404)
+                if requested_resume_id is not None and requested_resume_id != requested_version["resume_id"]:
+                    return fail("所选版本不属于该简历", status=400)
+                resume_id = requested_resume_id or int(requested_version["resume_id"])
+                version_id = requested_version_id
+            elif requested_resume_id is not None:
+                resume_id = requested_resume_id
+                version_id = app_row.get("version_id") if requested_resume_id == app_row.get("resume_id") else None
+            else:
+                resume_id = app_row.get("resume_id")
+                version_id = app_row.get("version_id")
 
-    if job_id and (not jd_text or not company or not job_title):
+        if requested_job_id is None and submitted:
+            snapshot_job_id = submitted.get("jd_id")
+            job_id = (
+                int(snapshot_job_id)
+                if snapshot_job_id
+                and db.query_one("SELECT id FROM job_descriptions WHERE id = ?", (snapshot_job_id,))
+                else None
+            )
+        elif requested_job_id is None:
+            job_id = app_row.get("jd_id")
+
+    if requested_job_id is not None:
+        try:
+            requested_job = matching.get_job(requested_job_id)
+        except KeyError as exc:
+            return fail(str(exc), status=404)
+        company = requested_company or str(requested_job.get("company") or "")
+        job_title = requested_job_title or str(requested_job.get("title") or "")
+        jd_text = requested_jd_text or str(requested_job.get("raw_text") or "")
+
+    if not snapshot_loaded and job_id and (not jd_text or not company or not job_title):
         try:
             job = matching.get_job(job_id)
             jd_text = jd_text or str(job.get("raw_text") or "")
@@ -614,7 +712,7 @@ async def create_interview(req: StartInterviewRequest) -> Any:
         except KeyError as exc:
             return fail(str(exc), status=404)
 
-    probe_payload = {"profile": data.get("profile"), "version_id": version_id, "resume_id": resume_id}
+    probe_payload = {"profile": data.get("profile") or submitted_profile, "version_id": version_id, "resume_id": resume_id}
     try:
         if probe_payload["profile"] or probe_payload["version_id"] or probe_payload["resume_id"]:
             prof = profile_for(probe_payload)
@@ -790,14 +888,17 @@ async def rewrite_endpoint(req: RewriteRequest) -> Any:
     mode = str(data.get("mode") or "bullets")
     use_llm = data["use_llm"]
     jd_text = str(data.get("jd_text") or "")
+    source_resume = None
     try:
-        profile = (
-            profile_for(data)
-            if (data.get("profile") or data.get("version_id") or data.get("resume_id"))
-            else normalize_profile({})
-        )
+        if data.get("resume_id") and not (data.get("profile") or data.get("version_id")):
+            source_resume = await asyncio.to_thread(repository.get_resume, data["resume_id"])
+            profile = source_resume["profile"]
+        else:
+            profile = profile_for(data) if data.get("profile") or data.get("version_id") else normalize_profile({})
     except HTTPException as exc:
         return fail(str(exc.detail), status=exc.status_code)
+    except KeyError as exc:
+        return fail(str(exc), status=404)
 
     if mode == "summary":
         return ok(await asyncio.to_thread(rewrite.rewrite_summary, profile, jd_text, use_llm=use_llm))
@@ -813,17 +914,14 @@ async def rewrite_endpoint(req: RewriteRequest) -> Any:
         lang=str(data.get("lang") or "zh"),
         use_llm=use_llm,
     )
+    if source_resume is not None:
+        result.update(source_resume_id=source_resume["id"], resume_revision=source_resume["revision"])
     return ok(result)
 
 
 @router.post("/resumes/{resume_id}/apply-rewrite")
 def apply_rewrite(resume_id: int, req: ApplyRewriteRequest) -> Any:
     data = req.model_dump()
-    try:
-        resume = repository.get_resume(resume_id)
-    except KeyError as exc:
-        return fail(str(exc), status=404)
-    profile = normalize_profile(data.get("profile") or resume["profile"])
     path = str(data.get("path") or "")
     new_text = str(data.get("text") or "").strip()
     if not path or not new_text:
@@ -838,12 +936,26 @@ def apply_rewrite(resume_id: int, req: ApplyRewriteRequest) -> Any:
     if e_idx < 0 or b_idx < 0:
         return fail("path 里的序号不能为负数")
     try:
-        bucket = profile[parts[0]]
-        bucket[e_idx]["bullets"][b_idx] = new_text
-    except (IndexError, KeyError, ValueError):
-        return fail("path 指向的要点不存在")
-    updated = repository.update_resume(resume_id, {"profile": profile})
-    repository.log_event(resume_id=resume_id, kind="rewrite", message=f"替换要点：{new_text[:40]}…")
+        with db.tx():
+            resume = repository.get_resume(resume_id)
+            revision = resume["revision"]
+            if req.expected_revision is not None and revision != req.expected_revision:
+                raise repository.ResumeRevisionConflict(revision, "简历已更新，请重新生成改写建议")
+            profile = normalize_profile(data.get("profile") or resume["profile"])
+            try:
+                bullets = profile[parts[0]][e_idx]["bullets"]
+                old_text = bullets[b_idx]
+            except (IndexError, KeyError, ValueError):
+                return fail("path 指向的要点不存在")
+            if req.expected_text is not None and req.expected_text != old_text:
+                raise repository.ResumeRevisionConflict(revision, "原始要点已变更，请重新生成改写建议")
+            bullets[b_idx] = new_text
+            updated = repository.update_resume(resume_id, {"profile": profile}, expected_revision=revision)
+            repository.log_event(resume_id=resume_id, kind="rewrite", message=f"替换要点：{new_text[:40]}…")
+    except KeyError as exc:
+        return fail(str(exc), status=404)
+    except repository.ResumeRevisionConflict as exc:
+        return fail(str(exc), status=409, code="revision_conflict", current_revision=exc.current_revision)
     return ok(updated)
 
 

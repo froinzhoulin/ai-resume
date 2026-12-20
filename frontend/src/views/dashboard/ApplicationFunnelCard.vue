@@ -30,7 +30,7 @@ function rateTone(v) {
     <template #header>
       <div class="card-head">
         <el-icon><TrendCharts /></el-icon>
-        <span>投递转化漏斗</span>
+        <span>投递阶段与历史转化</span>
         <div class="head-spacer" />
         <el-button link type="primary" size="small" @click="emit('view-board')">
           投递看板
@@ -72,14 +72,14 @@ function rateTone(v) {
           :class="rateTone((funnel.conversion && funnel.conversion.interview_rate) || 0)"
         >
           <el-statistic
-            title="进面率"
+            title="历史进面率"
             :value="Number((funnel.conversion && funnel.conversion.interview_rate) || 0)"
             suffix="%"
           />
         </el-card>
         <el-card shadow="never" class="conv-card">
           <el-statistic
-            title="Offer 率"
+            title="历史 Offer 率"
             :value="Number((funnel.conversion && funnel.conversion.offer_rate) || 0)"
             suffix="%"
           />

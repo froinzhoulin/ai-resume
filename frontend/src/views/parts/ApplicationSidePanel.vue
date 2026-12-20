@@ -26,6 +26,8 @@ const props = defineProps({
 
 const emit = defineEmits(['export-ics', 'edit-next', 'link-version'])
 const router = useRouter()
+const submission = computed(() => props.app.submission_snapshot)
+const submittedJd = computed(() => submission.value ? submission.value.jd_text : props.app.jd_snapshot)
 
 const BREAKDOWN_LABELS = {
   keyword_coverage: '关键词覆盖',
@@ -108,7 +110,7 @@ function isHttp(u) {
           <span v-if="app.jd_snapshot">已留存 {{ app.jd_snapshot.length }} 字原文</span>
           <span v-else>无快照</span>
         </el-descriptions-item>
-        <el-descriptions-item label="使用的简历版本" :span="2">
+        <el-descriptions-item label="当前关联简历" :span="2">
           <template v-if="app.resume">
             <router-link :to="'/resumes/' + app.resume.id">{{ app.resume.title }}</router-link>
             <template v-if="app.version">
@@ -125,6 +127,28 @@ function isHttp(u) {
           <span v-else>未关联简历</span>
         </el-descriptions-item>
       </el-descriptions>
+    </el-card>
+
+    <el-card v-if="submission || app.applied_at" shadow="never">
+      <template #header>
+        <span class="card-head-title"><el-icon><Files /></el-icon>投递材料快照</span>
+      </template>
+      <template v-if="submission">
+        <p v-if="submission.resume" class="mt-0">
+          {{ submission.resume.title }} · {{ submission.resume.name }}
+          <span class="muted">（{{ submission.resume.template }} / {{ submission.resume.lang }}）</span>
+        </p>
+        <p v-else class="muted mt-0">登记投递时没有关联简历。</p>
+        <p v-if="submission.match?.score != null">
+          当时匹配分 {{ submission.match.score }}
+          <span v-if="submission.match.source" class="muted">（{{ submission.match.source.model || submission.match.source.semantic_mode }}）</span>
+        </p>
+        <div v-if="submission.resume" class="row">
+          <el-link type="primary" :href="`/api/applications/${app.id}/submission/export?fmt=pdf`">重新导出 PDF</el-link>
+          <el-link type="primary" :href="`/api/applications/${app.id}/submission/export?fmt=docx`">重新导出 Word</el-link>
+        </div>
+      </template>
+      <p v-else class="muted mt-0">这条历史投递没有留存当时的简历材料。</p>
     </el-card>
 
     <el-card shadow="never">
@@ -301,13 +325,10 @@ function isHttp(u) {
           当时的 JD 原文（快照）
         </span>
       </template>
-      <template v-if="app.jd_snapshot">
-        <p class="hint mt-0">
-          投递时保存的快照。岗位库里的 JD 即使被删除或改写，这里仍可复盘当初投的是什么。
-        </p>
+      <template v-if="submittedJd">
         <el-collapse :model-value="['jd']">
-          <el-collapse-item name="jd" :title="`展开 / 收起 JD 全文（${app.jd_snapshot.length} 字）`">
-            <pre class="raw">{{ app.jd_snapshot }}</pre>
+          <el-collapse-item name="jd" :title="`展开 / 收起 JD 全文（${submittedJd.length} 字）`">
+            <pre class="raw">{{ submittedJd }}</pre>
           </el-collapse-item>
         </el-collapse>
       </template>

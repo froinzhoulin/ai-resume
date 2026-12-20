@@ -18,6 +18,7 @@ from collections.abc import Iterator
 from typing import Any
 
 from . import config, db
+from .services.resume_text import redact_model_text
 from .utils import now_iso
 
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -495,6 +496,19 @@ def embedding_cache_key(text: str, *, model: str, base_url: str, api_key: str = 
     return endpoint, model, account, text_hash
 
 
+def embedding_api_key(base_url: str, api_key: str, llm_config: dict[str, Any]) -> str:
+    """Share a saved chat key only with embeddings on the same service origin."""
+    if api_key.strip():
+        return api_key.strip()
+    try:
+        origin = _origin_key(base_url)
+        if origin is not None and _origin_key(str(llm_config.get("base_url") or "")) == origin:
+            return str(llm_config.get("api_key") or "").strip()
+    except ValueError:
+        pass
+    return ""
+
+
 def get_embedding(
     text: str,
     *,
@@ -506,14 +520,14 @@ def get_embedding(
     """调用 OpenAI 兼容接口生成文本向量。"""
     cfg = llm_settings()
     effective_base = (base_url or cfg.get("base_url") or "").strip()
-    effective_key = (api_key or cfg.get("api_key") or "").strip()
+    effective_key = embedding_api_key(effective_base, api_key, cfg)
     effective_model = (model or "text-embedding-3-small").strip()
 
     if not effective_base:
         raise LLMError("未配置 Embedding Base URL")
 
     url = _embeddings_endpoint(effective_base)
-    payload = json.dumps({"model": effective_model, "input": text}).encode("utf-8")
+    payload = json.dumps({"model": effective_model, "input": redact_model_text(text)}).encode("utf-8")
     headers = {
         "Content-Type": "application/json",
         "User-Agent": "ai-resume/1.0",
@@ -564,7 +578,7 @@ def cached_embedding(
     """内存缓存的向量生成；密钥只参与摘要，不作为缓存内容保存。"""
     cfg = llm_settings()
     effective_base = (base_url or cfg.get("base_url") or "").strip()
-    effective_key = (api_key or cfg.get("api_key") or "").strip()
+    effective_key = embedding_api_key(effective_base, api_key, cfg)
     effective_model = (model or "text-embedding-3-small").strip()
     cache_key = embedding_cache_key(
         text,

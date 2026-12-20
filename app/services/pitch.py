@@ -7,6 +7,7 @@ from .. import llm
 from ..analysis import _bullet_signals, extract_keywords, match_resume_to_jd
 from ..schemas import collect_bullets, normalize_profile
 from ..utils import dedupe, norm_space
+from .resume_text import profile_for_model, redact_model_text
 
 PITCH_STYLES = ("greeting", "referral", "cover_letter")
 
@@ -210,12 +211,13 @@ def generate_pitch(
         meta = STYLE_META[style]
         lang_req = meta["en_len"] if lang == "en" else meta["zh_len"]
         lang_name = "English" if lang == "en" else "中文"
+        outbound = profile_for_model(prof)
         resume_brief = {
-            "basics": {k: v for k, v in (prof.get("basics") or {}).items() if k != "photo" and v},
-            "summary": prof.get("summary") or "",
-            "experiences": (prof.get("experiences") or [])[:3],
-            "projects": (prof.get("projects") or [])[:3],
-            "skills": (prof.get("skills") or [])[:5],
+            "basics": outbound["basics"],
+            "summary": outbound["summary"],
+            "experiences": outbound["experiences"][:3],
+            "projects": outbound["projects"][:3],
+            "skills": outbound["skills"][:5],
         }
         prompt = (
             f"请生成「{meta['label']}」，输出语言：{lang_name}，篇幅要求：{lang_req}。\n"
@@ -227,7 +229,7 @@ def generate_pitch(
         )
         try:
             data = llm.chat_json(
-                [{"role": "system", "content": PITCH_SYSTEM}, {"role": "user", "content": prompt}],
+                [{"role": "system", "content": PITCH_SYSTEM}, {"role": "user", "content": redact_model_text(prompt, prof)}],
                 scene="pitch",
                 max_tokens=1200,
             )

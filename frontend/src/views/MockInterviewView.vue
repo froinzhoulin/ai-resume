@@ -93,19 +93,32 @@ function onJobPick() {
   jdText.value = hit.raw_text || jdText.value
 }
 
-function onAppPick() {
-  const hit = applications.value.find((a) => String(a.id) === String(applicationId.value))
-  if (!hit) return
-  company.value = hit.company || ''
-  jobTitle.value = hit.role || ''
-  if (hit.jd_snapshot) jdText.value = hit.jd_snapshot
-  if (hit.resume_id) {
-    resumeId.value = String(hit.resume_id)
-    loadVersions().then(() => {
-      if (hit.version_id) versionId.value = String(hit.version_id)
-    })
+async function onAppPick() {
+  const id = applicationId.value
+  if (!id) return
+  const res = await api('/api/applications/' + id)
+  if (!res.ok || applicationId.value !== id) return
+  const hit = res.data
+  const submitted = hit.submission_snapshot
+  const material = submitted?.resume
+  company.value = submitted?.company || hit.company || ''
+  jobTitle.value = submitted?.role || hit.role || ''
+  jdText.value = submitted?.jd_text ?? hit.jd_snapshot ?? ''
+  if (material) {
+    const resumeExists = material.resume_id && resumes.value.some((r) => r.id === material.resume_id)
+    resumeId.value = resumeExists ? String(material.resume_id) : ''
+    const jobExists = submitted.jd_id && jobs.value.some((j) => j.id === submitted.jd_id)
+    jobId.value = jobExists ? String(submitted.jd_id) : ''
+  } else {
+    resumeId.value = hit.resume_id ? String(hit.resume_id) : ''
+    jobId.value = hit.jd_id ? String(hit.jd_id) : ''
   }
-  if (hit.jd_id) jobId.value = String(hit.jd_id)
+  await loadVersions()
+  if (applicationId.value !== id) return
+  const requestedVersion = material ? material.version_id : hit.version_id
+  if (requestedVersion && versions.value.some((v) => v.id === requestedVersion)) {
+    versionId.value = String(requestedVersion)
+  }
 }
 
 async function scrollToBottom() {
@@ -115,7 +128,7 @@ async function scrollToBottom() {
 }
 
 async function startNew() {
-  if (!resumeId.value && !resumes.value.length) {
+  if (!applicationId.value && !resumeId.value && !resumes.value.length) {
     toast('请先创建或选择一份简历', 'err')
     return
   }
@@ -230,6 +243,10 @@ async function finishNow() {
 
 async function archiveSession() {
   if (!session.value || archiving.value) return
+  if (!applicationId.value && !session.value.application_id) {
+    toast('请选择一条已有的投递记录，报告已保存在面试历史', 'err')
+    return
+  }
   archiving.value = true
   const body = { append_note: true }
   if (applicationId.value) body.application_id = Number(applicationId.value)
@@ -424,14 +441,14 @@ onMounted(async () => {
                     提前结束并出报告
                   </el-button>
                   <el-button
-                    v-if="isCompleted"
+                    v-if="isCompleted && (applicationId || session.application_id)"
                     size="small"
                     type="success"
                     :icon="FolderChecked"
                     :loading="archiving"
                     @click="archiveSession"
                   >
-                    {{ session.archived_at ? '重新同步至投递记录' : '一键归档至投递看板' }}
+                    {{ session.archived_at ? '同步至关联投递' : '归档至选定投递' }}
                   </el-button>
                   <el-button
                     v-if="session.application_id"

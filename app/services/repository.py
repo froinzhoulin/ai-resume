@@ -65,6 +65,7 @@ def _resume_row(
         "profile": profile,
         "tags": jloads(row["tags"], []),
         "is_archived": bool(row["is_archived"]),
+        "revision": int(row["revision"]),
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
@@ -138,22 +139,33 @@ def create_resume(
     return item
 
 
-def update_resume(resume_id: int, patch: dict[str, Any]) -> dict[str, Any]:
-    current = get_resume(resume_id)
-    data: dict[str, Any] = {"updated_at": now_iso()}
-    if "title" in patch and patch["title"] is not None:
-        data["title"] = norm_space(str(patch["title"])) or current["title"]
-    if patch.get("lang"):
-        data["lang"] = str(patch["lang"])
-    if "tags" in patch and patch["tags"] is not None:
-        data["tags"] = jdumps(patch["tags"] if isinstance(patch["tags"], list) else [])
-    if "is_archived" in patch and patch["is_archived"] is not None:
-        data["is_archived"] = 1 if patch["is_archived"] else 0
-    if "profile" in patch and patch["profile"] is not None:
-        prof = normalize_profile(patch["profile"])
-        data["profile"] = jdumps(prof)
-        data["owner_name"] = prof["basics"].get("name") or current["owner_name"]
+class ResumeRevisionConflict(RuntimeError):
+    def __init__(self, current_revision: int, message: str = "简历已被其他操作更新，请核对最新内容后再保存"):
+        super().__init__(message)
+        self.current_revision = current_revision
+
+
+def update_resume(
+    resume_id: int, patch: dict[str, Any], *, expected_revision: int | None = None
+) -> dict[str, Any]:
     with db.tx():
+        current = get_resume(resume_id)
+        revision = current["revision"]
+        if expected_revision is not None and revision != expected_revision:
+            raise ResumeRevisionConflict(revision)
+        data: dict[str, Any] = {"updated_at": now_iso(), "revision": revision + 1}
+        if "title" in patch and patch["title"] is not None:
+            data["title"] = norm_space(str(patch["title"])) or current["title"]
+        if patch.get("lang"):
+            data["lang"] = str(patch["lang"])
+        if "tags" in patch and patch["tags"] is not None:
+            data["tags"] = jdumps(patch["tags"] if isinstance(patch["tags"], list) else [])
+        if "is_archived" in patch and patch["is_archived"] is not None:
+            data["is_archived"] = 1 if patch["is_archived"] else 0
+        if "profile" in patch and patch["profile"] is not None:
+            prof = normalize_profile(patch["profile"])
+            data["profile"] = jdumps(prof)
+            data["owner_name"] = prof["basics"].get("name") or current["owner_name"]
         db.update("resumes", resume_id, data)
         item = get_resume(resume_id)
         reindex_resume(resume_id)
@@ -338,6 +350,59 @@ def get_default_profile(resume_id: int | None = None) -> dict[str, Any]:
     return normalize_profile(jloads(row["profile"], {})) if row else normalize_profile({})
 
 
+def resolve_resume_material(
+    resume_id: int | None = None, version_id: int | None = None
+) -> dict[str, Any] | None:
+    """Resolve the content, render options and identifiers from one source."""
+    version = get_version(int(version_id)) if version_id else None
+    if version:
+        if resume_id and int(resume_id) != version["resume_id"]:
+            raise ValueError("所选版本不属于这份简历")
+        resume_id = version["resume_id"]
+    if not resume_id:
+        return None
+    resume = get_resume(int(resume_id))
+    source = version or resume
+    render = config.load_config()["render"]
+    return {
+        "resume_id": resume["id"],
+        "version_id": version["id"] if version else None,
+        "title": resume["title"],
+        "name": version["name"] if version else "主简历",
+        "profile": source["profile"],
+        "template": version["template"] if version else render["default_template"],
+        "lang": source["lang"],
+        "custom_style": version.get("custom_style") if version else None,
+        "page_size": render["page_size"],
+        "revision": source.get("revision", source["updated_at"]),
+        "profile_hash": sha1(jdumps(source["profile"])),
+    }
+
+
+def match_application_material(
+    material: dict[str, Any], jd: str, result: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    if result is None:
+        from ..analysis import match_resume_to_jd
+        from .semantic import SemanticSession
+
+        result = match_resume_to_jd(material["profile"], jd, semantic_session=SemanticSession())
+    semantic = result.get("semantic_details") or {}
+    return {
+        **result,
+        "source": {
+            "resume_id": material["resume_id"],
+            "version_id": material["version_id"],
+            "revision": material["revision"],
+            "profile_hash": material["profile_hash"],
+            "jd_hash": sha1(jd),
+            "algorithm": "resume_match_v1",
+            "semantic_mode": semantic.get("semantic_mode", "tfidf"),
+            "model": semantic.get("embedding_model") or None,
+        },
+    }
+
+
 # ------------------------------------------------------------------ 投递看板（3.3 / 3.2）
 
 
@@ -367,6 +432,7 @@ def _application_row(
     *,
     versions: dict[int, dict[str, Any]] | None = None,
     resumes: dict[int, dict[str, Any]] | None = None,
+    include_submission: bool = True,
 ) -> dict[str, Any]:
     if versions is None or resumes is None:
         versions, resumes = _application_refs([row])
@@ -387,6 +453,8 @@ def _application_row(
         "match_score": row["match_score"],
         "match_detail": jloads(row["match_detail"], {}),
         "jd_snapshot": row["jd_snapshot"] if "jd_snapshot" in row.keys() else "",  # noqa: SIM118
+        "submission_snapshot": jloads(row["submission_snapshot"], None) if include_submission else None,
+        "auto_match": bool(row["auto_match"]),
         "contact": row["contact"],
         "note": row["note"],
         "applied_at": row["applied_at"],
@@ -400,50 +468,65 @@ def _application_row(
     }
 
 
-def list_applications(
-    *, status: str = "", query: str = "", limit: int = 200, offset: int = 0
-) -> list[dict[str, Any]]:
-    sql = "SELECT * FROM applications WHERE 1=1"
+def _application_filter(status: str, query: str, resume_id: int | None) -> tuple[str, list[Any]]:
+    sql = " WHERE 1=1"
     params: list[Any] = []
     if status:
         sql += " AND status = ?"
         params.append(status)
+    if resume_id is not None:
+        sql += " AND resume_id = ?"
+        params.append(resume_id)
     if query.strip():
         sql += " AND (company LIKE ? ESCAPE '\\' OR role LIKE ? ESCAPE '\\' OR note LIKE ? ESCAPE '\\')"
         like = f"%{db.esc_like(query.strip())}%"
         params += [like, like, like]
-    sql += " ORDER BY sort_order ASC, id DESC LIMIT ? OFFSET ?"
-    params += [limit, offset]
-    rows = db.query(sql, params)
+    return sql, params
+
+
+def list_applications(
+    *, status: str = "", query: str = "", resume_id: int | None = None, limit: int = 200, offset: int = 0,
+    include_submission: bool = True,
+) -> list[dict[str, Any]]:
+    where, params = _application_filter(status, query, resume_id)
+    rows = db.query(
+        "SELECT * FROM applications" + where + " ORDER BY sort_order ASC, id DESC LIMIT ? OFFSET ?",
+        [*params, limit, offset],
+    )
     versions, resumes = _application_refs(rows)
-    return [_application_row(r, versions=versions, resumes=resumes) for r in rows]
+    return [_application_row(r, versions=versions, resumes=resumes, include_submission=include_submission) for r in rows]
 
 
-def board() -> dict[str, Any]:
+def board(*, query: str = "", resume_id: int | None = None, limit: int = 40) -> dict[str, Any]:
     """3.3 看板视图：按状态分组。"""
     from ..lexicon import STATUS_LABELS, STATUS_ORDER
 
-    items = list_applications(limit=500)
-    columns = {s: [] for s in STATUS_ORDER}
-    for item in items:
-        columns.setdefault(item["status"], []).append(item)
+    where, params = _application_filter("", query, resume_id)
+    with db.read_snapshot():
+        counts = {
+            row["status"]: row["count"]
+            for row in db.query("SELECT status, COUNT(*) AS count FROM applications" + where + " GROUP BY status", params)
+        }
+        columns = []
+        for status in STATUS_ORDER:
+            items = list_applications(status=status, query=query, resume_id=resume_id, limit=limit, include_submission=False)
+            columns.append({
+                "status": status,
+                "label": STATUS_LABELS[status],
+                "count": counts.get(status, 0),
+                "records": items,
+                "items": items,
+            })
+    total = sum(counts.values())
+    interview = counts.get("interview", 0)
+    offers = counts.get("offer", 0)
     return {
-        "columns": [
-            {
-                "status": s,
-                "label": STATUS_LABELS[s],
-                "count": len(columns.get(s, [])),
-                "records": columns.get(s, []),
-                "items": columns.get(s, []),
-            }
-            for s in STATUS_ORDER
-        ],
-        "total": len(items),
+        "columns": columns,
+        "total": total,
         "stats": {
-            "interview_rate": round(
-                len(columns.get("interview", []) + columns.get("offer", [])) / max(1, len(items)) * 100, 1
-            ),
-            "offer_count": len(columns.get("offer", [])),
+            "interview_rate": round((interview + offers) / max(1, total) * 100, 1),
+            "interview_count": interview,
+            "offer_count": offers,
         },
     }
 
@@ -461,16 +544,52 @@ def get_job_snapshot(job_id: int) -> str:
     return (row["raw_text"] or "") if row else ""
 
 
-def create_application(data: dict[str, Any]) -> dict[str, Any]:
+def _set_application_match(
+    draft: dict[str, Any], material: dict[str, Any] | None, *, refresh: bool
+) -> None:
+    jd = draft["jd_snapshot"]
+    detail = draft.get("match_detail") or {}
+    provenance = detail.get("source") or {}
+    matches = bool(material and provenance) and (
+        provenance.get("resume_id") == material["resume_id"]
+        and provenance.get("version_id") == material["version_id"]
+        and provenance.get("profile_hash") == material["profile_hash"]
+        and provenance.get("revision") == material["revision"]
+        and provenance.get("jd_hash") == sha1(jd)
+    )
+    if draft["auto_match"] and refresh and material and jd and not matches:
+        detail = match_application_material(material, jd)
+        draft.update(match_score=detail["score"], match_detail=detail)
+    elif provenance and not matches:
+        draft.update(match_score=None, match_detail={})
+
+
+def _submission_snapshot(draft: dict[str, Any], material: dict[str, Any] | None, now: str) -> str:
+    match_detail = draft.get("match_detail") or {}
+    return jdumps({
+        "captured_at": now,
+        "applied_at": draft["applied_at"],
+        "company": draft["company"],
+        "role": draft["role"],
+        "url": draft["url"],
+        "jd_id": draft["jd_id"],
+        "jd_text": draft["jd_snapshot"],
+        "resume": material,
+        "match": {
+            "score": draft["match_score"],
+            "breakdown": match_detail.get("breakdown"),
+            "source": match_detail.get("source"),
+        },
+    })
+
+
+def create_application(data: dict[str, Any], *, record_submission: bool = True) -> dict[str, Any]:
     from ..lexicon import STATUS_ORDER
 
     status = str(data.get("status") or "todo")
     if status not in STATUS_ORDER:
         status = "todo"
     ts = now_iso()
-    jd_snapshot = norm_space(str(data.get("jd_snapshot") or ""))
-    if not jd_snapshot and data.get("jd_id"):
-        jd_snapshot = get_job_snapshot(int(data["jd_id"]))
     payload = {
         "company": norm_space(str(data.get("company") or "")),
         "role": norm_space(str(data.get("role") or "")),
@@ -483,8 +602,9 @@ def create_application(data: dict[str, Any]) -> dict[str, Any]:
         "version_id": data.get("version_id"),
         "jd_id": data.get("jd_id"),
         "match_score": data.get("match_score"),
-        "match_detail": jdumps(data.get("match_detail") or {}),
-        "jd_snapshot": jd_snapshot,
+        "match_detail": data.get("match_detail") or {},
+        "jd_snapshot": str(data.get("jd_snapshot") or "").strip(),
+        "auto_match": int(bool(data.get("auto_match"))),
         "contact": norm_space(str(data.get("contact") or "")),
         "note": norm_space(str(data.get("note") or "")),
         "applied_at": data.get("applied_at") or (ts[:10] if status != "todo" else None),
@@ -497,6 +617,16 @@ def create_application(data: dict[str, Any]) -> dict[str, Any]:
     if not payload["company"] and not payload["role"]:
         raise ValueError("公司与岗位至少填写一个")
     with db.tx():
+        material = resolve_resume_material(payload["resume_id"], payload["version_id"])
+        if material:
+            payload["resume_id"] = material["resume_id"]
+        if not payload["jd_snapshot"] and payload["jd_id"]:
+            payload["jd_snapshot"] = get_job_snapshot(int(payload["jd_id"]))
+        if record_submission:
+            _set_application_match(payload, material, refresh=True)
+            if payload["applied_at"]:
+                payload["submission_snapshot"] = _submission_snapshot(payload, material, ts)
+        payload["match_detail"] = jdumps(payload["match_detail"])
         app_id = db.insert("applications", payload)
         item = get_application(app_id)
         log_event(
@@ -512,10 +642,51 @@ def create_application(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def update_application(app_id: int, patch: dict[str, Any]) -> dict[str, Any]:
+    with db.tx():
+        return _update_application(app_id, patch)
+
+
+def move_application(app_id: int, status: str, before_id: int | None = None) -> dict[str, Any]:
+    from ..lexicon import STATUS_ORDER
+
+    if status not in STATUS_ORDER:
+        raise ValueError("投递状态不合法")
+    with db.tx():
+        current = get_application(app_id)
+        if before_id == app_id and current["status"] == status:
+            return current
+        peers = db.query(
+            "SELECT id, sort_order FROM applications WHERE status = ? AND id != ? ORDER BY sort_order, id DESC",
+            (status, app_id),
+        )
+        ids = [row["id"] for row in peers]
+        if before_id is not None and before_id not in ids:
+            raise ValueError("目标卡片已不在该列，请刷新看板")
+        index = ids.index(before_id) if before_id is not None else len(ids)
+        left = peers[index - 1]["sort_order"] if index else None
+        right = peers[index]["sort_order"] if index < len(peers) else None
+        if left is None:
+            order = (right or 0) - 10
+        elif right is None:
+            order = left + 10
+        else:
+            order = left / 2 + right / 2
+            if not left < order < right:
+                ids.insert(index, app_id)
+                db.executemany(
+                    "UPDATE applications SET sort_order = ? WHERE id = ?",
+                    ((position * 10, row_id) for position, row_id in enumerate(ids) if row_id != app_id),
+                )
+                order = index * 10
+        return _update_application(app_id, {"status": status, "sort_order": order})
+
+
+def _update_application(app_id: int, patch: dict[str, Any]) -> dict[str, Any]:
     from ..lexicon import STATUS_LABELS, STATUS_ORDER
 
     current = get_application(app_id)
-    data: dict[str, Any] = {"updated_at": now_iso()}
+    now = now_iso()
+    data: dict[str, Any] = {"updated_at": now}
     for field in ("company", "role", "channel", "city", "salary", "url", "contact", "note", "next_action"):
         if field in patch and patch[field] is not None:
             data[field] = norm_space(str(patch[field]))
@@ -523,30 +694,48 @@ def update_application(app_id: int, patch: dict[str, Any]) -> dict[str, Any]:
         if field in patch:
             data[field] = patch[field]
     if "jd_snapshot" in patch and patch["jd_snapshot"] is not None:
-        data["jd_snapshot"] = norm_space(str(patch["jd_snapshot"]))
+        data["jd_snapshot"] = str(patch["jd_snapshot"]).strip()
+    elif "jd_id" in data and data["jd_id"] != current["jd_id"]:
+        data["jd_snapshot"] = get_job_snapshot(data["jd_id"]) if data["jd_id"] else ""
     if "match_detail" in patch and patch["match_detail"] is not None:
-        data["match_detail"] = jdumps(patch["match_detail"])
+        data["match_detail"] = patch["match_detail"]
+    elif "match_score" in data:
+        data["match_detail"] = {}
+    if "auto_match" in patch and patch["auto_match"] is not None:
+        data["auto_match"] = int(bool(patch["auto_match"]))
     if "sort_order" in patch and patch["sort_order"] is not None:
         data["sort_order"] = float(patch["sort_order"])
-    status_changed = patch.get("status") and patch["status"] != current["status"]
-    if patch.get("status"):
-        data["status"] = patch["status"] if patch["status"] in STATUS_ORDER else current["status"]
-        if data["status"] != "todo" and not current["applied_at"]:
-            data["applied_at"] = now_iso()[:10]
-    with db.tx():
-        db.update("applications", app_id, data)
-        item = get_application(app_id)
-        if status_changed:
-            log_event(
-                application_id=app_id,
-                resume_id=item["resume_id"],
-                version_id=item["version_id"],
-                kind="status",
-                from_status=current["status"],
-                to_status=item["status"],
-                message=f"状态：{STATUS_LABELS.get(current['status'], current['status'])} → {STATUS_LABELS.get(item['status'], item['status'])}",
-            )
-        reindex_application(app_id)
+    if patch.get("status") in STATUS_ORDER:
+        data["status"] = patch["status"]
+    status_changed = data.get("status", current["status"]) != current["status"]
+    if status_changed and data["status"] != "todo" and not (data.get("applied_at") or current["applied_at"]):
+        data["applied_at"] = now[:10]
+    entering_submission = not (current["submission_snapshot"] or current["applied_at"]) and bool(data.get("applied_at"))
+    relevant = ("resume_id", "version_id", "jd_id", "jd_snapshot", "auto_match", "match_detail")
+    if entering_submission or any(key in data and data[key] != current[key] for key in relevant):
+        draft = {**current, **data}
+        material = resolve_resume_material(draft["resume_id"], draft["version_id"])
+        if material and not draft["resume_id"]:
+            draft["resume_id"] = data["resume_id"] = material["resume_id"]
+        _set_application_match(draft, material, refresh=True)
+        data.update(match_score=draft["match_score"], match_detail=draft["match_detail"])
+        if entering_submission:
+            data["submission_snapshot"] = _submission_snapshot(draft, material, now)
+    if "match_detail" in data:
+        data["match_detail"] = jdumps(data["match_detail"])
+    db.update("applications", app_id, data)
+    item = get_application(app_id)
+    if status_changed:
+        log_event(
+            application_id=app_id,
+            resume_id=item["resume_id"],
+            version_id=item["version_id"],
+            kind="status",
+            from_status=current["status"],
+            to_status=item["status"],
+            message=f"状态：{STATUS_LABELS.get(current['status'], current['status'])} → {STATUS_LABELS.get(item['status'], item['status'])}",
+        )
+    reindex_application(app_id)
     return item
 
 

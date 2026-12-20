@@ -61,7 +61,8 @@ async function importSync(formData, createLabel) {
     return
   }
   result.value = res.data
-  if (res.data.resume) toast(`已保存为简历 #${res.data.resume.id}（${createLabel}）`, 'ok')
+  if (res.data.reused) toast(`已使用上次导入的简历 #${res.data.resume.id}`, 'ok')
+  else if (res.data.resume) toast(`已保存为简历 #${res.data.resume.id}（${createLabel}）`, 'ok')
   else toast('解析完成，请核对预览后确认创建', 'ok')
 }
 
@@ -122,7 +123,8 @@ async function uploadSave() {
     return
   }
   result.value = task.result || {}
-  if (!result.value.resume) toast('解析完成，但未创建简历（解析结果为空）', 'err')
+  if (result.value.reused) toast(`已使用上次导入的简历 #${result.value.resume.id}`, 'ok')
+  else if (!result.value.resume) toast('解析完成，但未创建简历（解析结果为空）', 'err')
 }
 
 async function createFromPreview() {
@@ -130,22 +132,35 @@ async function createFromPreview() {
   if (!data || !data.profile || creating.value) return
   creating.value = true
   const name = String((data.profile.basics && data.profile.basics.name) || '').trim()
-  const res = await api('/api/resumes', {
-    method: 'POST',
-    body: {
-      title: title.value.trim() || (name ? `${name}的简历` : '导入的简历'),
-      profile: data.profile,
-      lang: 'zh',
-      tags: ['导入'],
-    },
-  })
+  const res = data.import_receipt
+    ? await api('/api/resumes/import/confirm', {
+        method: 'POST',
+        body: {
+          receipt: data.import_receipt,
+          title: title.value.trim(),
+          profile: data.profile,
+          source: data.source || 'text',
+          confidence: data.confidence || 0,
+        },
+      })
+    : await api('/api/resumes', {
+        method: 'POST',
+        body: {
+          title: title.value.trim() || (name ? `${name}的简历` : '导入的简历'),
+          profile: data.profile,
+          lang: 'zh',
+          tags: ['导入'],
+        },
+      })
   creating.value = false
   if (!res.ok) {
     toast(res.error || '创建简历失败', 'err')
     return
   }
-  result.value = { ...data, resume: res.data }
-  toast(`已创建简历 #${res.data.id}`, 'ok')
+  const resume = data.import_receipt ? res.data.resume : res.data
+  const reused = Boolean(data.import_receipt && res.data.reused)
+  result.value = { ...data, resume, reused }
+  toast(reused ? `已使用上次导入的简历 #${resume.id}` : `已创建简历 #${resume.id}`, 'ok')
 }
 
 const previewConfidence = computed(() =>

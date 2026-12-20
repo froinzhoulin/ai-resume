@@ -302,9 +302,14 @@ def test_rank_jobs_rescores_to_tfidf_on_mid_batch_embedding_failure(monkeypatch)
 
 def test_clip_job_populates_skills_and_bookmarklet_source():
     with TestClient(create_app()) as client:
+        issued = client.post(
+            "/api/extension/credentials", json={"client": "bookmarklet", "scopes": ["clip"]},
+        )
+        assert issued.status_code == 200
+        token = issued.json()["data"]["token"]
         resp = client.post(
             "/api/jobs/clip",
-            headers={"Origin": "https://www.zhipin.com"},
+            headers={"Origin": "https://www.zhipin.com", "X-Integration-Token": token},
             json={
                 "company": "书签技能测试公司",
                 "title": "后端开发",
@@ -315,10 +320,14 @@ def test_clip_job_populates_skills_and_bookmarklet_source():
         )
         assert resp.status_code == 200
         assert resp.headers.get("access-control-allow-private-network") == "true"
-        job = resp.json()["data"]
+        clip = resp.json()["data"]
+        assert "matched_skills" not in clip and "missing_skills" not in clip
+        job = client.get(f"/api/jobs/{clip['id']}").json()["data"]
         assert job["source"] == "bookmarklet"
         assert job["city"] == "上海"
-        assert len(job["matched_skills"]) > 0 or len(job["missing_skills"]) > 0
+        terms = {item["term"].lower() for item in job["keywords"]}
+        # Redis 与 Kafka 在关键词分析中会归一化为「缓存」「消息队列」。
+        assert {"java", "缓存", "消息队列"} <= terms
 
 
 def test_snippet_multi_token_no_corrupted_tags_or_entities():

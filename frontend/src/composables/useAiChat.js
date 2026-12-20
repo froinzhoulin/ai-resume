@@ -1,9 +1,9 @@
 /* 统一 AI 流式对话 composable：供 AgentAnalyzeView 与 AiAnalyzeView 复用，
  * 负责维护单时序 timeline（user / tool / assistant）、AbortController 停止生成、
- * 工具调用后快照保留与错误回滚。 */
+ * 待确认修改与撤销。 */
 import { onUnmounted, reactive, ref } from 'vue'
 
-import { streamApi } from '../api'
+import { api, streamApi } from '../api'
 import { toast } from '../stores/tasks'
 
 let keySeq = 1
@@ -17,9 +17,12 @@ export function useAiChat(options = {}) {
   const sending = ref(false)
   const chatError = ref('')
   const lastSnapshot = ref(null)
+  const proposals = ref([])
+  const proposalBusy = ref(null)
   let abortCtrl = null
+  let sessionGeneration = 0
 
-  function hydrateFromMessages(rawMessages) {
+  function hydrateFromMessages(rawMessages, session = {}) {
     const out = []
     for (const m of rawMessages || []) {
       if (m.role === 'tool') {
@@ -47,13 +50,19 @@ export function useAiChat(options = {}) {
       }
     }
     timeline.value = out
+    proposals.value = session.proposals || []
+    lastSnapshot.value = session.snapshot_version_id || null
   }
 
   function resetLocal() {
+    sessionGeneration += 1
     stop()
+    sending.value = false
     timeline.value = []
     chatError.value = ''
     lastSnapshot.value = null
+    proposals.value = []
+    proposalBusy.value = null
   }
 
   function stop() {
@@ -61,6 +70,24 @@ export function useAiChat(options = {}) {
       abortCtrl.abort()
       abortCtrl = null
     }
+  }
+
+  async function resolveProposal(sessionId, proposalId, apply) {
+    if (!sessionId || sending.value || proposalBusy.value) return false
+    const generation = sessionGeneration
+    proposalBusy.value = proposalId
+    const url = `/api/ai/sessions/${encodeURIComponent(sessionId)}/proposals/${encodeURIComponent(proposalId)}`
+    const result = await api(apply ? url + '/apply' : url, { method: apply ? 'POST' : 'DELETE' })
+    if (generation !== sessionGeneration) return false
+    proposalBusy.value = null
+    if (!result.ok) {
+      toast(result.error || '处理修改建议失败', 'err')
+      return false
+    }
+    proposals.value = proposals.value.filter((proposal) => proposal.id !== proposalId)
+    if (apply && result.data.snapshot_version_id) lastSnapshot.value = result.data.snapshot_version_id
+    toast(apply ? '已应用修改建议' : '已放弃修改建议', 'ok')
+    return true
   }
 
   async function sendMessage(sessionId, text, { onToolDone, onStreamFinished, onRestoreInput } = {}) {
@@ -79,20 +106,25 @@ export function useAiChat(options = {}) {
 
     let assistantItem = null
     let hadToolsThisTurn = false
+    const toolKeys = new Set()
 
+    const generation = sessionGeneration
     abortCtrl = new AbortController()
     const res = await streamApi(
       `/api/ai/sessions/${sessionId}/messages/stream`,
       {
-        body: { content, use_llm: true },
+        body: { content, use_llm: true, stage_writes: true },
         signal: abortCtrl.signal,
       },
       (eventName, data) => {
+        if (generation !== sessionGeneration) return
         if (eventName === 'tool' && data && data.tool) {
           hadToolsThisTurn = true
           const t = data.tool
+          const key = nextKey('tool')
+          toolKeys.add(key)
           timeline.value.push({
-            _key: nextKey('tool'),
+            _key: key,
             role: 'tool',
             ...t,
             ok: t.ok !== undefined ? !!t.ok : !!(t.result && t.result.ok),
@@ -127,34 +159,35 @@ export function useAiChat(options = {}) {
           if (data.snapshot_version_id) {
             lastSnapshot.value = data.snapshot_version_id
           }
+          if (data.proposal) {
+            proposals.value = [...proposals.value.filter((p) => p.id !== data.proposal.id), data.proposal]
+          }
         }
       },
     )
 
+    if (generation !== sessionGeneration) return false
     abortCtrl = null
     sending.value = false
     if (assistantItem) assistantItem.streaming = false
 
     if (!res.ok) {
+      timeline.value = timeline.value.filter((item) => !toolKeys.has(item._key))
       if (res.aborted) {
         toast('已停止生成', 'info')
-        if (assistantItem && !assistantItem.content) {
-          timeline.value = timeline.value.filter((x) => x !== assistantItem)
+        if (!assistantItem?.content) {
+          timeline.value = timeline.value.filter((x) => x !== userItem && x !== assistantItem)
+          if (onRestoreInput) onRestoreInput(content)
         }
         return false
       }
       chatError.value = res.error || '发送失败'
       // 后端在无工具调用失败时会回滚 user 消息：前端同步清理避免重试重复气泡
-      if (!hadToolsThisTurn) {
-        timeline.value = timeline.value.filter((x) => x !== userItem && x !== assistantItem)
-        if (onRestoreInput) onRestoreInput(content)
-      }
+      timeline.value = timeline.value.filter((x) => x !== userItem && x !== assistantItem)
+      if (onRestoreInput) onRestoreInput(content)
       return false
     }
 
-    if (hadToolsThisTurn) {
-      toast('智能体已修改简历并保存修改前快照', 'ok')
-    }
     if (onStreamFinished) onStreamFinished(res.data, hadToolsThisTurn)
     if (options.onFinished) options.onFinished(res.data, hadToolsThisTurn)
     return true
@@ -167,9 +200,12 @@ export function useAiChat(options = {}) {
     sending,
     chatError,
     lastSnapshot,
+    proposals,
+    proposalBusy,
     hydrateFromMessages,
     resetLocal,
     stop,
     sendMessage,
+    resolveProposal,
   }
 }

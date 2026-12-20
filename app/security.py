@@ -21,7 +21,7 @@ from __future__ import annotations
 import hmac
 import os
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import HTTPConnection, Request
@@ -36,10 +36,11 @@ PUBLIC_PREFIXES = (
     "/favicon.ico",
 )
 PUBLIC_PATHS = {"/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/logout", "/app"}
-CORS_PREFLIGHT_PATHS = {
+INTEGRATION_PATHS = {
     "/api/jobs/clip",
     "/api/extension/match-preview",
     "/api/extension/autofill-profile",
+    "/api/extension/resumes",
 }
 
 COOKIE_NAME = "ai_resume_token"
@@ -68,8 +69,20 @@ def _is_public(path: str) -> bool:
     return any(path.startswith(p) for p in PUBLIC_PREFIXES)
 
 
-def _provided_token(request: HTTPConnection) -> str:
-    return request.headers.get(HEADER_NAME, "") or request.cookies.get(COOKIE_NAME, "")
+def token_matches(provided: str, expected: str) -> bool:
+    return bool(provided) and hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+
+
+def cookie_token_value(token: str) -> str:
+    return quote(token, safe="")
+
+
+def _matches_access_token(request: HTTPConnection, expected: str) -> bool:
+    header = request.headers.get(HEADER_NAME, "")
+    if header:
+        return token_matches(header, expected)
+    cookie = request.cookies.get(COOKIE_NAME, "")
+    return token_matches(cookie, cookie_token_value(expected)) or token_matches(cookie, expected)
 
 
 def is_authorized(connection: HTTPConnection) -> bool:
@@ -77,8 +90,7 @@ def is_authorized(connection: HTTPConnection) -> bool:
     expected = current_token()
     if not expected:
         return True
-    provided = _provided_token(connection)
-    return bool(provided) and hmac.compare_digest(provided, expected)
+    return _matches_access_token(connection, expected)
 
 
 def is_same_origin(connection: HTTPConnection) -> bool:
@@ -109,6 +121,9 @@ class AccessTokenMiddleware(BaseHTTPMiddleware):
     """口令中间件：未启用口令时直接放行（本机默认情形）。"""
 
     async def dispatch(self, request: Request, call_next: Any) -> Response:
+        # Dedicated integration routes authenticate their own scoped tokens.
+        if request.url.path in INTEGRATION_PATHS:
+            return await call_next(request)
         try:
             expected = current_token()
         except AccessConfigError:
@@ -117,28 +132,13 @@ class AccessTokenMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
         if _is_public(request.url.path):
             return await call_next(request)
-        # 浏览器跨域预检不会携带自定义认证头，只放行 OPTIONS；真实 POST 仍必须校验口令
-        if request.method == "OPTIONS" and request.url.path in CORS_PREFLIGHT_PATHS:
-            return await call_next(request)
-        provided = _provided_token(request)
-        if provided and hmac.compare_digest(provided, expected):
+        if _matches_access_token(request, expected):
             return await call_next(request)
         # 页面请求给可读提示，API 请求给 JSON，前端好判断
         if request.url.path.startswith("/api/"):
-            headers = (
-                {
-                    "Access-Control-Allow-Origin": "*",
-                    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-                    "Access-Control-Allow-Headers": "Content-Type, X-Access-Token",
-                    "Access-Control-Allow-Private-Network": "true",
-                }
-                if request.url.path in CORS_PREFLIGHT_PATHS
-                else None
-            )
             return JSONResponse(
                 {"ok": False, "error": "需要访问口令，请先登录", "need_auth": True},
                 status_code=401,
-                headers=headers,
             )
         return Response(
             "<meta charset='utf-8'><h2>需要访问口令</h2>"

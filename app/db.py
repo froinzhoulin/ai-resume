@@ -6,11 +6,33 @@ import sqlite3
 import threading
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 from . import config
 
 _local = threading.local()
+
+TIMELINE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS timeline_events (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    application_id INTEGER REFERENCES applications(id) ON DELETE CASCADE,
+    resume_id      INTEGER REFERENCES resumes(id) ON DELETE SET NULL,
+    version_id     INTEGER REFERENCES versions(id) ON DELETE SET NULL,
+    kind           TEXT    NOT NULL DEFAULT 'note',
+    from_status    TEXT,
+    to_status      TEXT,
+    message        TEXT    NOT NULL DEFAULT '',
+    payload        TEXT    NOT NULL DEFAULT '{}',
+    created_at     TEXT    NOT NULL
+)
+"""
+TIMELINE_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_timeline_app ON timeline_events(application_id, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_timeline_resume ON timeline_events(resume_id, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_timeline_created ON timeline_events(created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_timeline_kind ON timeline_events(kind)",
+)
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -25,10 +47,16 @@ CREATE TABLE IF NOT EXISTS resumes (
     profile     TEXT    NOT NULL DEFAULT '{}',
     tags        TEXT    NOT NULL DEFAULT '[]',
     is_archived INTEGER NOT NULL DEFAULT 0,
+    revision    INTEGER NOT NULL DEFAULT 1,
     created_at  TEXT    NOT NULL,
     updated_at  TEXT    NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_resumes_list ON resumes(is_archived, updated_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS resume_import_receipts (
+    fingerprint TEXT PRIMARY KEY,
+    resume_id INTEGER NOT NULL REFERENCES resumes(id) ON DELETE CASCADE
+);
 
 -- 3.1 多版本存储与命名；3.2 版本与投递记录关联
 CREATE TABLE IF NOT EXISTS versions (
@@ -82,6 +110,8 @@ CREATE TABLE IF NOT EXISTS applications (
     match_score   REAL,
     match_detail  TEXT    NOT NULL DEFAULT '{}',
     jd_snapshot   TEXT    NOT NULL DEFAULT '',
+    submission_snapshot TEXT NOT NULL DEFAULT '',
+    auto_match    INTEGER NOT NULL DEFAULT 0,
     contact       TEXT    NOT NULL DEFAULT '',
     note          TEXT    NOT NULL DEFAULT '',
     applied_at    TEXT,
@@ -97,22 +127,7 @@ CREATE INDEX IF NOT EXISTS idx_apps_followup ON applications(next_action_at);
 CREATE INDEX IF NOT EXISTS idx_apps_version ON applications(version_id);
 
 -- 3.4 时间线 / 操作日志
-CREATE TABLE IF NOT EXISTS timeline_events (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    application_id INTEGER REFERENCES applications(id) ON DELETE CASCADE,
-    resume_id      INTEGER REFERENCES resumes(id) ON DELETE CASCADE,
-    version_id     INTEGER REFERENCES versions(id) ON DELETE CASCADE,
-    kind           TEXT    NOT NULL DEFAULT 'note',
-    from_status    TEXT,
-    to_status      TEXT,
-    message        TEXT    NOT NULL DEFAULT '',
-    payload        TEXT    NOT NULL DEFAULT '{}',
-    created_at     TEXT    NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_timeline_app ON timeline_events(application_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_timeline_resume ON timeline_events(resume_id, id DESC);
-CREATE INDEX IF NOT EXISTS idx_timeline_created ON timeline_events(created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_timeline_kind ON timeline_events(kind);
+""" + TIMELINE_SCHEMA + ";\n" + ";\n".join(TIMELINE_INDEXES) + ";\n" + """
 
 -- 5.2 任务队列（持久化进度；实时推送走 WebSocket）
 CREATE TABLE IF NOT EXISTS tasks (
@@ -174,6 +189,23 @@ CREATE TABLE IF NOT EXISTS ai_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_ai_messages_session ON ai_messages(session_id, id);
 
+CREATE TABLE IF NOT EXISTS ai_resume_changes (
+    id                  TEXT PRIMARY KEY,
+    session_id          TEXT REFERENCES ai_sessions(id) ON DELETE SET NULL,
+    resume_id           INTEGER NOT NULL REFERENCES resumes(id) ON DELETE CASCADE,
+    base_revision       INTEGER NOT NULL,
+    proposed_profile    TEXT NOT NULL DEFAULT '',
+    previous_profile    TEXT NOT NULL DEFAULT '',
+    version_requests    TEXT NOT NULL DEFAULT '[]',
+    diff                TEXT NOT NULL DEFAULT '[]',
+    state               TEXT NOT NULL DEFAULT 'pending',
+    snapshot_version_id INTEGER REFERENCES versions(id) ON DELETE SET NULL,
+    applied_revision    INTEGER,
+    created_at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_resume_changes_session ON ai_resume_changes(session_id, state, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ai_resume_changes_snapshot ON ai_resume_changes(snapshot_version_id);
+
 -- AI 模拟面试官：独立存储面试场次、逐轮问答与 STAR 诊断报告
 CREATE TABLE IF NOT EXISTS interview_sessions (
     id               TEXT    PRIMARY KEY,
@@ -204,6 +236,10 @@ CREATE TABLE IF NOT EXISTS interview_turns (
     created_at      TEXT    NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_interview_turns_session ON interview_turns(session_id, id);
+
+CREATE TABLE IF NOT EXISTS backup_json_imports (
+    archive_digest TEXT PRIMARY KEY
+);
 """
 
 # 3.5 全文检索：覆盖简历正文 + 版本快照，unindexed 列用于定位。
@@ -222,8 +258,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(
 FTS_LEGACY_SCHEMA = "CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(entity UNINDEXED, ref_id UNINDEXED, title, body, tokenize='unicode61')"
 
 
-def connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(config.DB_PATH, timeout=30, isolation_level=None)
+def connect(path: Path | None = None) -> sqlite3.Connection:
+    conn = sqlite3.connect(config.DB_PATH if path is None else path, timeout=30, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=10000")
@@ -241,6 +277,21 @@ def get_conn() -> sqlite3.Connection:
     return conn
 
 
+@contextmanager
+def using_connection(conn: sqlite3.Connection) -> Iterator[None]:
+    """Run database services against a staging database in the current thread."""
+    previous = (
+        getattr(_local, "conn", None),
+        getattr(_local, "tx_depth", 0),
+        getattr(_local, "fts_available", None),
+    )
+    _local.conn, _local.tx_depth, _local.fts_available = conn, 0, None
+    try:
+        yield
+    finally:
+        _local.conn, _local.tx_depth, _local.fts_available = previous
+
+
 def close_conn() -> None:
     """关闭当前线程持有的 SQLite 连接（供应用停机或测试复位调用）。"""
     conn = getattr(_local, "conn", None)
@@ -251,6 +302,7 @@ def close_conn() -> None:
             pass
         _local.conn = None
         _local.tx_depth = 0
+        _local.fts_available = None
 
 
 @contextmanager
@@ -279,7 +331,12 @@ def tx() -> Iterator[sqlite3.Connection]:
     else:
         _local.tx_depth = depth
         if started and conn.in_transaction:
-            conn.execute("COMMIT")
+            try:
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
 
 
 @contextmanager
@@ -353,18 +410,10 @@ def esc_like(text: str) -> str:
 
 
 def init_db() -> None:
-    global _fts_available
     conn = get_conn()
-    conn.executescript(SCHEMA)
-    fts_migrated = _migrate_fts_tokenizer(conn)
-    _fts_available = None  # 迁移路径可能刚 DROP 过 search_index，先作废缓存
-    try:
-        conn.executescript(FTS_SCHEMA)
-        _fts_available = True
-    except sqlite3.OperationalError as exc:  # 极端情况下 sqlite 未编译 FTS5 / 无 trigram
-        _fts_available = False
-        print(f"[warn] FTS5(trigram) 不可用，全文检索将退化为 LIKE 查询: {exc}")
-    # 轻量迁移：老库缺列时补齐
+    # Legacy databases may predate columns used by indexes in SCHEMA. Add those
+    # columns before executing the full schema so startup and ZIP restores stay safe.
+    _ensure_columns("resumes", {"revision": "INTEGER NOT NULL DEFAULT 1"})
     _ensure_columns(
         "applications",
         {
@@ -373,6 +422,8 @@ def init_db() -> None:
             "match_detail": "TEXT NOT NULL DEFAULT '{}'",
             # 投递时对 JD 原文做快照：岗位库里的 JD 若被删除或改写，详情页仍可复盘
             "jd_snapshot": "TEXT NOT NULL DEFAULT ''",
+            "submission_snapshot": "TEXT NOT NULL DEFAULT ''",
+            "auto_match": "INTEGER NOT NULL DEFAULT 0",
         },
     )
     _ensure_columns(
@@ -383,10 +434,38 @@ def init_db() -> None:
             "custom_style": "TEXT NOT NULL DEFAULT ''",
         },
     )
+    conn.executescript(SCHEMA)
+    fts_migrated = _migrate_fts_tokenizer(conn)
+    _local.fts_available = None  # 迁移路径可能刚 DROP 过 search_index，先作废缓存
+    try:
+        conn.executescript(FTS_SCHEMA)
+        _local.fts_available = True
+    except sqlite3.OperationalError as exc:  # 极端情况下 sqlite 未编译 FTS5 / 无 trigram
+        _local.fts_available = False
+        print(f"[warn] FTS5(trigram) 不可用，全文检索将退化为 LIKE 查询: {exc}")
+    _migrate_timeline_references()
     if fts_migrated:
         _reindex_all()
     elif has_fts():
         _ensure_extended_fts()
+
+
+def _migrate_timeline_references() -> None:
+    foreign_keys = query("PRAGMA foreign_key_list(timeline_events)")
+    if not any(row["from"] in {"resume_id", "version_id"} and row["on_delete"] == "CASCADE" for row in foreign_keys):
+        return
+    with tx() as conn:
+        conn.execute("ALTER TABLE timeline_events RENAME TO old_timeline_events")
+        conn.execute(TIMELINE_SCHEMA)
+        conn.execute("""
+            INSERT INTO timeline_events
+                (id, application_id, resume_id, version_id, kind, from_status, to_status, message, payload, created_at)
+            SELECT id, application_id, resume_id, version_id, kind, from_status, to_status, message, payload, created_at
+            FROM old_timeline_events
+        """)
+        conn.execute("DROP TABLE old_timeline_events")
+        for statement in TIMELINE_INDEXES:
+            conn.execute(statement)
 
 
 def _ensure_extended_fts() -> None:
@@ -488,23 +567,26 @@ def _reindex_all() -> dict[str, int]:
 
 
 def _ensure_columns(table: str, columns: dict[str, str]) -> None:
+    if not query_one(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (table,),
+    ):
+        return
     existing = {r["name"] for r in query(f"PRAGMA table_info({table})")}
     for name, ddl in columns.items():
         if name not in existing:
             execute(f'ALTER TABLE "{table}" ADD COLUMN "{name}" {ddl}')
 
 
-_fts_available: bool | None = None  # None = 尚未判定（init_db 前），惰性查一次 sqlite_master
-
-
 def has_fts() -> bool:
-    global _fts_available
-    if _fts_available is None:
-        _fts_available = (
+    available = getattr(_local, "fts_available", None)
+    if available is None:
+        available = (
             query_one("SELECT name FROM sqlite_master WHERE type='table' AND name='search_index'")
             is not None
         )
-    return _fts_available
+        _local.fts_available = available
+    return available
 
 
 # ---------------------------------------------------------------- FTS helpers
